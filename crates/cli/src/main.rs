@@ -2,73 +2,247 @@ mod args;
 mod chat;
 mod client;
 mod config;
+mod error;
 mod meta_cmd;
 mod node_cmd;
 mod observe;
 mod output;
+mod serve_cmd;
 
-use anyhow::Result;
+use std::time::Duration;
+
 use clap::Parser;
+use common::{ClusterStatus, ModelLoadRequest};
+use meta::{MetaStore, MetaStoreHandle};
 use reqwest::Client;
 
-use common::{ClusterStatus, ModelLoadRequest};
-
 use crate::args::{
-    AdminCommand, Args, CacheCommand, ClusterCommand, Command, DiskCommand, ModelCommand,
-    OutputFormat, PoolCommand, TemplateCommand,
+    Args, CanaryCommand, ClusterCommand, Command, ModelCommand, OperationCommand, OutputFormat,
+    PoolCommand, SloCommand,
 };
 use crate::client::auth;
 use crate::config::build_config;
-use crate::output::{
-    print_cache_summary, print_cluster_status, print_disk_status, print_model_detail_v2,
-    print_models_v2, print_node_cache, print_templates,
+use crate::error::{ensure_success, CliError, CliResult};
+use crate::node_cmd::{
+    run_cache_command, run_capacity_command, run_disk_command, run_endpoint_command,
+    run_model_get_direct, run_model_list_direct, run_node_command, wait_for_ready_replicas,
 };
+use crate::observe::{probe_http, run_observe_command, run_top_command};
+use crate::output::print_cluster_status;
 
 fn platform_url(gateway_url: &str, path: &str) -> String {
     format!("{}/platform/v1{}", gateway_url.trim_end_matches('/'), path)
 }
 
-fn bff_v2_url(bff_url: &str, path: &str) -> String {
-    format!("{}/api/v2{}", bff_url.trim_end_matches('/'), path)
+fn with_idempotency(req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest::RequestBuilder {
+    match key {
+        Some(k) if !k.trim().is_empty() => req.header("Idempotency-Key", k),
+        _ => req,
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let args = Args::parse();
     let output = args.effective_output();
+    if let Err(err) = run(args, output).await {
+        err.emit_and_exit(output);
+    }
+}
+
+async fn run(args: Args, output: OutputFormat) -> CliResult {
     let meta_endpoints = args.meta_endpoints();
-    let client = Client::new();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(args.request_timeout.max(1)))
+        .build()?;
     let token = args.token;
 
     match args.command {
+        Command::Serve { subcommand } => {
+            serve_cmd::run_serve_command(subcommand).await?;
+        }
+        Command::Version => {
+            let info = serde_json::json!({
+                "name": "nebula",
+                "version": env!("CARGO_PKG_VERSION"),
+                "mode": "headless-cli",
+            });
+            if output == OutputFormat::Json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("nebula {}", env!("CARGO_PKG_VERSION"));
+            }
+        }
+        Command::Capabilities => {
+            let meta_ok = match MetaStoreHandle::connect(&meta_endpoints).await {
+                Ok(s) => s.list_prefix_snapshot("/").await.is_ok(),
+                Err(_) => false,
+            };
+            let gw = probe_http(
+                &client,
+                "gateway",
+                &format!("{}/healthz", args.gateway_url.trim_end_matches('/')),
+            )
+            .await;
+            let router = probe_http(
+                &client,
+                "router",
+                &format!("{}/healthz", args.router_url.trim_end_matches('/')),
+            )
+            .await;
+            let sched = probe_http(
+                &client,
+                "scheduler",
+                &format!("{}/healthz", args.scheduler_url.trim_end_matches('/')),
+            )
+            .await;
+            let caps = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "output_formats": ["table", "json"],
+                "exit_codes": { "0": "ok", "1": "error", "2": "unhealthy_or_slo_breach", "3": "not_found", "4": "conflict", "5": "wait_timeout" },
+                "features": ["dry_run", "wait", "idempotency_key", "cas_expected_revision", "declarative_apply", "zero_bff"],
+                "backends": {
+                    "meta": { "endpoints": meta_endpoints, "reachable": meta_ok },
+                    "gateway": gw,
+                    "router": router,
+                    "scheduler": sched,
+                }
+            });
+            if output == OutputFormat::Json {
+                println!("{}", serde_json::to_string_pretty(&caps)?);
+            } else {
+                println!("nebula {} (headless-cli)", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "  meta:      {} ({:?})",
+                    if meta_ok { "OK" } else { "DOWN" },
+                    meta_endpoints
+                );
+                println!(
+                    "  gateway:   {} ({})",
+                    if gw.healthy { "OK" } else { "DOWN" },
+                    gw.url
+                );
+                println!(
+                    "  router:    {} ({})",
+                    if router.healthy { "OK" } else { "DOWN" },
+                    router.url
+                );
+                println!(
+                    "  scheduler: {} ({})",
+                    if sched.healthy { "OK" } else { "DOWN" },
+                    sched.url
+                );
+            }
+        }
         Command::Observe { subcommand } => {
-            observe::run_observe_command(
+            run_observe_command(
                 subcommand,
                 &meta_endpoints,
                 &args.gateway_url,
                 &args.router_url,
+                &args.scheduler_url,
                 &client,
                 output,
             )
             .await?;
         }
+        Command::Top { interval, once } => {
+            run_top_command(
+                &meta_endpoints,
+                &args.gateway_url,
+                &args.router_url,
+                &args.scheduler_url,
+                &client,
+                interval,
+                once,
+                output,
+            )
+            .await?;
+        }
+        Command::Capacity => {
+            run_capacity_command(&meta_endpoints, output).await?;
+        }
         Command::Node { subcommand } => {
-            node_cmd::run_node_command(subcommand, &meta_endpoints, output).await?;
+            run_node_command(subcommand, &meta_endpoints, output).await?;
         }
         Command::Endpoint { subcommand } => {
-            node_cmd::run_endpoint_command(subcommand, &meta_endpoints, output).await?;
+            run_endpoint_command(subcommand, &meta_endpoints, output).await?;
         }
         Command::Meta { subcommand } => {
             meta_cmd::run_meta_command(subcommand, &meta_endpoints, &client, output).await?;
         }
+        Command::Apply {
+            file,
+            dry_run,
+            wait,
+            timeout,
+            idempotency_key,
+        } => {
+            let raw = std::fs::read_to_string(&file)?;
+            let req: ModelLoadRequest = serde_json::from_str(&raw)?;
+            let url = platform_url(&args.gateway_url, "/models/load");
+            if dry_run {
+                let preview = serde_json::json!({
+                    "dry_run": true,
+                    "method": "POST",
+                    "url": url,
+                    "payload": req,
+                });
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    println!(
+                        "[DRY-RUN] Would apply manifest '{}' -> POST {} (uid='{}', replicas={})",
+                        file.display(),
+                        url,
+                        req.model_uid,
+                        req.replicas
+                    );
+                }
+                return Ok(());
+            }
+            let resp = with_idempotency(
+                auth(client.post(&url), token.as_ref()).json(&req),
+                idempotency_key.as_deref(),
+            )
+            .send()
+            .await?;
+            let resp = ensure_success(resp).await?;
+            let body: serde_json::Value = resp
+                .json()
+                .await
+                .unwrap_or_else(|_| serde_json::json!({"ok": true}));
+            let ready = if wait {
+                Some(
+                    wait_for_ready_replicas(&meta_endpoints, &req.model_uid, req.replicas, timeout)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            if output == OutputFormat::Json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "model_uid": req.model_uid,
+                        "response": body,
+                        "ready_replicas": ready,
+                    }))?
+                );
+            } else {
+                println!("✓ Applied '{}' (uid='{}')", file.display(), req.model_uid);
+                if let Some(r) = ready {
+                    println!("✓ Converged: {r}/{} replicas Ready", req.replicas);
+                }
+            }
+        }
         Command::Cluster { subcommand } => match subcommand {
             ClusterCommand::Status => {
                 let url = platform_url(&args.gateway_url, "/cluster/status");
-                let status: ClusterStatus = auth(client.get(&url), token.as_ref())
-                    .send()
-                    .await?
-                    .json()
-                    .await?;
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let status: ClusterStatus = resp.json().await?;
                 if output == OutputFormat::Json {
                     println!("{}", serde_json::to_string_pretty(&status)?);
                 } else {
@@ -78,125 +252,10 @@ async fn main() -> Result<()> {
         },
         Command::Model { subcommand } => match subcommand {
             ModelCommand::List => {
-                let url = bff_v2_url(&args.bff_url, "/models");
-                let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let models: Vec<serde_json::Value> = resp.json().await?;
-                    if output == OutputFormat::Json {
-                        println!("{}", serde_json::to_string_pretty(&models)?);
-                    } else {
-                        print_models_v2(&models);
-                    }
-                } else {
-                    eprintln!("✗ Failed to list models: {}", resp.text().await?);
-                }
+                run_model_list_direct(&meta_endpoints, output).await?;
             }
             ModelCommand::Get { model_uid } => {
-                let url = bff_v2_url(&args.bff_url, &format!("/models/{}", model_uid));
-                let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let model: serde_json::Value = resp.json().await?;
-                    if output == OutputFormat::Json {
-                        println!("{}", serde_json::to_string_pretty(&model)?);
-                    } else {
-                        print_model_detail_v2(&model);
-                    }
-                } else {
-                    eprintln!("✗ Failed to get model: {}", resp.text().await?);
-                }
-            }
-            ModelCommand::Create {
-                name,
-                uid,
-                engine,
-                source,
-                start,
-                replicas,
-            } => {
-                let url = bff_v2_url(&args.bff_url, "/models");
-                let mut body = serde_json::json!({
-                    "model_name": name,
-                    "engine_type": engine,
-                    "model_source": source,
-                    "auto_start": start,
-                });
-                if let Some(u) = &uid {
-                    body["model_uid"] = serde_json::json!(u);
-                }
-                if start {
-                    body["replicas"] = serde_json::json!(replicas);
-                }
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!("✓ Model created: '{}'", name);
-                    println!("{}", resp.text().await?);
-                } else {
-                    eprintln!("✗ Failed to create model: {}", resp.text().await?);
-                }
-            }
-            ModelCommand::Start {
-                model_uid,
-                replicas,
-            } => {
-                let url = bff_v2_url(&args.bff_url, &format!("/models/{}/start", model_uid));
-                let body = serde_json::json!({ "replicas": replicas });
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!(
-                        "✓ Model '{}' starting with {} replicas",
-                        model_uid, replicas
-                    );
-                } else {
-                    eprintln!("✗ Failed to start model: {}", resp.text().await?);
-                }
-            }
-            ModelCommand::Stop { model_uid } => {
-                let url = platform_url(&args.gateway_url, &format!("/models/{model_uid}/stop"));
-                let resp = auth(client.post(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    println!("✓ Model '{}' stop accepted", model_uid);
-                    println!("{}", resp.text().await?);
-                } else {
-                    eprintln!("✗ Failed to stop model: {}", resp.text().await?);
-                }
-            }
-            ModelCommand::Delete { model_uid } => {
-                let url = bff_v2_url(&args.bff_url, &format!("/models/{}", model_uid));
-                let resp = auth(client.delete(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    println!("✓ Model '{}' deleted", model_uid);
-                } else {
-                    eprintln!("✗ Failed to delete model: {}", resp.text().await?);
-                }
-            }
-            ModelCommand::ScaleModel {
-                model_uid,
-                replicas,
-            } => {
-                let url = platform_url(
-                    &args.gateway_url,
-                    &format!("/models/{model_uid}/deployment/scale"),
-                );
-                let body = serde_json::json!({ "replicas": replicas });
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!(
-                        "✓ Model '{}' scale accepted → {} replicas",
-                        model_uid, replicas
-                    );
-                    println!("{}", resp.text().await?);
-                } else {
-                    eprintln!("✗ Failed to scale model: {}", resp.text().await?);
-                }
+                run_model_get_direct(&meta_endpoints, &model_uid, output).await?;
             }
             ModelCommand::Load {
                 name,
@@ -207,8 +266,11 @@ async fn main() -> Result<()> {
                 gpu_memory_utilization,
                 max_model_len,
                 lora,
+                dry_run,
+                wait,
+                timeout,
+                idempotency_key,
             } => {
-                let url = platform_url(&args.gateway_url, "/models/load");
                 let config = build_config(
                     tensor_parallel_size,
                     gpu_memory_utilization,
@@ -217,167 +279,295 @@ async fn main() -> Result<()> {
                     lora,
                 );
                 let req = ModelLoadRequest {
-                    model_name: name.clone(),
-                    model_uid: uid,
+                    model_name: name,
+                    model_uid: uid.clone(),
                     replicas,
+                    min_replicas: None,
+                    max_replicas: None,
                     config,
                     node_id: None,
                     gpu_index: None,
                     gpu_indices: None,
-                    min_replicas: None,
-                    max_replicas: None,
                     engine_type: None,
                     docker_image: None,
                     replica_specs: None,
                     callback_url: None,
                 };
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&req)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!("✓ Model load accepted for '{}'", name);
-                    println!("{}", resp.text().await?);
+                let url = platform_url(&args.gateway_url, "/models/load");
+                if dry_run {
+                    let preview = serde_json::json!({
+                        "dry_run": true,
+                        "method": "POST",
+                        "url": url,
+                        "payload": req,
+                    });
+                    if output == OutputFormat::Json {
+                        println!("{}", serde_json::to_string_pretty(&preview)?);
+                    } else {
+                        println!(
+                            "[DRY-RUN] Would load model uid='{}' (replicas={}) via {}",
+                            uid, replicas, url
+                        );
+                    }
+                    return Ok(());
+                }
+                let resp = with_idempotency(
+                    auth(client.post(&url), token.as_ref()).json(&req),
+                    idempotency_key.as_deref(),
+                )
+                .send()
+                .await?;
+                let resp = ensure_success(resp).await?;
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({"ok": true}));
+                let ready = if wait {
+                    Some(wait_for_ready_replicas(&meta_endpoints, &uid, replicas, timeout).await?)
                 } else {
-                    eprintln!("✗ Failed to load model: {}", resp.text().await?);
-                }
-            }
-            ModelCommand::Unload { id } => {
-                let url = platform_url(&args.gateway_url, &format!("/models/{id}/stop"));
-                let resp = auth(client.post(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    println!("✓ Model stop accepted for: {}", id);
-                    println!("{}", resp.text().await?);
-                } else {
-                    eprintln!("✗ Failed to stop model: {}", resp.text().await?);
-                }
-            }
-        },
-        Command::Template { subcommand } => match subcommand {
-            TemplateCommand::List => {
-                let url = bff_v2_url(&args.bff_url, "/templates");
-                let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let templates: Vec<serde_json::Value> = resp.json().await?;
-                    print_templates(&templates);
-                } else {
-                    eprintln!("✗ Failed to list templates: {}", resp.text().await?);
-                }
-            }
-            TemplateCommand::Create {
-                name,
-                model_name,
-                engine,
-                source,
-            } => {
-                let url = bff_v2_url(&args.bff_url, "/templates");
-                let body = serde_json::json!({
-                    "name": name,
-                    "model_name": model_name,
-                    "engine_type": engine,
-                    "model_source": source,
-                });
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!("✓ Template '{}' created", name);
-                    println!("{}", resp.text().await?);
-                } else {
-                    eprintln!("✗ Failed to create template: {}", resp.text().await?);
-                }
-            }
-            TemplateCommand::Deploy {
-                template_id,
-                uid,
-                replicas,
-            } => {
-                let url = bff_v2_url(&args.bff_url, &format!("/templates/{}/deploy", template_id));
-                let mut body = serde_json::json!({ "replicas": replicas });
-                if let Some(u) = &uid {
-                    body["model_uid"] = serde_json::json!(u);
-                }
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
+                    None
+                };
+                if output == OutputFormat::Json {
                     println!(
-                        "✓ Template '{}' deployed with {} replicas",
-                        template_id, replicas
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "model_uid": uid,
+                            "response": body,
+                            "ready_replicas": ready,
+                        }))?
                     );
-                    println!("{}", resp.text().await?);
                 } else {
-                    eprintln!("✗ Failed to deploy template: {}", resp.text().await?);
+                    println!("✓ Model '{}' load submitted (replicas={})", uid, replicas);
+                    if let Some(r) = ready {
+                        println!("✓ Converged: {r}/{replicas} replicas Ready");
+                    }
                 }
             }
-            TemplateCommand::Save { model_uid, name } => {
-                let url = bff_v2_url(
-                    &args.bff_url,
-                    &format!("/models/{}/save-as-template", model_uid),
-                );
-                let body = serde_json::json!({ "name": name });
-                let resp = auth(client.post(&url), token.as_ref())
+            ModelCommand::Stop { model_uid, dry_run } => {
+                let url = platform_url(&args.gateway_url, &format!("/models/{model_uid}/stop"));
+                if dry_run {
+                    let preview =
+                        serde_json::json!({ "dry_run": true, "method": "POST", "url": url });
+                    if output == OutputFormat::Json {
+                        println!("{}", serde_json::to_string_pretty(&preview)?);
+                    } else {
+                        println!("[DRY-RUN] Would stop model '{}' via {}", model_uid, url);
+                    }
+                    return Ok(());
+                }
+                let resp =
+                    ensure_success(auth(client.post(&url), token.as_ref()).send().await?).await?;
+                let body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({"ok": true}));
+                if output == OutputFormat::Json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": true,
+                            "model_uid": model_uid,
+                            "response": body,
+                        }))?
+                    );
+                } else {
+                    println!("✓ Model '{}' stop requested", model_uid);
+                }
+            }
+            ModelCommand::Scale {
+                model_uid,
+                replicas,
+                dry_run,
+                wait,
+                timeout,
+            } => {
+                run_scale(
+                    &client,
+                    &args.gateway_url,
+                    token.as_ref(),
+                    &meta_endpoints,
+                    &model_uid,
+                    replicas,
+                    dry_run,
+                    wait,
+                    timeout,
+                    output,
+                )
+                .await?;
+            }
+        },
+        Command::Scale {
+            id,
+            replicas,
+            dry_run,
+            wait,
+            timeout,
+        } => {
+            run_scale(
+                &client,
+                &args.gateway_url,
+                token.as_ref(),
+                &meta_endpoints,
+                &id,
+                replicas,
+                dry_run,
+                wait,
+                timeout,
+                output,
+            )
+            .await?;
+        }
+        Command::Drain {
+            model_uid,
+            replica_id,
+            node_id,
+            dry_run,
+        } => {
+            let (url, body) = if let Some(nid) = node_id {
+                (
+                    platform_url(&args.gateway_url, &format!("/nodes/{nid}/drain")),
+                    serde_json::json!({ "node_id": nid }),
+                )
+            } else {
+                if model_uid.is_empty() {
+                    return Err(CliError::general(
+                        "either --model-uid or --node-id must be specified for drain",
+                    ));
+                }
+                (
+                    platform_url(&args.gateway_url, "/replicas/drain"),
+                    serde_json::json!({ "model_uid": model_uid, "replica_id": replica_id }),
+                )
+            };
+            if dry_run {
+                let preview = serde_json::json!({
+                    "dry_run": true,
+                    "method": "POST",
+                    "url": url,
+                    "payload": body,
+                });
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    println!("[DRY-RUN] Would drain via POST {} payload={}", url, body);
+                }
+                return Ok(());
+            }
+            let resp = ensure_success(
+                auth(client.post(&url), token.as_ref())
                     .json(&body)
                     .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!("✓ Model '{}' saved as template '{}'", model_uid, name);
-                    println!("{}", resp.text().await?);
+                    .await?,
+            )
+            .await?;
+            let resp_body: serde_json::Value = resp
+                .json()
+                .await
+                .unwrap_or_else(|_| serde_json::json!({"ok": true}));
+            if output == OutputFormat::Json {
+                println!("{}", serde_json::to_string_pretty(&resp_body)?);
+            } else {
+                println!("✓ Drain submitted: {}", resp_body);
+            }
+        }
+        Command::Slo { subcommand } => match subcommand {
+            SloCommand::Get { model_uid } => {
+                let url = platform_url(&args.gateway_url, &format!("/models/{model_uid}/slo"));
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            SloCommand::Eval { model_uid } => {
+                let url = platform_url(
+                    &args.gateway_url,
+                    &format!("/models/{model_uid}/slo/evaluation"),
+                );
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                let breached = val["status"]
+                    .as_str()
+                    .map(|s| {
+                        s.eq_ignore_ascii_case("breached") || s.eq_ignore_ascii_case("violated")
+                    })
+                    .unwrap_or(false);
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
-                    eprintln!("✗ Failed to save as template: {}", resp.text().await?);
+                    println!(
+                        "SLO [{}]: status={}",
+                        model_uid,
+                        val["status"].as_str().unwrap_or("unknown")
+                    );
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
+                if breached {
+                    return Err(CliError::unhealthy(
+                        format!("SLO breached for model '{model_uid}'"),
+                        None,
+                    ));
                 }
             }
         },
-        Command::Cache { subcommand } => match subcommand {
-            CacheCommand::List { node } => {
-                if let Some(node_id) = node {
-                    let url = bff_v2_url(&args.bff_url, &format!("/nodes/{node_id}/cache"));
-                    let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                    if resp.status().is_success() {
-                        let data: serde_json::Value = resp.json().await?;
-                        print_node_cache(&data);
-                    } else {
-                        eprintln!("✗ Failed to get node cache: {}", resp.text().await?);
-                    }
-                } else {
-                    let url = bff_v2_url(&args.bff_url, "/cache/summary");
-                    let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                    if resp.status().is_success() {
-                        let data: serde_json::Value = resp.json().await?;
-                        print_cache_summary(&data);
-                    } else {
-                        eprintln!("✗ Failed to get cache summary: {}", resp.text().await?);
-                    }
-                }
+        Command::Canary { subcommand } => match subcommand {
+            CanaryCommand::List => {
+                let url = platform_url(&args.gateway_url, "/canaries");
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            CanaryCommand::Get { canary_id } => {
+                let url = platform_url(&args.gateway_url, &format!("/canaries/{canary_id}"));
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
             }
         },
-        Command::Disk { subcommand } => match subcommand {
-            DiskCommand::Status => {
-                let url = bff_v2_url(&args.bff_url, "/alerts");
-                let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let data: serde_json::Value = resp.json().await?;
-                    print_disk_status(&data);
-                } else {
-                    eprintln!("✗ Failed to get disk status: {}", resp.text().await?);
-                }
+        Command::Audit { limit } => {
+            let url = platform_url(&args.gateway_url, &format!("/audit-logs?limit={limit}"));
+            let resp = ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+            let val: serde_json::Value = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Command::Operation { subcommand } => match subcommand {
+            OperationCommand::Get { operation_id } => {
+                let url = platform_url(&args.gateway_url, &format!("/operations/{operation_id}"));
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            }
+            OperationCommand::Events { operation_id } => {
+                let url = platform_url(
+                    &args.gateway_url,
+                    &format!("/operations/{operation_id}/events"),
+                );
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
             }
         },
+        Command::Cache { subcommand } => {
+            run_cache_command(subcommand, &meta_endpoints, output).await?;
+        }
+        Command::Disk { subcommand } => {
+            run_disk_command(subcommand, &meta_endpoints, output).await?;
+        }
         Command::Whoami => {
             let url = platform_url(&args.gateway_url, "/whoami");
-            let resp = auth(client.get(&url), token.as_ref()).send().await?;
-            println!("{}", resp.text().await?);
+            let resp = ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+            let val: serde_json::Value = resp.json().await?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
         }
         Command::Metrics => {
             let url = format!("{}/metrics", args.gateway_url.trim_end_matches('/'));
-            let resp = client.get(&url).send().await?;
+            let resp = ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
             println!("{}", resp.text().await?);
-        }
-        Command::Logs { .. } => {
-            eprintln!("✗ Gateway /v1/admin/logs removed in v1.6; tail the gateway log file on the host (NEBULA_GATEWAY_LOG_PATH).");
-            std::process::exit(1);
         }
         Command::Chat {
             model,
@@ -385,10 +575,9 @@ async fn main() -> Result<()> {
             message,
             max_tokens,
         } => {
-            let base = args.gateway_url.trim_end_matches('/').to_string();
             chat::run_chat(
                 &client,
-                &base,
+                &args.gateway_url,
                 token.as_ref(),
                 model,
                 system,
@@ -397,146 +586,145 @@ async fn main() -> Result<()> {
             )
             .await?;
         }
-        Command::Scale { id, replicas } => {
-            let url = platform_url(&args.gateway_url, &format!("/models/{id}/deployment/scale"));
-            let body = serde_json::json!({ "replicas": replicas });
-            let resp = auth(client.post(&url), token.as_ref())
-                .json(&body)
-                .send()
-                .await?;
-            if resp.status().is_success() {
-                println!("✓ Scale accepted for '{}' → {} replicas", id, replicas);
-                println!("{}", resp.text().await?);
-            } else {
-                eprintln!("✗ Failed to scale: {}", resp.text().await?);
-            }
-        }
-        Command::Drain {
-            model_uid,
-            replica_id,
-            node_id,
-        } => {
-            if let Some(nid) = node_id {
-                let url = platform_url(&args.gateway_url, &format!("/nodes/{nid}/drain"));
-                let resp = auth(client.post(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let result: serde_json::Value = resp.json().await?;
-                    println!("✓ Node '{}' draining initiated", nid);
-                    println!("{}", serde_json::to_string_pretty(&result)?);
-                } else {
-                    eprintln!("✗ Failed to drain node: {}", resp.text().await?);
-                }
-            } else {
-                let url = platform_url(&args.gateway_url, "/replicas/drain");
-                let body = serde_json::json!({
-                    "model_uid": model_uid,
-                    "replica_id": replica_id
-                });
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!("✓ Draining endpoint {}/replica-{}", model_uid, replica_id);
-                } else {
-                    eprintln!("✗ Failed to drain: {}", resp.text().await?);
-                }
-            }
-        }
         Command::Pool { subcommand } => match subcommand {
             PoolCommand::List => {
                 let url = platform_url(&args.gateway_url, "/pools");
-                let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let pools: serde_json::Value = resp.json().await?;
-                    println!("{}", serde_json::to_string_pretty(&pools)?);
-                } else {
-                    eprintln!("✗ Failed to list pools: {}", resp.text().await?);
-                }
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
             }
             PoolCommand::Get { pool_id } => {
                 let url = platform_url(&args.gateway_url, &format!("/pools/{pool_id}"));
-                let resp = auth(client.get(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let pool: serde_json::Value = resp.json().await?;
-                    println!("{}", serde_json::to_string_pretty(&pool)?);
-                } else {
-                    eprintln!("✗ Failed to get pool: {}", resp.text().await?);
-                }
+                let resp =
+                    ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp.json().await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
             }
             PoolCommand::Create {
                 pool_id,
                 display_name,
                 platform,
                 nodes,
+                dry_run,
             } => {
                 let url = platform_url(&args.gateway_url, "/pools");
-                let body = serde_json::json!({
+                let mut body = serde_json::json!({
                     "pool_id": pool_id,
-                    "display_name": display_name.unwrap_or_else(|| pool_id.clone()),
-                    "platform": platform,
                     "node_ids": nodes,
                 });
-                let resp = auth(client.post(&url), token.as_ref())
-                    .json(&body)
-                    .send()
-                    .await?;
-                if resp.status().is_success() {
-                    println!("✓ Created hardware pool '{}'", pool_id);
+                if let Some(dn) = display_name {
+                    body["display_name"] = serde_json::json!(dn);
+                }
+                if let Some(p) = platform {
+                    body["platform"] = serde_json::json!(p);
+                }
+                if dry_run {
+                    let preview = serde_json::json!({ "dry_run": true, "method": "POST", "url": url, "payload": body });
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                    return Ok(());
+                }
+                let resp = ensure_success(
+                    auth(client.post(&url), token.as_ref())
+                        .json(&body)
+                        .send()
+                        .await?,
+                )
+                .await?;
+                let val: serde_json::Value = resp.json().await?;
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
-                    eprintln!("✗ Failed to create pool: {}", resp.text().await?);
+                    println!("✓ Pool '{}' created", pool_id);
                 }
             }
-            PoolCommand::Delete { pool_id } => {
+            PoolCommand::Delete { pool_id, dry_run } => {
                 let url = platform_url(&args.gateway_url, &format!("/pools/{pool_id}"));
-                let resp = auth(client.delete(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    println!("✓ Deleted hardware pool '{}'", pool_id);
-                } else {
-                    eprintln!("✗ Failed to delete pool: {}", resp.text().await?);
+                if dry_run {
+                    let preview =
+                        serde_json::json!({ "dry_run": true, "method": "DELETE", "url": url });
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                    return Ok(());
                 }
-            }
-        },
-        Command::Admin { subcommand } => match subcommand {
-            AdminCommand::Migrate => {
-                let url = bff_v2_url(&args.bff_url, "/migrate");
-                let resp = auth(client.post(&url), token.as_ref()).send().await?;
-                if resp.status().is_success() {
-                    let result: serde_json::Value = resp.json().await?;
-                    let migrated = result["migrated"].as_u64().unwrap_or(0);
-                    let skipped = result["skipped"].as_u64().unwrap_or(0);
-                    let failed = result["failed"].as_u64().unwrap_or(0);
-                    println!(
-                        "Migration complete: {} migrated, {} skipped, {} failed",
-                        migrated, skipped, failed
-                    );
-                    if let Some(details) = result["details"].as_array() {
-                        for d in details {
-                            let uid = d["model_uid"].as_str().unwrap_or("?");
-                            let action = d["action"].as_str().unwrap_or("?");
-                            match action {
-                                "migrated" => {
-                                    let ds = d["desired_state"].as_str().unwrap_or("?");
-                                    println!("  ✓ {} → {}", uid, ds);
-                                }
-                                "skipped" => {
-                                    let reason = d["reason"].as_str().unwrap_or("unknown");
-                                    println!("  ○ {} → skipped ({})", uid, reason);
-                                }
-                                "failed" => {
-                                    let reason = d["reason"].as_str().unwrap_or("unknown");
-                                    println!("  ✗ {} → failed ({})", uid, reason);
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                let resp =
+                    ensure_success(auth(client.delete(&url), token.as_ref()).send().await?).await?;
+                let val: serde_json::Value = resp
+                    .json()
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({"ok": true, "pool_id": pool_id}));
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
                 } else {
-                    eprintln!("✗ Migration failed: {}", resp.text().await?);
+                    println!("✓ Pool '{}' deleted", pool_id);
                 }
             }
         },
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scale(
+    client: &Client,
+    gateway_url: &str,
+    token: Option<&String>,
+    meta_endpoints: &[String],
+    model_uid: &str,
+    replicas: u32,
+    dry_run: bool,
+    wait: bool,
+    timeout: u64,
+    output: OutputFormat,
+) -> CliResult {
+    let url = platform_url(
+        gateway_url,
+        &format!("/models/{model_uid}/deployment/scale"),
+    );
+    let body = serde_json::json!({ "replicas": replicas });
+    if dry_run {
+        let preview = serde_json::json!({
+            "dry_run": true,
+            "method": "POST",
+            "url": url,
+            "payload": body,
+        });
+        if output == OutputFormat::Json {
+            println!("{}", serde_json::to_string_pretty(&preview)?);
+        } else {
+            println!(
+                "[DRY-RUN] Would scale '{}' to {} replicas via {}",
+                model_uid, replicas, url
+            );
+        }
+        return Ok(());
+    }
+    let resp = ensure_success(auth(client.post(&url), token).json(&body).send().await?).await?;
+    let resp_body: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"ok": true}));
+    let ready = if wait {
+        Some(wait_for_ready_replicas(meta_endpoints, model_uid, replicas, timeout).await?)
+    } else {
+        None
+    };
+    if output == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "model_uid": model_uid,
+                "replicas": replicas,
+                "response": resp_body,
+                "ready_replicas": ready,
+            }))?
+        );
+    } else {
+        println!("✓ Scaled '{}' to {} replicas", model_uid, replicas);
+        if let Some(r) = ready {
+            println!("✓ Converged: {r}/{replicas} replicas Ready");
+        }
+    }
     Ok(())
 }

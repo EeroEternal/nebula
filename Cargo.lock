@@ -551,6 +551,7 @@ name = "cli"
 version = "1.11.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "common",
  "futures-util",

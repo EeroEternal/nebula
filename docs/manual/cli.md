@@ -1,6 +1,6 @@
 # Nebula CLI 使用手册
 
-Nebula 是纯无头（Headless）、CLI-First 的推理编排平台。所有集群部署、扩缩容、排空、控制面检查与观测能力均通过 `nebula` CLI 完成，并原生提供 `--json`（`--output json`）结构化输出与确定性退出码，便于人类运维、脚本与 AI Agent 直接调用。
+Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平台。核心二进制为 `nebula`，同时支持客户端管理/观测与控制面服务启动（`nebula serve meta`）。所有命令均原生支持 `--json`（`--output json`）、结构化错误信封与确定性语义退出码，便于人类运维、自动化脚本与 AI Agent 可靠调用。
 
 ---
 
@@ -8,123 +8,136 @@ Nebula 是纯无头（Headless）、CLI-First 的推理编排平台。所有集�
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--meta-endpoint`（别名 `--etcd-endpoint`） | `NEBULA_META_ENDPOINT`（兼容 `ETCD_ENDPOINT`） | `http://127.0.0.1:2379` | 控制面 MetaStore 地址，支持 `nebula://`、`etcd://`、`local://`、`memory://`，多节点用逗号分隔 |
+| `--meta-endpoint`（别名 `--etcd-endpoint`） | `NEBULA_META_ENDPOINT`（兼容 `ETCD_ENDPOINT`） | `http://127.0.0.1:2379` | MetaStore 地址，支持 `nebula://`、`etcd://`、`local://`、`memory://`（逗号分隔多端点） |
 | `--gateway-url` | `NEBULA_GATEWAY_URL` | `http://127.0.0.1:8081` | Gateway HTTP 入口 |
-| `--router-url` | `NEBULA_ROUTER_URL` | `http://127.0.0.1:8080` | Router HTTP 入口（健康与指标观测） |
-| `--bff-url` | `NEBULA_BFF_URL` | `http://127.0.0.1:18090` | 可选 BFF 控制面 API 地址 |
+| `--router-url` | `NEBULA_ROUTER_URL` | `http://127.0.0.1:8080` | Router HTTP 入口 |
+| `--scheduler-url` | `NEBULA_SCHEDULER_URL` | `http://127.0.0.1:8082` | Scheduler HTTP 入口 |
 | `--token` | `NEBULA_GATEWAY_TOKEN` | 无 | `Authorization: Bearer` 令牌 |
-| `-o, --output <table\|json>` | — | `table` | 全局输出格式 |
-| `--json` | — | `false` | `--output json` 的快捷开关 |
+| `--request-timeout` | `NEBULA_REQUEST_TIMEOUT_SECS` | `15` | HTTP 请求超时（秒） |
+| `-o, --output <table\|json>` / `--json` | — | `table` | 全局输出格式（`--json` 时 `stdout` 仅输出纯 JSON） |
 
-### 推荐环境配置示例
+---
+
+## 2. 控制面启动（`nebula serve`）与自省（`version` / `capabilities`）
 
 ```bash
-export NEBULA_META_ENDPOINT="nebula://127.0.0.1:2380"
-export NEBULA_GATEWAY_URL="http://127.0.0.1:8081"
-export NEBULA_ROUTER_URL="http://127.0.0.1:8080"
-export NEBULA_GATEWAY_TOKEN="your-admin-token"
+# 单节点 WAL 持久化 MetaStore
+nebula serve meta --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
+
+# 3 节点 Raft 高可用集群
+PEERS="1=http://m1:2381,2=http://m2:2382,3=http://m3:2383"
+nebula serve meta --node-id 1 --listen 0.0.0.0:2381 --peers "$PEERS" --data-dir /var/lib/nebula/m1
+
+# 千卡/万卡 Watch Fan-out 代理层
+nebula serve meta --listen 0.0.0.0:2380 --proxy-upstream "nebula://m1:2381,nebula://m2:2382,nebula://m3:2383"
+
+# Agent 自省：查看版本、支持特性与后端连通性
+nebula version --json
+nebula capabilities --json
 ```
 
 ---
 
-## 2. 观测与诊断（`nebula observe`）
+## 3. 观测、实时面板与诊断（`observe` / `top` / `capacity` / `slo` / `canary` / `audit`）
 
 详见 [`observability.md`](./observability.md)。
 
 ```bash
-# 一站式集群总览（节点、GPU、显存、模型、端点、Scheduler 选主、Raft 状态、组件健康）
-nebula observe overview
-nebula observe overview --json
+nebula observe overview [--summary] --json
+nebula observe doctor [--meta-only] --json
+nebula observe kv --json
+nebula observe latency --component router --json
+nebula observe metrics --component all --filter kv --json
+nebula observe watch --prefix /endpoints/ --limit 20 --json
 
-# 自动健康诊断（检查 6 大维度；出现 FAIL 时返回退出码 2）
-nebula observe doctor
-nebula observe doctor --json
+# 实时终端仪表盘（支持 --once --json）
+nebula top --interval 2
+nebula capacity --json
 
-# 拉取并结构化过滤 Gateway / Router Prometheus 指标
-nebula observe metrics --component router --filter kv --json
-nebula observe metrics --component gateway --filter 5xx
-
-# 实时流式监听 MetaStore 变更（--json 输出逐行 NDJSON）
-nebula observe watch --prefix /endpoints/
-nebula observe watch --prefix /nodes/ --limit 10 --json
+# 治理、审计与异步任务
+nebula slo get qwen-7b --json
+nebula slo eval qwen-7b --json        # 违约时返回退出码 2
+nebula canary list --json
+nebula audit --limit 50 --json
+nebula operation get <op_id> --json
+nebula operation events <op_id> --json
 ```
 
 ---
 
-## 3. 节点与端点直连观测（`nebula node` / `nebula endpoint`）
-
-直接读取 MetaStore，不依赖 BFF 或数据库：
+## 4. 节点、端点、缓存与磁盘直连观测（零 BFF）
 
 ```bash
-# 查看所有注册 GPU 节点、总显存/已用显存、平均 GPU 利用率、心跳延迟
-nebula node list
 nebula node list --json
-
-# 查看单节点每张 GPU 型号、显存、利用率、温度、宿主机内存与磁盘占用
 nebula node get gpu-node-01 --json
-
-# 查看所有活跃推理端点，并自动关联 /stats/ 实时遥测（运行/排队数、KV 占用、前缀命中率）
-nebula endpoint list
-nebula endpoint list --model qwen-7b --json
+nebula endpoint list [--model qwen-7b] --json
+nebula cache list [--node gpu-node-01] --json
+nebula disk status --json
 ```
 
 ---
 
-## 4. 控制面存储与 Raft 管理（`nebula meta`）
+## 5. 模型声明式部署与生命周期（`apply` / `model` / `scale` / `drain` / `pool` / `chat`）
+
+所有变更命令均支持 `--dry-run`，异步部署/扩缩容支持 `--wait --timeout <secs>` 与 `--idempotency-key`：
 
 ```bash
-# 查看多节点 nebula-metad Raft 共识状态（角色、Term、Leader、Applied Log Index）
-nebula meta raft-status
-nebula meta raft-status --json
+# 声明式部署（替代原 BFF 模板）
+nebula apply -f model.json --dry-run --json
+nebula apply -f model.json --wait --timeout 180 --idempotency-key "<uuid>" --json
 
-# 列出指定前缀下的所有控制面 Key
-nebula meta list /deployments/
-nebula meta list /endpoints/ --values --json
-
-# 读写与删除单个 Key（常用于排障或应急治理）
-nebula meta get /nebula/election/scheduler --json
-nebula meta put /tenants/demo '{"enabled":true}' --ttl-ms 60000
-nebula meta delete /tenants/demo
-```
-
----
-
-## 5. 模型与集群操作（`model` / `scale` / `drain` / `pool` / `chat`）
-
-```bash
-# 模型生命周期（v2 / Platform API）
+# 命令式模型操作
 nebula model list --json
-nebula model get <model_uid> --json
-nebula model create --name "Qwen/Qwen2.5-7B-Instruct" --uid qwen-7b --engine vllm --start --replicas 2
-nebula model start qwen-7b --replicas 2
-nebula model stop qwen-7b
-nebula model scale-model qwen-7b --replicas 4
-nebula model delete qwen-7b
+nebula model get qwen-7b --json
+nebula model load --name "Qwen/Qwen2.5-7B-Instruct" --uid qwen-7b --replicas 1 --wait --json
+nebula model scale qwen-7b --replicas 2 --wait --json
+nebula model stop qwen-7b --dry-run --json
 
-# 通过 Platform Control API 直接加载/扩缩/优雅排空
-nebula model load --name "Qwen/Qwen2.5-7B-Instruct" --uid qwen-7b --replicas 1 --tensor-parallel-size 1
-nebula scale --id qwen-7b --replicas 2
-nebula drain --model-uid qwen-7b --replica-id 0
-nebula drain --node-id gpu-node-01
+# 优雅排空与硬件池
+nebula drain --node-id gpu-node-01 --dry-run --json
+nebula drain --model-uid qwen-7b --replica-id 0 --json
+nebula pool list --json
+nebula pool create prod-gpu --platform nvidia-cuda --nodes gpu-01 --dry-run --json
 
-# 硬件池管理
-nebula pool list
-nebula pool create prod-h100 --platform nvidia-cuda --nodes gpu-node-01 --nodes gpu-node-02
-
-# 推理冒烟测试（单次非交互，适合脚本与 Agent 验证）
-nebula chat -m qwen-7b --message "Hello, reply with OK." --max-tokens 16
-
-# 网关日志流
-nebula logs --lines 200
-nebula logs -f
+# 单次推理冒烟测试
+nebula chat -m qwen-7b --message "Reply with OK." --max-tokens 16
 ```
 
 ---
 
-## 6. 退出码约定
+## 6. 控制面 MetaStore 与 Raft（`nebula meta`）
 
-| 退出码 | 含义 |
+```bash
+nebula meta raft-status --json
+nebula meta list /deployments/ --values --limit 50 --json
+nebula meta get /nebula/election/scheduler --json
+nebula meta put /tenants/demo '{"enabled":true}' --expected-revision 0 --dry-run --json
+nebula meta delete /tenants/demo --dry-run --json
+```
+
+---
+
+## 7. Agent 契约：错误信封与确定性退出码
+
+在 `--json` 模式下，任何失败均向 `stderr` 输出统一 JSON 错误信封：
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "CONFLICT",
+    "http_status": 409,
+    "message": "CAS failed ...",
+    "retryable": true,
+    "hint": "Re-read the key with `nebula meta get --json` and retry."
+  }
+}
+```
+
+| 退出码 | 语义 |
 | --- | --- |
-| `0` | 命令执行成功（`observe doctor` 无 `FAIL` 项） |
-| `1` | 通用错误（网络不可达、Key/Node 不存在、API 返回错误） |
-| `2` | `nebula observe doctor` 检测到 `FAIL` 级集群故障 |
+| `0` | 成功（带 `--wait` 时表示副本已收敛至 Ready） |
+| `1` | 通用错误 / 网络错误 / HTTP 4xx/5xx |
+| `2` | `observe doctor` 检出 `FAIL` 或 `slo eval` 违约 |
+| `3` | 资源不存在（Not Found） |
+| `4` | 乐观锁 CAS 冲突（`--expected-revision` 不匹配）或 HTTP 409/412 |
+| `5` | `--wait` 收敛超时 |

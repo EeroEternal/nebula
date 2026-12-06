@@ -1,12 +1,15 @@
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
-use common::{EndpointInfo, EndpointStats, EndpointStatus, NodeDiskStatus, NodeStatus};
+use common::{
+    DiskAlert, EndpointInfo, EndpointStats, EndpointStatus, HardwarePool, ModelCacheEntry,
+    ModelDeployment, ModelSpec, NodeDiskStatus, NodeStatus, PlacementPlan,
+};
 use meta::{MetaStore, MetaStoreHandle};
 use serde::Serialize;
 
-use crate::args::{EndpointCommand, NodeCommand, OutputFormat};
+use crate::args::{CacheCommand, DiskCommand, EndpointCommand, NodeCommand, OutputFormat};
+use crate::error::{CliError, CliResult};
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -15,7 +18,7 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-pub async fn load_nodes(store: &dyn MetaStore) -> Result<Vec<NodeStatus>> {
+pub async fn load_nodes(store: &dyn MetaStore) -> anyhow::Result<Vec<NodeStatus>> {
     let items = store.list_prefix("/nodes/").await?;
     let mut nodes = Vec::new();
     for (k, v, _) in items {
@@ -44,9 +47,10 @@ pub struct EndpointView {
     pub waiting_requests: Option<u64>,
     pub kv_cache_usage: Option<f64>,
     pub prefix_cache_hit_rate: Option<f64>,
+    pub stats_updated_ms: Option<u64>,
 }
 
-pub async fn load_endpoints_with_stats(store: &dyn MetaStore) -> Result<Vec<EndpointView>> {
+pub async fn load_endpoints_with_stats(store: &dyn MetaStore) -> anyhow::Result<Vec<EndpointView>> {
     let ep_items = store.list_prefix("/endpoints/").await?;
     let stats_items = store.list_prefix("/stats/").await?;
 
@@ -75,6 +79,7 @@ pub async fn load_endpoints_with_stats(store: &dyn MetaStore) -> Result<Vec<Endp
                 waiting_requests: st.and_then(|s| s.waiting_requests),
                 kv_cache_usage: st.and_then(|s| s.kv_cache_usage),
                 prefix_cache_hit_rate: st.and_then(|s| s.prefix_cache_hit_rate),
+                stats_updated_ms: st.map(|s| s.last_updated_ms),
             });
         }
     }
@@ -86,11 +91,43 @@ pub async fn load_endpoints_with_stats(store: &dyn MetaStore) -> Result<Vec<Endp
     Ok(views)
 }
 
+/// Poll MetaStore until `model_uid` reaches at least `target_ready` Ready endpoints.
+pub async fn wait_for_ready_replicas(
+    meta_endpoints: &[String],
+    model_uid: &str,
+    target_ready: u32,
+    timeout_secs: u64,
+) -> CliResult<usize> {
+    let store = MetaStoreHandle::connect(meta_endpoints).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    loop {
+        let eps = load_endpoints_with_stats(&store).await?;
+        let ready = eps
+            .iter()
+            .filter(|e| e.model_uid == model_uid && e.status == EndpointStatus::Ready)
+            .count();
+        if ready >= target_ready as usize {
+            return Ok(ready);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(CliError::timeout(
+                format!(
+                    "timed out waiting for '{model_uid}' to reach {target_ready} Ready replica(s) (currently {ready})"
+                ),
+                Some(format!(
+                    "Run `nebula endpoint list --model {model_uid} --json` and `nebula observe doctor --json`."
+                )),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 pub async fn run_node_command(
     subcommand: NodeCommand,
     endpoints: &[String],
     output: OutputFormat,
-) -> Result<()> {
+) -> CliResult {
     let store = MetaStoreHandle::connect(endpoints).await?;
     match subcommand {
         NodeCommand::List => {
@@ -136,18 +173,10 @@ pub async fn run_node_command(
         NodeCommand::Get { node_id } => {
             let key = format!("/nodes/{node_id}/status");
             let Some((bytes, _)) = store.get(&key).await? else {
-                if output == OutputFormat::Json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "found": false,
-                            "node_id": node_id,
-                        }))?
-                    );
-                } else {
-                    eprintln!("Node not found: {node_id}");
-                }
-                std::process::exit(1);
+                return Err(CliError::not_found(
+                    format!("node not found: {node_id}"),
+                    Some("Run `nebula node list --json` to inspect registered nodes.".into()),
+                ));
             };
             let node: NodeStatus = serde_json::from_slice(&bytes)?;
             let disk: Option<NodeDiskStatus> = store
@@ -214,7 +243,7 @@ pub async fn run_endpoint_command(
     subcommand: EndpointCommand,
     endpoints: &[String],
     output: OutputFormat,
-) -> Result<()> {
+) -> CliResult {
     let store = MetaStoreHandle::connect(endpoints).await?;
     match subcommand {
         EndpointCommand::List { model } => {
@@ -267,5 +296,363 @@ pub async fn run_endpoint_command(
             println!();
         }
     }
+    Ok(())
+}
+
+/// Zero-BFF model list directly aggregated from MetaStore (`/models/`, `/deployments/`, `/endpoints/`).
+pub async fn run_model_list_direct(endpoints: &[String], output: OutputFormat) -> CliResult {
+    let store = MetaStoreHandle::connect(endpoints).await?;
+    let specs_raw = store.list_prefix("/models/").await?;
+    let deps_raw = store.list_prefix("/deployments/").await?;
+    let ep_views = load_endpoints_with_stats(&store).await?;
+
+    let mut specs: HashMap<String, ModelSpec> = HashMap::new();
+    for (k, v, _) in specs_raw {
+        if k.ends_with("/spec") {
+            if let Ok(s) = serde_json::from_slice::<ModelSpec>(&v) {
+                specs.insert(s.model_uid.clone(), s);
+            }
+        }
+    }
+    let mut deps: HashMap<String, ModelDeployment> = HashMap::new();
+    for (_k, v, _) in deps_raw {
+        if let Ok(d) = serde_json::from_slice::<ModelDeployment>(&v) {
+            deps.insert(d.model_uid.clone(), d);
+        }
+    }
+
+    let mut uids: Vec<String> = specs
+        .keys()
+        .chain(deps.keys())
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    uids.sort();
+
+    let mut rows = Vec::new();
+    for uid in uids {
+        let spec = specs.get(&uid);
+        let dep = deps.get(&uid);
+        let ready = ep_views
+            .iter()
+            .filter(|e| e.model_uid == uid && e.status == EndpointStatus::Ready)
+            .count();
+        let total = ep_views.iter().filter(|e| e.model_uid == uid).count();
+        let desired = dep.map(|d| d.replicas).unwrap_or(0);
+        let state = dep
+            .map(|d| format!("{:?}", d.desired_state))
+            .unwrap_or_else(|| "Registered".into());
+        rows.push(serde_json::json!({
+            "model_uid": uid,
+            "model_name": spec.map(|s| s.model_name.as_str()).unwrap_or("-"),
+            "engine_type": spec.and_then(|s| s.engine_type.as_deref()).unwrap_or("vllm"),
+            "desired_state": state,
+            "replicas": { "ready": ready, "total": total, "desired": desired },
+        }));
+    }
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+        return Ok(());
+    }
+
+    println!("\n=== Nebula Models ({}) ===\n", rows.len());
+    if rows.is_empty() {
+        println!("No models found.");
+        return Ok(());
+    }
+    println!(
+        "{:<24} {:<32} {:<12} {:<10} {:<12}",
+        "UID", "Name", "State", "Engine", "Ready/Des"
+    );
+    println!("{:-<94}", "");
+    for r in &rows {
+        println!(
+            "{:<24} {:<32} {:<12} {:<10} {}/{}",
+            r["model_uid"].as_str().unwrap_or(""),
+            r["model_name"].as_str().unwrap_or(""),
+            r["desired_state"].as_str().unwrap_or(""),
+            r["engine_type"].as_str().unwrap_or(""),
+            r["replicas"]["ready"].as_u64().unwrap_or(0),
+            r["replicas"]["desired"].as_u64().unwrap_or(0),
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// Zero-BFF model detail directly from MetaStore.
+pub async fn run_model_get_direct(
+    endpoints: &[String],
+    model_uid: &str,
+    output: OutputFormat,
+) -> CliResult {
+    let store = MetaStoreHandle::connect(endpoints).await?;
+    let spec: Option<ModelSpec> = store
+        .get(&format!("/models/{model_uid}/spec"))
+        .await?
+        .and_then(|(b, _)| serde_json::from_slice(&b).ok());
+    let dep: Option<ModelDeployment> = store
+        .get(&format!("/deployments/{model_uid}"))
+        .await?
+        .and_then(|(b, _)| serde_json::from_slice(&b).ok());
+    let plan: Option<PlacementPlan> = store
+        .get(&format!("/placements/{model_uid}"))
+        .await?
+        .and_then(|(b, _)| serde_json::from_slice(&b).ok());
+    let eps: Vec<EndpointView> = load_endpoints_with_stats(&store)
+        .await?
+        .into_iter()
+        .filter(|e| e.model_uid == model_uid)
+        .collect();
+
+    if spec.is_none() && dep.is_none() && eps.is_empty() {
+        return Err(CliError::not_found(
+            format!("model not found: {model_uid}"),
+            Some("Run `nebula model list --json` to inspect deployed models.".into()),
+        ));
+    }
+
+    let detail = serde_json::json!({
+        "model_uid": model_uid,
+        "spec": spec,
+        "deployment": dep,
+        "placement": plan,
+        "endpoints": eps,
+    });
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&detail)?);
+    } else {
+        println!("\n=== Model: {model_uid} ===");
+        if let Some(s) = &spec {
+            println!("Name:       {}", s.model_name);
+            println!("Engine:     {}", s.engine_type.as_deref().unwrap_or("vllm"));
+        }
+        if let Some(d) = &dep {
+            println!(
+                "State:      {:?} (replicas={})",
+                d.desired_state, d.replicas
+            );
+        }
+        println!("Endpoints:  {}", eps.len());
+        for e in &eps {
+            println!(
+                "  replica={} node={} status={:?} url={}",
+                e.replica_id,
+                e.node_id,
+                e.status,
+                e.base_url.as_deref().unwrap_or("-")
+            );
+        }
+        println!();
+    }
+    Ok(())
+}
+
+/// Zero-BFF cache inspection directly from MetaStore `/model_cache/`.
+pub async fn run_cache_command(
+    subcommand: CacheCommand,
+    endpoints: &[String],
+    output: OutputFormat,
+) -> CliResult {
+    let store = MetaStoreHandle::connect(endpoints).await?;
+    let CacheCommand::List { node } = subcommand;
+    let prefix = match &node {
+        Some(n) => format!("/model_cache/{n}/"),
+        None => "/model_cache/".to_string(),
+    };
+    let raw = store.list_prefix(&prefix).await?;
+    let mut entries = Vec::new();
+    for (_k, v, _) in raw {
+        if let Ok(e) = serde_json::from_slice::<ModelCacheEntry>(&v) {
+            entries.push(e);
+        }
+    }
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+    println!("\n=== Cached Models ({}) ===\n", entries.len());
+    if entries.is_empty() {
+        println!("No cached models found.");
+        return Ok(());
+    }
+    println!(
+        "{:<18} {:<36} {:<12} {:<12}",
+        "Node", "Model", "Size GB", "Complete"
+    );
+    println!("{:-<82}", "");
+    for e in &entries {
+        println!(
+            "{:<18} {:<36} {:<12.2} {}",
+            e.node_id,
+            e.model_name,
+            e.size_bytes as f64 / 1e9,
+            e.complete
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// Zero-BFF disk & alert inspection directly from MetaStore (`/node_disk/`, `/alerts/`).
+pub async fn run_disk_command(
+    subcommand: DiskCommand,
+    endpoints: &[String],
+    output: OutputFormat,
+) -> CliResult {
+    let DiskCommand::Status = subcommand;
+    let store = MetaStoreHandle::connect(endpoints).await?;
+    let disks: Vec<NodeDiskStatus> = store
+        .list_prefix("/node_disk/")
+        .await?
+        .into_iter()
+        .filter_map(|(_, v, _)| serde_json::from_slice(&v).ok())
+        .collect();
+    let alerts: Vec<DiskAlert> = store
+        .list_prefix("/alerts/")
+        .await?
+        .into_iter()
+        .filter_map(|(_, v, _)| serde_json::from_slice(&v).ok())
+        .collect();
+
+    if output == OutputFormat::Json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "disks": disks,
+                "alerts": alerts,
+            }))?
+        );
+        return Ok(());
+    }
+    println!(
+        "\n=== Node Disk Status ({} nodes, {} alerts) ===\n",
+        disks.len(),
+        alerts.len()
+    );
+    for d in &disks {
+        println!(
+            "  {:<20} {:.1}/{:.1} GB ({:.1}%)",
+            d.node_id,
+            d.used_bytes as f64 / 1e9,
+            d.total_bytes as f64 / 1e9,
+            d.usage_pct
+        );
+    }
+    for a in &alerts {
+        println!(
+            "  [ALERT] node={} {:?}: {}",
+            a.node_id, a.alert_type, a.message
+        );
+    }
+    println!();
+    Ok(())
+}
+
+/// Compute cluster GPU/VRAM capacity and pool allocation headroom directly from MetaStore.
+pub async fn run_capacity_command(endpoints: &[String], output: OutputFormat) -> CliResult {
+    let store = MetaStoreHandle::connect(endpoints).await?;
+    let nodes = load_nodes(&store).await?;
+    let pools: Vec<HardwarePool> = store
+        .list_prefix("/pools/")
+        .await?
+        .into_iter()
+        .filter_map(|(_, v, _)| serde_json::from_slice(&v).ok())
+        .collect();
+    let placements: Vec<PlacementPlan> = store
+        .list_prefix("/placements/")
+        .await?
+        .into_iter()
+        .filter_map(|(_, v, _)| serde_json::from_slice(&v).ok())
+        .collect();
+
+    let total_gpus: usize = nodes.iter().map(|n| n.gpus.len()).sum();
+    let total_vram_mb: u64 = nodes
+        .iter()
+        .flat_map(|n| n.gpus.iter())
+        .map(|g| g.memory_total_mb)
+        .sum();
+    let used_vram_mb: u64 = nodes
+        .iter()
+        .flat_map(|n| n.gpus.iter())
+        .map(|g| g.memory_used_mb)
+        .sum();
+    let free_vram_mb = total_vram_mb.saturating_sub(used_vram_mb);
+    let active_assignments: usize = placements.iter().map(|p| p.assignments.len()).sum();
+
+    let per_node: Vec<serde_json::Value> = nodes
+        .iter()
+        .map(|n| {
+            let t: u64 = n.gpus.iter().map(|g| g.memory_total_mb).sum();
+            let u: u64 = n.gpus.iter().map(|g| g.memory_used_mb).sum();
+            let assigned = placements
+                .iter()
+                .flat_map(|p| p.assignments.iter())
+                .filter(|a| a.node_id == n.node_id)
+                .count();
+            serde_json::json!({
+                "node_id": n.node_id,
+                "platform": n.platform.as_deref().unwrap_or("nvidia-cuda"),
+                "gpus": n.gpus.len(),
+                "vram_used_mb": u,
+                "vram_free_mb": t.saturating_sub(u),
+                "vram_total_mb": t,
+                "placed_replicas": assigned,
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "summary": {
+            "nodes": nodes.len(),
+            "pools": pools.len(),
+            "total_gpus": total_gpus,
+            "vram_used_mb": used_vram_mb,
+            "vram_free_mb": free_vram_mb,
+            "vram_total_mb": total_vram_mb,
+            "active_assignments": active_assignments,
+        },
+        "nodes": per_node,
+        "pools": pools,
+    });
+
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("\n=== Nebula Cluster Capacity ===\n");
+    println!(
+        "Total: {} nodes | {} pools | {} GPUs | VRAM Free/Total: {}/{} MB | Placed Replicas: {}\n",
+        nodes.len(),
+        pools.len(),
+        total_gpus,
+        free_vram_mb,
+        total_vram_mb,
+        active_assignments
+    );
+    println!(
+        "{:<22} {:<14} {:<6} {:<24} {:<10}",
+        "Node ID", "Platform", "GPUs", "VRAM Free/Total (MB)", "Replicas"
+    );
+    println!("{:-<80}", "");
+    for r in &per_node {
+        println!(
+            "{:<22} {:<14} {:<6} {:<24} {:<10}",
+            r["node_id"].as_str().unwrap_or(""),
+            r["platform"].as_str().unwrap_or(""),
+            r["gpus"].as_u64().unwrap_or(0),
+            format!(
+                "{} / {}",
+                r["vram_free_mb"].as_u64().unwrap_or(0),
+                r["vram_total_mb"].as_u64().unwrap_or(0)
+            ),
+            r["placed_replicas"].as_u64().unwrap_or(0),
+        );
+    }
+    println!();
     Ok(())
 }

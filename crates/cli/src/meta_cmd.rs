@@ -1,9 +1,9 @@
-use anyhow::Result;
 use meta::{MetaStore, MetaStoreHandle};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::args::{MetaCommand, OutputFormat};
+use crate::error::{CliError, CliResult};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RaftPeerStatus {
@@ -93,49 +93,55 @@ pub async fn run_meta_command(
     endpoints: &[String],
     client: &Client,
     output: OutputFormat,
-) -> Result<()> {
+) -> CliResult {
     match subcommand {
         MetaCommand::RaftStatus => {
             let statuses = query_raft_status(client, endpoints).await;
+            if statuses.is_empty() {
+                return Err(CliError::general(format!(
+                    "no nebula:// endpoints configured (current: {:?})",
+                    endpoints
+                )));
+            }
+            let any_reachable = statuses.iter().any(|s| s.reachable);
             if output == OutputFormat::Json {
                 println!("{}", serde_json::to_string_pretty(&statuses)?);
-                return Ok(());
-            }
-            println!("\n=== Nebula Meta Raft Status ===\n");
-            if statuses.is_empty() {
-                println!(
-                    "No `nebula://` endpoints configured (current: {:?}).",
-                    endpoints
-                );
-                return Ok(());
-            }
-            println!(
-                "{:<30} {:<10} {:<6} {:<12} {:<6} {:<8} {:<10}",
-                "Endpoint", "Reachable", "ID", "State", "Term", "Leader", "Applied"
-            );
-            println!("{:-<90}", "");
-            for s in &statuses {
+            } else {
+                println!("\n=== Nebula Meta Raft Status ===\n");
                 println!(
                     "{:<30} {:<10} {:<6} {:<12} {:<6} {:<8} {:<10}",
-                    s.endpoint,
-                    if s.reachable { "yes" } else { "NO" },
-                    s.id.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    s.state.as_deref().unwrap_or("-"),
-                    s.current_term
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    s.current_leader
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    s.last_applied
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
+                    "Endpoint", "Reachable", "ID", "State", "Term", "Leader", "Applied"
                 );
-                if let Some(err) = &s.error {
-                    println!("  note: {err}");
+                println!("{:-<90}", "");
+                for s in &statuses {
+                    println!(
+                        "{:<30} {:<10} {:<6} {:<12} {:<6} {:<8} {:<10}",
+                        s.endpoint,
+                        if s.reachable { "yes" } else { "NO" },
+                        s.id.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                        s.state.as_deref().unwrap_or("-"),
+                        s.current_term
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        s.current_leader
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        s.last_applied
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                    );
+                    if let Some(err) = &s.error {
+                        println!("  note: {err}");
+                    }
                 }
+                println!();
             }
-            println!();
+            if !any_reachable {
+                return Err(CliError::unhealthy(
+                    "all configured nebula:// meta peers are unreachable",
+                    Some("Check metad processes and network connectivity.".into()),
+                ));
+            }
             Ok(())
         }
         MetaCommand::Get { key } => {
@@ -163,27 +169,25 @@ pub async fn run_meta_command(
                             println!("{text}");
                         }
                     }
+                    Ok(())
                 }
-                None => {
-                    if output == OutputFormat::Json {
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "found": false,
-                                "key": key,
-                            }))?
-                        );
-                    } else {
-                        eprintln!("Key not found: {key}");
-                    }
-                    std::process::exit(1);
-                }
+                None => Err(CliError::not_found(
+                    format!("key not found: {key}"),
+                    Some("Run `nebula meta list /` to inspect available keys.".into()),
+                )),
             }
-            Ok(())
         }
-        MetaCommand::List { prefix, values } => {
+        MetaCommand::List {
+            prefix,
+            values,
+            limit,
+        } => {
             let store = MetaStoreHandle::connect(endpoints).await?;
-            let (items, snap_rev) = store.list_prefix_snapshot(&prefix).await?;
+            let (mut items, snap_rev) = store.list_prefix_snapshot(&prefix).await?;
+            let total = items.len();
+            if let Some(max) = limit {
+                items.truncate(max);
+            }
             if output == OutputFormat::Json {
                 let entries: Vec<serde_json::Value> = items
                     .into_iter()
@@ -210,16 +214,18 @@ pub async fn run_meta_command(
                     serde_json::to_string_pretty(&serde_json::json!({
                         "prefix": prefix,
                         "snapshot_revision": snap_rev,
-                        "count": entries.len(),
+                        "total": total,
+                        "returned": entries.len(),
                         "items": entries,
                     }))?
                 );
             } else {
                 println!(
-                    "\n=== Meta Keys (prefix='{}', snapshot_rev={}, count={}) ===\n",
+                    "\n=== Meta Keys (prefix='{}', snapshot_rev={}, showing {}/{}) ===\n",
                     prefix,
                     snap_rev,
-                    items.len()
+                    items.len(),
+                    total
                 );
                 println!("{:<55} {:<10} {:<10}", "Key", "Revision", "Bytes");
                 println!("{:-<78}", "");
@@ -233,9 +239,52 @@ pub async fn run_meta_command(
             }
             Ok(())
         }
-        MetaCommand::Put { key, value, ttl_ms } => {
+        MetaCommand::Put {
+            key,
+            value,
+            ttl_ms,
+            expected_revision,
+            dry_run,
+        } => {
+            if dry_run {
+                let preview = serde_json::json!({
+                    "dry_run": true,
+                    "action": if expected_revision.is_some() { "compare_and_swap" } else { "put" },
+                    "key": key,
+                    "bytes": value.len(),
+                    "ttl_ms": ttl_ms,
+                    "expected_revision": expected_revision,
+                });
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    println!(
+                        "[DRY-RUN] Would write key '{}' ({} bytes)",
+                        key,
+                        value.len()
+                    );
+                }
+                return Ok(());
+            }
+
             let store = MetaStoreHandle::connect(endpoints).await?;
-            let rev = store.put(&key, value.into_bytes(), ttl_ms).await?;
+            let rev = if let Some(exp_rev) = expected_revision {
+                let (ok, cur_rev) = store
+                    .compare_and_swap(&key, exp_rev, value.into_bytes())
+                    .await?;
+                if !ok {
+                    return Err(CliError::conflict(
+                        format!(
+                            "CAS failed for '{key}': expected revision {exp_rev}, current revision {cur_rev}"
+                        ),
+                        Some("Re-read the key with `nebula meta get --json` and retry.".into()),
+                    ));
+                }
+                cur_rev
+            } else {
+                store.put(&key, value.into_bytes(), ttl_ms).await?
+            };
+
             if output == OutputFormat::Json {
                 println!(
                     "{}",
@@ -250,7 +299,20 @@ pub async fn run_meta_command(
             }
             Ok(())
         }
-        MetaCommand::Delete { key } => {
+        MetaCommand::Delete { key, dry_run } => {
+            if dry_run {
+                let preview = serde_json::json!({
+                    "dry_run": true,
+                    "action": "delete",
+                    "key": key,
+                });
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    println!("[DRY-RUN] Would delete key '{}'", key);
+                }
+                return Ok(());
+            }
             let store = MetaStoreHandle::connect(endpoints).await?;
             let rev = store.delete(&key).await?;
             if output == OutputFormat::Json {
