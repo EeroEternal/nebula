@@ -106,7 +106,15 @@ async fn main() -> anyhow::Result<()> {
             data_dir = ?args.data_dir,
             "starting nebula-metad in multi-node Raft consensus mode"
         );
-        let raft_cfg = RaftMetaConfig::new(node_id, peers, args.data_dir.clone());
+        let eph: Vec<String> = args
+            .ephemeral_prefixes
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let raft_cfg =
+            RaftMetaConfig::new(node_id, peers, args.data_dir.clone()).with_ephemeral_prefixes(eph);
         let raft_store = RaftMetaStore::start(raft_cfg).await?;
         let raft_router = raft_store.raft_router();
 

@@ -75,11 +75,11 @@ pub fn init_tracing(
             .with_target(true);
         let otel_layer =
             tracing_opentelemetry::layer().with_tracer(provider.tracer(service_name.to_string()));
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
             .with(otel_layer)
-            .init();
+            .try_init();
         tracing::info!(
             endpoint,
             service = %service_name,
@@ -89,11 +89,11 @@ pub fn init_tracing(
         let fmt_layer = tracing_subscriber::fmt::layer();
         let otel_layer =
             tracing_opentelemetry::layer().with_tracer(provider.tracer(service_name.to_string()));
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
             .with(otel_layer)
-            .init();
+            .try_init();
         tracing::info!(endpoint, service = %service_name, "OTLP tracing enabled");
     }
 
@@ -108,17 +108,17 @@ fn init_stdout_only(use_json: bool, env_filter: EnvFilter, service_name: &str) {
             .with_span_list(true)
             .flatten_event(true)
             .with_target(true);
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
-            .init();
+            .try_init();
         tracing::info!(service = %service_name, "stdout JSON logging enabled (Loki path)");
     } else {
         let fmt_layer = tracing_subscriber::fmt::layer();
-        tracing_subscriber::registry()
+        let _ = tracing_subscriber::registry()
             .with(env_filter)
             .with(fmt_layer)
-            .init();
+            .try_init();
     }
 }
 

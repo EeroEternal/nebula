@@ -20,7 +20,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "str
 futures-util = "0.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
 common = { path = "../common" }
 meta = { path = "../meta" }
+scheduler = { path = "../scheduler" }
+router = { path = "../router" }
+gateway = { path = "../gateway" }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

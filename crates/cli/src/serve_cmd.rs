@@ -53,21 +53,21 @@ pub enum ServeCommand {
         #[arg(long, default_value_t = false)]
         bootstrap: bool,
     },
-    /// Run the placement reconciler (`scheduler` role)
+    /// Run the placement reconciler (`scheduler` role, embedded in-process)
     Scheduler {
-        /// Arguments forwarded directly to the `scheduler` binary
+        /// Arguments passed to the embedded `scheduler` engine
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
-    /// Run the standalone inference router (`router` role)
+    /// Run the standalone inference router (`router` role, embedded in-process)
     Router {
-        /// Arguments forwarded directly to the `router` binary
+        /// Arguments passed to the embedded `router` engine
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
-    /// Run the OpenAI/Anthropic + Platform API gateway (`gateway` role)
+    /// Run the OpenAI/Anthropic + Platform API gateway (`gateway` role, embedded in-process)
     Gateway {
-        /// Arguments forwarded directly to the `gateway` binary
+        /// Arguments passed to the embedded `gateway` engine
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
@@ -77,6 +77,8 @@ pub enum ServeCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
+    /// Run the built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
+    Mcp,
 }
 
 fn resolve_sibling_binary(name: &str) -> PathBuf {
@@ -117,10 +119,19 @@ async fn run_role_binary(role_bin: &str, extra_args: Vec<String>) -> CliResult {
 
 pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
     match subcommand {
-        ServeCommand::Scheduler { extra_args } => run_role_binary("scheduler", extra_args).await,
-        ServeCommand::Router { extra_args } => run_role_binary("router", extra_args).await,
-        ServeCommand::Gateway { extra_args } => run_role_binary("gateway", extra_args).await,
+        ServeCommand::Scheduler { extra_args } => scheduler::run_from_args(extra_args)
+            .await
+            .map_err(|e| CliError::general(format!("scheduler exited with error: {e}"))),
+        ServeCommand::Router { extra_args } => router::server::run_from_args(extra_args)
+            .await
+            .map_err(|e| CliError::general(format!("router exited with error: {e}"))),
+        ServeCommand::Gateway { extra_args } => gateway::run_from_args(extra_args)
+            .await
+            .map_err(|e| CliError::general(format!("gateway exited with error: {e}"))),
         ServeCommand::Node { extra_args } => run_role_binary("node", extra_args).await,
+        ServeCommand::Mcp => Err(CliError::general(
+            "MCP server must be dispatched via main CLI context",
+        )),
         ServeCommand::Meta {
             listen,
             data_dir,
@@ -165,8 +176,16 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
                 let min_id = *peer_map.keys().next().unwrap();
                 let should_bootstrap = bootstrap || node_id == min_id;
 
-                let raft_store =
-                    RaftMetaStore::start(RaftMetaConfig::new(node_id, peer_map, data_dir)).await?;
+                let eph: Vec<String> = ephemeral_prefixes
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                let raft_store = RaftMetaStore::start(
+                    RaftMetaConfig::new(node_id, peer_map, data_dir).with_ephemeral_prefixes(eph),
+                )
+                .await?;
                 let raft_router = raft_store.raft_router();
                 let root = wrap_routes(Arc::new(raft_store.clone()), &routes).await?;
                 let app = meta::server::build_router(root).merge(raft_router);
@@ -258,53 +277,32 @@ pub async fn run_up_command(
         )?),
     };
 
+    if auth_disabled {
+        std::env::set_var("NEBULA_AUTH_DISABLED", "1");
+    }
+
     let listener = tokio::net::TcpListener::bind(meta_addr).await?;
     let meta_task = tokio::spawn(async move {
         let _ = axum::serve(listener, meta::server::build_router(store)).await;
     });
 
-    let sched_bin = resolve_sibling_binary("scheduler");
-    let gw_bin = resolve_sibling_binary("gateway");
+    let sched_args = vec![
+        "--listen-addr".to_string(),
+        format!("127.0.0.1:{scheduler_port}"),
+        "--meta-endpoint".to_string(),
+        meta_uri.clone(),
+    ];
+    let mut sched_task = tokio::spawn(async move { scheduler::run_from_args(sched_args).await });
 
-    let mut sched_child = tokio::process::Command::new(&sched_bin)
-        .args([
-            "--listen-addr",
-            &format!("127.0.0.1:{scheduler_port}"),
-            "--meta-endpoint",
-            &meta_uri,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            CliError::general(format!(
-                "failed to spawn scheduler ({}): {e}. Build with `cargo build -p scheduler -p gateway`.",
-                sched_bin.display()
-            ))
-        })?;
-
-    let mut gw_cmd = tokio::process::Command::new(&gw_bin);
-    gw_cmd
-        .args([
-            "--listen-addr",
-            &format!("0.0.0.0:{gateway_port}"),
-            "--meta-endpoint",
-            &meta_uri,
-        ])
-        .env("NEBULA_ROUTER_MODE", "embedded")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    if auth_disabled {
-        gw_cmd.env("NEBULA_AUTH_DISABLED", "1");
-    }
-    let mut gw_child = gw_cmd.spawn().map_err(|e| {
-        CliError::general(format!(
-            "failed to spawn gateway ({}): {e}. Build with `cargo build -p scheduler -p gateway`.",
-            gw_bin.display()
-        ))
-    })?;
+    let gw_args = vec![
+        "--listen-addr".to_string(),
+        format!("0.0.0.0:{gateway_port}"),
+        "--meta-endpoint".to_string(),
+        meta_uri.clone(),
+        "--router-mode".to_string(),
+        "embedded".to_string(),
+    ];
+    let mut gw_task = tokio::spawn(async move { gateway::run_from_args(gw_args).await });
 
     // Wait for health checks
     let http = reqwest::Client::builder()
@@ -332,7 +330,7 @@ pub async fn run_up_command(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    println!("\n=== Nebula Local Stack Ready (zero-etcd, zero-Postgres, embedded-router) ===");
+    println!("\n=== Nebula Single-Binary Local Stack Ready (in-process MetaStore + Scheduler + Gateway + Router) ===");
     println!(
         "  MetaStore:  {meta_uri} ({})",
         data_dir
@@ -353,12 +351,24 @@ pub async fn run_up_command(
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
-        _ = sched_child.wait() => { eprintln!("scheduler exited unexpectedly"); }
-        _ = gw_child.wait() => { eprintln!("gateway exited unexpectedly"); }
+        res = &mut sched_task => {
+            if let Ok(Err(e)) = res {
+                eprintln!("scheduler exited with error: {e}");
+            } else {
+                eprintln!("scheduler exited unexpectedly");
+            }
+        }
+        res = &mut gw_task => {
+            if let Ok(Err(e)) = res {
+                eprintln!("gateway exited with error: {e}");
+            } else {
+                eprintln!("gateway exited unexpectedly");
+            }
+        }
     }
 
-    let _ = sched_child.kill().await;
-    let _ = gw_child.kill().await;
+    sched_task.abort();
+    gw_task.abort();
     meta_task.abort();
     Ok(())
 }

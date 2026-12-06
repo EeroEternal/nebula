@@ -34,8 +34,13 @@ struct MetaMetrics {
     list_total: AtomicU64,
     cas_total: AtomicU64,
     lease_total: AtomicU64,
+    ephemeral_writes_total: AtomicU64,
     errors_total: AtomicU64,
     watch_streams_active: AtomicI64,
+}
+
+fn is_default_ephemeral_key(key: &str) -> bool {
+    key.starts_with("/stats/") || key.starts_with("/download_progress/")
 }
 
 impl MetaMetrics {
@@ -50,6 +55,9 @@ impl MetaMetrics {
                 "nebula_meta_requests_total{{op=\"list_prefix\"}} {}\n",
                 "nebula_meta_requests_total{{op=\"cas\"}} {}\n",
                 "nebula_meta_requests_total{{op=\"lease\"}} {}\n",
+                "# HELP nebula_meta_ephemeral_writes_total Total telemetry-plane ephemeral writes bypassing durable WAL/Raft\n",
+                "# TYPE nebula_meta_ephemeral_writes_total counter\n",
+                "nebula_meta_ephemeral_writes_total {}\n",
                 "# HELP nebula_meta_request_errors_total Total MetaStore HTTP RPC errors\n",
                 "# TYPE nebula_meta_request_errors_total counter\n",
                 "nebula_meta_request_errors_total {}\n",
@@ -63,6 +71,7 @@ impl MetaMetrics {
             self.list_total.load(Ordering::Relaxed),
             self.cas_total.load(Ordering::Relaxed),
             self.lease_total.load(Ordering::Relaxed),
+            self.ephemeral_writes_total.load(Ordering::Relaxed),
             self.errors_total.load(Ordering::Relaxed),
             self.watch_streams_active.load(Ordering::Relaxed),
         )
@@ -139,6 +148,12 @@ async fn handle_put(
     Json(req): Json<PutRequest>,
 ) -> Result<Json<RevisionResponse>, (StatusCode, String)> {
     state.metrics.put_total.fetch_add(1, Ordering::Relaxed);
+    if is_default_ephemeral_key(&req.key) {
+        state
+            .metrics
+            .ephemeral_writes_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
     let value =
         decode_bytes(&req.value_b64).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let rev = match req.lease_id {

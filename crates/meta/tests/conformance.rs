@@ -469,3 +469,90 @@ async fn three_node_raft_cluster_forwarding_and_leader_failover() {
     t2.abort();
     t3.abort();
 }
+
+#[cfg(feature = "raft")]
+#[tokio::test]
+async fn raft_ephemeral_prefix_bypasses_consensus_log() {
+    use meta::{RaftMetaConfig, RaftMetaStore};
+    use std::collections::BTreeMap;
+
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let mut peers = BTreeMap::new();
+    peers.insert(1, format!("http://{a1}"));
+
+    let store = RaftMetaStore::start(RaftMetaConfig::new(1, peers, None))
+        .await
+        .unwrap();
+    let app = store.build_combined_router();
+    let t1 = tokio::spawn(async move {
+        let _ = axum::serve(l1, app).await;
+    });
+    store.initialize_cluster().await.unwrap();
+
+    for _ in 0..50 {
+        if store.current_leader().await == Some(1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(store.current_leader().await, Some(1));
+
+    // Durable control-plane write advances Raft log.
+    store
+        .put("/deployments/qwen", b"replicas=2".to_vec(), None)
+        .await
+        .unwrap();
+    let log_idx_before = store.raft_handle().metrics().borrow().last_log_index;
+    assert!(log_idx_before.is_some());
+
+    // Subscribe to watch stream on telemetry prefix.
+    let mut stream = store.watch_prefix("/stats/", None).await.unwrap();
+
+    // High-frequency telemetry writes must bypass Raft consensus & WAL.
+    for i in 0..25u32 {
+        let payload = format!("pending={i}").into_bytes();
+        store
+            .put("/stats/qwen/0", payload, Some(60_000))
+            .await
+            .unwrap();
+    }
+    store
+        .put("/download_progress/qwen", b"80%".to_vec(), Some(60_000))
+        .await
+        .unwrap();
+
+    let log_idx_after = store.raft_handle().metrics().borrow().last_log_index;
+    assert_eq!(
+        log_idx_before, log_idx_after,
+        "ephemeral telemetry writes must not advance Raft log index"
+    );
+    assert_eq!(store.ephemeral_writes_total(), 26);
+
+    // Reads & prefix listing transparently see ephemeral entries.
+    assert_eq!(
+        store.get("/stats/qwen/0").await.unwrap().unwrap().0,
+        b"pending=24"
+    );
+    let listed = store.list_prefix("/stats/").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "/stats/qwen/0");
+
+    // Watch stream receives live ephemeral events.
+    let ev = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("watch timed out")
+        .expect("watch closed");
+    assert_eq!(ev.key, "/stats/qwen/0");
+
+    // Ephemeral delete also bypasses Raft log.
+    store.delete("/stats/qwen/0").await.unwrap();
+    assert!(store.get("/stats/qwen/0").await.unwrap().is_none());
+    assert_eq!(
+        log_idx_before,
+        store.raft_handle().metrics().borrow().last_log_index
+    );
+    assert_eq!(store.ephemeral_writes_total(), 27);
+
+    t1.abort();
+}

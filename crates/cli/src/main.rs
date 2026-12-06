@@ -5,6 +5,8 @@ mod client;
 mod config;
 mod context_cmd;
 mod error;
+mod gitops_cmd;
+mod mcp_cmd;
 mod meta_cmd;
 mod node_cmd;
 mod observe;
@@ -92,9 +94,22 @@ async fn run(mut args: Args, output: OutputFormat) -> CliResult {
     let token = args.token;
 
     match args.command {
-        Command::Serve { subcommand } => {
-            serve_cmd::run_serve_command(subcommand).await?;
-        }
+        Command::Serve { subcommand } => match subcommand {
+            serve_cmd::ServeCommand::Mcp => {
+                let ctx = mcp_cmd::McpContext {
+                    meta_endpoints: meta_endpoints.clone(),
+                    gateway_url: args.gateway_url.clone(),
+                    router_url: args.router_url.clone(),
+                    scheduler_url: args.scheduler_url.clone(),
+                    token: token.clone(),
+                    client: client.clone(),
+                };
+                mcp_cmd::run_mcp_server(ctx).await?;
+            }
+            other => {
+                serve_cmd::run_serve_command(other).await?;
+            }
+        },
         Command::Up {
             data_dir,
             meta_port,
@@ -256,6 +271,9 @@ async fn run(mut args: Args, output: OutputFormat) -> CliResult {
         Command::Meta { subcommand } => {
             meta_cmd::run_meta_command(subcommand, &meta_endpoints, &client, output).await?;
         }
+        Command::Plan { file } => {
+            gitops_cmd::run_plan_command(&file, &meta_endpoints, output).await?;
+        }
         Command::Apply {
             file,
             dry_run,
@@ -263,64 +281,19 @@ async fn run(mut args: Args, output: OutputFormat) -> CliResult {
             timeout,
             idempotency_key,
         } => {
-            let raw = std::fs::read_to_string(&file)?;
-            let req: ModelLoadRequest = serde_json::from_str(&raw)?;
-            let url = platform_url(&args.gateway_url, "/models/load");
-            if dry_run {
-                let preview = serde_json::json!({
-                    "dry_run": true,
-                    "method": "POST",
-                    "url": url,
-                    "payload": req,
-                });
-                if output == OutputFormat::Json {
-                    println!("{}", serde_json::to_string_pretty(&preview)?);
-                } else {
-                    println!(
-                        "[DRY-RUN] Would apply manifest '{}' -> POST {} (uid='{}', replicas={})",
-                        file.display(),
-                        url,
-                        req.model_uid,
-                        req.replicas
-                    );
-                }
-                return Ok(());
-            }
-            let resp = with_idempotency(
-                auth(client.post(&url), token.as_ref()).json(&req),
-                idempotency_key.as_deref(),
-            )
-            .send()
+            gitops_cmd::run_apply_command(gitops_cmd::ApplyOptions {
+                file: &file,
+                meta_endpoints: &meta_endpoints,
+                gateway_url: &args.gateway_url,
+                token: token.as_ref(),
+                client: &client,
+                dry_run,
+                wait,
+                timeout,
+                idempotency_key: idempotency_key.as_deref(),
+                output,
+            })
             .await?;
-            let resp = ensure_success(resp).await?;
-            let body: serde_json::Value = resp
-                .json()
-                .await
-                .unwrap_or_else(|_| serde_json::json!({"ok": true}));
-            let ready = if wait {
-                Some(
-                    wait_for_ready_replicas(&meta_endpoints, &req.model_uid, req.replicas, timeout)
-                        .await?,
-                )
-            } else {
-                None
-            };
-            if output == OutputFormat::Json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "ok": true,
-                        "model_uid": req.model_uid,
-                        "response": body,
-                        "ready_replicas": ready,
-                    }))?
-                );
-            } else {
-                println!("✓ Applied '{}' (uid='{}')", file.display(), req.model_uid);
-                if let Some(r) = ready {
-                    println!("✓ Converged: {r}/{} replicas Ready", req.replicas);
-                }
-            }
         }
         Command::Cluster { subcommand } => match subcommand {
             ClusterCommand::Status => {
