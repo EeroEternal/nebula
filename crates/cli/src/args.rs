@@ -52,7 +52,7 @@ pub struct Args {
         long = "meta-endpoint",
         visible_alias = "etcd-endpoint",
         env = "NEBULA_META_ENDPOINT",
-        default_value = "http://127.0.0.1:2379"
+        default_value = "nebula://127.0.0.1:2380"
     )]
     pub meta_endpoint: String,
 
@@ -97,7 +97,7 @@ impl Args {
     }
 
     pub fn meta_endpoints(&self) -> Vec<String> {
-        if self.meta_endpoint == "http://127.0.0.1:2379" {
+        if self.meta_endpoint == "nebula://127.0.0.1:2380" {
             if let Ok(legacy) = std::env::var("ETCD_ENDPOINT") {
                 if !legacy.trim().is_empty() {
                     return common::parse_etcd_endpoints(&legacy);
@@ -158,6 +158,11 @@ pub enum Command {
     Completions {
         /// Target shell
         shell: clap_complete::Shell,
+    },
+    /// Manage named multi-cluster CLI contexts (`~/.config/nebula/contexts.json`)
+    Context {
+        #[command(subcommand)]
+        subcommand: crate::context_cmd::ContextCommand,
     },
     /// Show CLI version and build metadata
     Version,

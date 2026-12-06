@@ -16,8 +16,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -82,6 +82,7 @@ struct LogInner {
 #[derive(Clone)]
 pub struct FileRaftLogStore {
     dir: Option<PathBuf>,
+    wal_file: Arc<std::sync::Mutex<Option<File>>>,
     inner: Arc<RwLock<LogInner>>,
 }
 
@@ -89,6 +90,7 @@ impl FileRaftLogStore {
     pub fn open(dir: Option<&Path>) -> Result<Self> {
         let mut inner = LogInner::default();
         let dir_buf = dir.map(Path::to_path_buf);
+        let mut wal_handle = None;
 
         if let Some(d) = &dir_buf {
             fs::create_dir_all(d)?;
@@ -97,15 +99,44 @@ impl FileRaftLogStore {
                 let bytes = fs::read(&meta_path)?;
                 inner.meta = serde_json::from_slice(&bytes)?;
             }
-            let logs_path = d.join("raft-logs.json");
-            if logs_path.exists() {
-                let bytes = fs::read(&logs_path)?;
-                inner.logs = serde_json::from_slice(&bytes)?;
+            let wal_path = d.join("raft-wal.log");
+            if wal_path.exists() {
+                let f = File::open(&wal_path)?;
+                let mut reader = BufReader::new(f);
+                let mut header = [0u8; 8];
+                loop {
+                    match reader.read_exact(&mut header) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                    let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+                    let expected_crc = u32::from_le_bytes(header[4..8].try_into().unwrap());
+                    let mut payload = vec![0u8; len];
+                    match reader.read_exact(&mut payload) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                    if crate::wal::crc32_ieee(&payload) != expected_crc {
+                        tracing::warn!(path = %wal_path.display(), "stopping raft WAL replay at checksum mismatch");
+                        break;
+                    }
+                    let entry: Entry<TypeConfig> = serde_json::from_slice(&payload)?;
+                    inner.logs.insert(entry.log_id.index, entry);
+                }
             }
+            wal_handle = Some(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal_path)?,
+            );
         }
 
         Ok(Self {
             dir: dir_buf,
+            wal_file: Arc::new(std::sync::Mutex::new(wal_handle)),
             inner: Arc::new(RwLock::new(inner)),
         })
     }
@@ -122,18 +153,68 @@ impl FileRaftLogStore {
         Ok(())
     }
 
-    fn persist_logs(
+    /// O(1) append-only CRC32-framed WAL write for normal Raft log appends.
+    fn append_wal_entries(&self, entries: &[Entry<TypeConfig>]) -> Result<(), StorageError<u64>> {
+        if self.dir.is_none() || entries.is_empty() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        for entry in entries {
+            let payload = serde_json::to_vec(entry).map_err(|e| StorageIOError::write_logs(&e))?;
+            let len: u32 = payload.len().try_into().map_err(|_| {
+                StorageIOError::write_logs(&std::io::Error::other("raft entry > u32::MAX"))
+            })?;
+            let crc = crate::wal::crc32_ieee(&payload);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&payload);
+        }
+        let mut guard = self.wal_file.lock().expect("raft wal mutex poisoned");
+        if let Some(file) = guard.as_mut() {
+            file.write_all(&buf)
+                .map_err(|e| StorageIOError::write_logs(&e))?;
+            file.sync_data()
+                .map_err(|e| StorageIOError::write_logs(&e))?;
+        }
+        Ok(())
+    }
+
+    /// Compact/rewrite WAL atomically on truncate or purge.
+    fn rewrite_wal_logs(
         &self,
         logs: &BTreeMap<u64, Entry<TypeConfig>>,
     ) -> Result<(), StorageError<u64>> {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec(logs).map_err(|e| StorageIOError::write_logs(&e))?;
-        let tmp = dir.join("raft-logs.json.tmp");
-        let dst = dir.join("raft-logs.json");
-        fs::write(&tmp, &bytes).map_err(|e| StorageIOError::write_logs(&e))?;
+        let tmp = dir.join("raft-wal.log.tmp");
+        let dst = dir.join("raft-wal.log");
+        {
+            let mut f = File::create(&tmp).map_err(|e| StorageIOError::write_logs(&e))?;
+            for entry in logs.values() {
+                let payload =
+                    serde_json::to_vec(entry).map_err(|e| StorageIOError::write_logs(&e))?;
+                let len: u32 = payload.len().try_into().map_err(|_| {
+                    StorageIOError::write_logs(&std::io::Error::other("raft entry > u32::MAX"))
+                })?;
+                let crc = crate::wal::crc32_ieee(&payload);
+                f.write_all(&len.to_le_bytes())
+                    .map_err(|e| StorageIOError::write_logs(&e))?;
+                f.write_all(&crc.to_le_bytes())
+                    .map_err(|e| StorageIOError::write_logs(&e))?;
+                f.write_all(&payload)
+                    .map_err(|e| StorageIOError::write_logs(&e))?;
+            }
+            f.sync_all().map_err(|e| StorageIOError::write_logs(&e))?;
+        }
         fs::rename(&tmp, &dst).map_err(|e| StorageIOError::write_logs(&e))?;
+        let new_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&dst)
+            .map_err(|e| StorageIOError::write_logs(&e))?;
+        let mut guard = self.wal_file.lock().expect("raft wal mutex poisoned");
+        *guard = Some(new_file);
         Ok(())
     }
 }
@@ -201,11 +282,12 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
         I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
+        let batch: Vec<Entry<TypeConfig>> = entries.into_iter().collect();
         let mut inner = self.inner.write().await;
-        for entry in entries {
-            inner.logs.insert(entry.log_id.index, entry);
+        for entry in &batch {
+            inner.logs.insert(entry.log_id.index, entry.clone());
         }
-        let res = self.persist_logs(&inner.logs);
+        let res = self.append_wal_entries(&batch);
         drop(inner);
         match res {
             Ok(()) => {
@@ -222,7 +304,7 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
         for k in keys {
             inner.logs.remove(&k);
         }
-        self.persist_logs(&inner.logs)
+        self.rewrite_wal_logs(&inner.logs)
     }
 
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
@@ -233,7 +315,7 @@ impl RaftLogStorage<TypeConfig> for FileRaftLogStore {
         }
         inner.meta.last_purged = Some(log_id);
         self.persist_meta(&inner.meta)?;
-        self.persist_logs(&inner.logs)
+        self.rewrite_wal_logs(&inner.logs)
     }
 }
 

@@ -1,7 +1,7 @@
-//! Postgres-backed API keys for machine integration (I1.5).
+//! MetaStore-backed API keys for machine integration (zero PostgreSQL).
 //!
-//! Env tokens (`NEBULA_AUTH_TOKENS`) remain supported; when `NEBULA_PLATFORM_DB_URL` is set,
-//! Bearer tokens are also looked up in `platform_api_keys`.
+//! Env tokens (`NEBULA_AUTH_TOKENS`) remain supported; Bearer tokens are also
+//! looked up in MetaStore under `/platform/api_keys/{sha256_hash}`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -17,12 +17,14 @@ use axum::{
 use common::auth::{
     self, parse_auth_from_env, AuthConfig, AuthContext, RateWindow, Role, TokenBinding,
 };
+use meta::{MetaStore, MetaStoreHandle};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
 
 use crate::state::AppState;
+
+const API_KEY_PREFIX: &str = "/platform/api_keys/";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApiKeyScope {
@@ -62,45 +64,26 @@ pub struct ApiKeyRecord {
     pub tenant_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredApiKey {
+    name: String,
+    role: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    revoked: bool,
+}
+
 #[derive(Clone)]
 pub struct ApiKeyStore {
-    pool: PgPool,
+    meta: Arc<MetaStoreHandle>,
 }
 
 impl ApiKeyStore {
-    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect(database_url)
-            .await?;
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
-    }
-
-    async fn ensure_schema(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS platform_api_keys (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                name TEXT NOT NULL,
-                key_hash TEXT NOT NULL UNIQUE,
-                role TEXT NOT NULL CHECK (role IN ('viewer', 'operator', 'admin')),
-                scopes TEXT[] NOT NULL DEFAULT '{inference,control}',
-                tenant_id TEXT,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                revoked_at TIMESTAMPTZ
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_platform_api_keys_hash ON platform_api_keys(key_hash) WHERE revoked_at IS NULL",
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+    pub fn new(meta: Arc<MetaStoreHandle>) -> Self {
+        Self { meta }
     }
 
     pub fn hash_key(raw: &str) -> String {
@@ -108,36 +91,31 @@ impl ApiKeyStore {
         hex::encode(digest)
     }
 
-    pub async fn lookup(&self, raw_token: &str) -> Result<Option<ApiKeyRecord>, sqlx::Error> {
+    pub async fn lookup(&self, raw_token: &str) -> anyhow::Result<Option<ApiKeyRecord>> {
         let key_hash = Self::hash_key(raw_token);
-        let row = sqlx::query_as::<_, (String, String, Vec<String>, Option<String>)>(
-            r#"
-            SELECT name, role, scopes, tenant_id
-            FROM platform_api_keys
-            WHERE key_hash = $1 AND revoked_at IS NULL
-            LIMIT 1
-            "#,
-        )
-        .bind(&key_hash)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        Ok(row.map(|(name, role, scopes, tenant_id)| {
-            let role = match role.to_ascii_lowercase().as_str() {
-                "admin" => Role::Admin,
-                "operator" => Role::Operator,
-                _ => Role::Viewer,
-            };
-            let scopes = scopes
-                .iter()
-                .filter_map(|s| ApiKeyScope::parse(s))
-                .collect();
-            ApiKeyRecord {
-                principal: name,
-                role,
-                scopes,
-                tenant_id,
-            }
+        let key = format!("{API_KEY_PREFIX}{key_hash}");
+        let Some((bytes, _)) = self.meta.get(&key).await? else {
+            return Ok(None);
+        };
+        let stored: StoredApiKey = serde_json::from_slice(&bytes)?;
+        if stored.revoked {
+            return Ok(None);
+        }
+        let role = match stored.role.to_ascii_lowercase().as_str() {
+            "admin" => Role::Admin,
+            "operator" => Role::Operator,
+            _ => Role::Viewer,
+        };
+        let scopes = stored
+            .scopes
+            .iter()
+            .filter_map(|s| ApiKeyScope::parse(s))
+            .collect();
+        Ok(Some(ApiKeyRecord {
+            principal: stored.name,
+            role,
+            scopes,
+            tenant_id: stored.tenant_id,
         }))
     }
 }
@@ -155,36 +133,11 @@ impl AsRef<AuthConfig> for GatewayAuth {
     }
 }
 
-pub async fn build_gateway_auth() -> GatewayAuth {
+pub fn build_gateway_auth(meta: Arc<MetaStoreHandle>) -> GatewayAuth {
     let env = parse_auth_from_env();
-    let (api_keys, webhooks) = match std::env::var("NEBULA_PLATFORM_DB_URL")
-        .or_else(|_| std::env::var("NEBULA_BFF_DATABASE_URL"))
-    {
-        Ok(url) if !url.trim().is_empty() => {
-            let api_keys = match ApiKeyStore::connect(&url).await {
-                Ok(store) => {
-                    tracing::info!("platform API key store enabled (Postgres)");
-                    Some(Arc::new(store))
-                }
-                Err(e) => {
-                    tracing::error!(error=%e, "failed to connect platform API key database");
-                    None
-                }
-            };
-            let webhooks = match crate::platform_webhooks::WebhookStore::connect(&url).await {
-                Ok(store) => {
-                    tracing::info!("platform webhook store enabled (Postgres)");
-                    Some(Arc::new(store))
-                }
-                Err(e) => {
-                    tracing::error!(error=%e, "failed to connect platform webhook database");
-                    None
-                }
-            };
-            (api_keys, webhooks)
-        }
-        _ => (None, None),
-    };
+    let api_keys = Some(Arc::new(ApiKeyStore::new(meta.clone())));
+    let webhooks = Some(Arc::new(crate::platform_webhooks::WebhookStore::new(meta)));
+    tracing::info!("platform API key & webhook stores enabled (MetaStore)");
     GatewayAuth {
         env,
         api_keys,

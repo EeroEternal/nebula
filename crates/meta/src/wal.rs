@@ -208,7 +208,7 @@ impl LogStorage for WalStorage {
 }
 
 /// Standard IEEE 802.3 CRC-32 (polynomial 0xEDB88320), zero external dependencies.
-fn crc32_ieee(bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &b in bytes {
         crc ^= b as u32;

@@ -8,7 +8,7 @@ Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--meta-endpoint`（别名 `--etcd-endpoint`） | `NEBULA_META_ENDPOINT`（兼容 `ETCD_ENDPOINT`） | `http://127.0.0.1:2379` | MetaStore 地址，支持 `nebula://`、`etcd://`、`local://`、`memory://`（逗号分隔多端点） |
+| `--meta-endpoint`（别名 `--etcd-endpoint`） | `NEBULA_META_ENDPOINT`（兼容 `ETCD_ENDPOINT`） | `nebula://127.0.0.1:2380` | MetaStore 地址，支持 `nebula://`、`etcd://`、`local://`、`memory://`（逗号分隔多端点） |
 | `--gateway-url` | `NEBULA_GATEWAY_URL` | `http://127.0.0.1:8081` | Gateway HTTP 入口 |
 | `--router-url` | `NEBULA_ROUTER_URL` | `http://127.0.0.1:8080` | Router HTTP 入口 |
 | `--scheduler-url` | `NEBULA_SCHEDULER_URL` | `http://127.0.0.1:8082` | Scheduler HTTP 入口 |
@@ -37,6 +37,11 @@ nebula serve meta --node-id 1 --listen 0.0.0.0:2381 --peers "$PEERS" --data-dir 
 
 # 千卡/万卡 Watch Fan-out 代理层
 nebula serve meta --listen 0.0.0.0:2380 --proxy-upstream "nebula://m1:2381,nebula://m2:2382,nebula://m3:2383"
+
+# 多集群上下文管理（~/.config/nebula/contexts.json）
+nebula context set prod --meta-endpoint "nebula://m1:2381,nebula://m2:2382,nebula://m3:2383" --gateway-url "http://gw:8081"
+nebula context use prod
+nebula context list --json
 
 # Agent 自省与 Shell 补全
 nebula version --json
