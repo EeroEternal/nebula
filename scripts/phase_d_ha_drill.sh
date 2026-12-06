@@ -131,7 +131,7 @@ kill_by_listen() {
 }
 
 # Record old pids for safety
-pgrep -af 'nebula-gateway|nebula-router|nebula-schedule' >"$LOG_DIR/before-expand.ps" || true
+pgrep -af 'gateway|router|nebula-schedule' >"$LOG_DIR/before-expand.ps" || true
 
 kill_by_listen 8081
 kill_by_listen 18081
@@ -141,14 +141,14 @@ kill_by_listen 18082
 sleep 1
 
 log "Starting router-a/b"
-nohup "$BIN/nebula-router" \
+nohup "$BIN/router" \
   --listen-addr 0.0.0.0:19081 \
   --etcd-endpoint "$ETCD_EP" \
   --model-uid "$MODEL_UID" \
   >"$LOG_DIR/router-a.log" 2>&1 &
 echo $! >"$LOG_DIR/router-a.pid"
 
-nohup "$BIN/nebula-router" \
+nohup "$BIN/router" \
   --listen-addr 0.0.0.0:19082 \
   --etcd-endpoint "$ETCD_EP" \
   --model-uid "$MODEL_UID" \
@@ -156,14 +156,14 @@ nohup "$BIN/nebula-router" \
 echo $! >"$LOG_DIR/router-b.pid"
 
 log "Starting gateway-a/b"
-nohup "$BIN/nebula-gateway" \
+nohup "$BIN/gateway" \
   --listen-addr 0.0.0.0:18091 \
   --router-url http://127.0.0.1:18081 \
   --bff-url http://127.0.0.1:18090 \
   >"$LOG_DIR/gateway-a.log" 2>&1 &
 echo $! >"$LOG_DIR/gateway-a.pid"
 
-nohup "$BIN/nebula-gateway" \
+nohup "$BIN/gateway" \
   --listen-addr 0.0.0.0:18092 \
   --router-url http://127.0.0.1:18081 \
   --bff-url http://127.0.0.1:18090 \
@@ -171,7 +171,7 @@ nohup "$BIN/nebula-gateway" \
 echo $! >"$LOG_DIR/gateway-b.pid"
 
 log "Starting scheduler-a/b"
-nohup "$BIN/nebula-scheduler" \
+nohup "$BIN/scheduler" \
   --etcd-endpoint "$ETCD_EP" \
   --default-node-id node_gpu0 \
   --default-port 10814 \
@@ -179,7 +179,7 @@ nohup "$BIN/nebula-scheduler" \
   >"$LOG_DIR/scheduler-a.log" 2>&1 &
 echo $! >"$LOG_DIR/scheduler-a.pid"
 
-nohup "$BIN/nebula-scheduler" \
+nohup "$BIN/scheduler" \
   --etcd-endpoint "$ETCD_EP" \
   --default-node-id node_gpu0 \
   --default-port 10814 \
@@ -270,7 +270,7 @@ else
   fi
 fi
 # restore gateway-a
-nohup "$BIN/nebula-gateway" --listen-addr 0.0.0.0:18091 --router-url http://127.0.0.1:18081 --bff-url http://127.0.0.1:18090 >"$LOG_DIR/gateway-a.log" 2>&1 &
+nohup "$BIN/gateway" --listen-addr 0.0.0.0:18091 --router-url http://127.0.0.1:18081 --bff-url http://127.0.0.1:18090 >"$LOG_DIR/gateway-a.log" 2>&1 &
 echo $! >"$LOG_DIR/gateway-a.pid"
 sleep 1
 
@@ -294,7 +294,7 @@ else
   append_row "杀 router 副本 (a)" "FAIL" "${RATE}%" "${RTO}ms" "$PROBE"
   RT_A_RES=FAIL
 fi
-nohup "$BIN/nebula-router" --listen-addr 0.0.0.0:19081 --etcd-endpoint "$ETCD_EP" --model-uid "$MODEL_UID" >"$LOG_DIR/router-a.log" 2>&1 &
+nohup "$BIN/router" --listen-addr 0.0.0.0:19081 --etcd-endpoint "$ETCD_EP" --model-uid "$MODEL_UID" >"$LOG_DIR/router-a.log" 2>&1 &
 echo $! >"$LOG_DIR/router-a.pid"
 sleep 1
 
@@ -340,10 +340,10 @@ fi
 
 # resurrect old leader (fencing: should become follower 503)
 if [ "$LEADER_PORT" = "18082" ]; then
-  nohup "$BIN/nebula-scheduler" --etcd-endpoint "$ETCD_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18082 >"$LOG_DIR/scheduler-a.log" 2>&1 &
+  nohup "$BIN/scheduler" --etcd-endpoint "$ETCD_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18082 >"$LOG_DIR/scheduler-a.log" 2>&1 &
   echo $! >"$LOG_DIR/scheduler-a.pid"
 else
-  nohup "$BIN/nebula-scheduler" --etcd-endpoint "$ETCD_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18083 >"$LOG_DIR/scheduler-b.log" 2>&1 &
+  nohup "$BIN/scheduler" --etcd-endpoint "$ETCD_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18083 >"$LOG_DIR/scheduler-b.log" 2>&1 &
   echo $! >"$LOG_DIR/scheduler-b.pid"
 fi
 sleep 3
@@ -424,12 +424,12 @@ fi
 docker start ha-etcd3 >/dev/null || true
 
 # ---------------------------------------------------------------------------
-# 6. GPU node offline (stop nebula-node briefly; keep vLLM container)
+# 6. GPU node offline (stop node briefly; keep vLLM container)
 # ---------------------------------------------------------------------------
-log "=== Scenario: stop nebula-node (GPU host agent) ==="
-NODE_PID=$(pgrep -f 'target/release/nebula-node' | head -1 || true)
+log "=== Scenario: stop node (GPU host agent) ==="
+NODE_PID=$(pgrep -f 'target/release/node' | head -1 || true)
 if [ -z "$NODE_PID" ]; then
-  append_row "下线 GPU 节点 agent" "SKIP" "n/a" "n/a" "nebula-node not running"
+  append_row "下线 GPU 节点 agent" "SKIP" "n/a" "n/a" "node not running"
   NODE_RES=SKIP
 else
   # snapshot endpoints
@@ -450,7 +450,7 @@ else
   ENG=$(docker ps --filter name=nebula-gemma4_31b-1 --format '{{.Status}}' || true)
   log "engine container: $ENG"
   # restart node
-  nohup "$BIN/nebula-node" \
+  nohup "$BIN/node" \
     --node-id node_gpu0 \
     --etcd-endpoint "$ETCD_EP" \
     --vllm-docker-image vllm/vllm-openai:v0.22.1-cu129 \

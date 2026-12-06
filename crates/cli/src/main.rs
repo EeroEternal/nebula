@@ -1,4 +1,5 @@
 mod args;
+mod bench_cmd;
 mod chat;
 mod client;
 mod config;
@@ -11,7 +12,7 @@ mod serve_cmd;
 
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use common::{ClusterStatus, ModelLoadRequest};
 use meta::{MetaStore, MetaStoreHandle};
 use reqwest::Client;
@@ -60,6 +61,53 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
     match args.command {
         Command::Serve { subcommand } => {
             serve_cmd::run_serve_command(subcommand).await?;
+        }
+        Command::Up {
+            data_dir,
+            meta_port,
+            scheduler_port,
+            gateway_port,
+            auth_disabled,
+        } => {
+            serve_cmd::run_up_command(
+                data_dir,
+                meta_port,
+                scheduler_port,
+                gateway_port,
+                auth_disabled,
+            )
+            .await?;
+        }
+        Command::Benchmark {
+            model,
+            prompt,
+            requests,
+            concurrency,
+            max_tokens,
+        } => {
+            bench_cmd::run_benchmark(
+                &client,
+                &args.gateway_url,
+                token.as_ref(),
+                &model,
+                &prompt,
+                requests,
+                concurrency,
+                max_tokens,
+                output,
+            )
+            .await?;
+        }
+        Command::Completions { shell } => {
+            use std::io::Write;
+            let mut cmd = Args::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "nebula", &mut buf);
+            if let Err(e) = std::io::stdout().write_all(&buf) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(e.into());
+                }
+            }
         }
         Command::Version => {
             let info = serde_json::json!({
@@ -141,6 +189,7 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
                 &args.gateway_url,
                 &args.router_url,
                 &args.scheduler_url,
+                &args.observe_url,
                 &client,
                 output,
             )

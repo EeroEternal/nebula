@@ -55,7 +55,7 @@ require kubectl
 require curl
 
 [ -n "$CONTROL_HOST" ] || die "set CONTROL_HOST to the control-node IP reachable from the Pod"
-[ -x "$BIN_DIR/nebula-gateway" ] || die "nebula-gateway not found at $BIN_DIR/nebula-gateway"
+[ -x "$BIN_DIR/gateway" ] || die "gateway not found at $BIN_DIR/gateway"
 
 DIRECT_URL="http://127.0.0.1:${ENGINE_PORT}"
 REMOTE_URL="http://${CONTROL_HOST}:${REMOTE_PORT}"
@@ -69,7 +69,7 @@ start_gateways() {
     log "remote gateway :$REMOTE_PORT already up"
   else
     log "starting remote gateway :$REMOTE_PORT (mode=remote)"
-    NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=remote nohup "$BIN_DIR/nebula-gateway" \
+    NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=remote nohup "$BIN_DIR/gateway" \
       --listen-addr "0.0.0.0:$REMOTE_PORT" \
       --router-url "http://127.0.0.1:$ROUTER_PORT" \
       --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/gw-remote.log" 2>&1 &
@@ -78,7 +78,7 @@ start_gateways() {
     log "embedded gateway :$EMBED_PORT already up"
   else
     log "starting embedded gateway :$EMBED_PORT (mode=embedded)"
-    NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=embedded nohup "$BIN_DIR/nebula-gateway" \
+    NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=embedded nohup "$BIN_DIR/gateway" \
       --listen-addr "0.0.0.0:$EMBED_PORT" \
       --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/gw-embedded.log" 2>&1 &
   fi

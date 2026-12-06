@@ -22,7 +22,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN=${BIN:-$ROOT/target/debug/nebula-gateway}
+BIN=${BIN:-$ROOT/target/debug/gateway}
 W=${W:-$ROOT/logs/ha-quota-drill}
 ETCD_EP=http://127.0.0.1:12379
 GA=http://127.0.0.1:18091
@@ -38,7 +38,7 @@ adm() { echo "${1%% *}"; }
 deny() { echo "$1" | awk '{print $2}'; }
 
 pids=()
-stop_gateways() { pkill -f "nebula-gateway --listen-addr 127.0.0.1:1809" 2>/dev/null; sleep 1; }
+stop_gateways() { pkill -f "gateway --listen-addr 127.0.0.1:1809" 2>/dev/null; sleep 1; }
 cleanup() {
   stop_gateways
   for p in "${pids[@]:-}"; do kill "$p" 2>/dev/null; done
@@ -46,7 +46,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[ -x "$BIN" ] || { echo "gateway binary missing: $BIN (cargo build -p nebula-gateway)" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "gateway binary missing: $BIN (cargo build -p gateway)" >&2; exit 1; }
 command -v etcd >/dev/null || { echo "etcd not installed" >&2; exit 1; }
 mkdir -p "$W"
 
@@ -215,7 +215,7 @@ else
 fi
 
 say "T6 leave: stop gateway-A (SIGTERM → deregister), B takes the whole limit"
-pkill -f "nebula-gateway --listen-addr 127.0.0.1:18091" 2>/dev/null
+pkill -f "gateway --listen-addr 127.0.0.1:18091" 2>/dev/null
 for _ in $(seq 1 20); do
   [ "$(qmetrics "$GB" nebula_gateway_quota_members)" = "1" ] && break
   sleep 0.5
@@ -246,7 +246,7 @@ else
 fi
 
 say "T8 untrusted membership view must fail closed, not guess"
-pkill -f "nebula-gateway --listen-addr 127.0.0.1:18092" 2>/dev/null
+pkill -f "gateway --listen-addr 127.0.0.1:18092" 2>/dev/null
 sleep 0.5
 # stale window shorter than the refresh interval = the view can never be trusted
 export NEBULA_GATEWAY_QUOTA_VIEW_STALE_MS=1
