@@ -142,7 +142,7 @@ async fn main() {
         None
     };
 
-    let auth = build_gateway_auth().await;
+    let auth = build_gateway_auth(Arc::new(store.clone()));
 
     let metrics = Arc::new(metrics::Metrics::default());
     let dual_write = common::DualWriteEmitter::from_env(

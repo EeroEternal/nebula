@@ -4,7 +4,6 @@ members = [
   "crates/common",
   "crates/control",
   "crates/meta",
-  "crates/bff",
   "crates/router",
   "crates/scheduler",
   "crates/gateway",

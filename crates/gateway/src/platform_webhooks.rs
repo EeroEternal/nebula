@@ -1,24 +1,35 @@
-//! Operation webhook subscriptions and delivery (I2.5).
+//! Operation webhook subscriptions and delivery backed by MetaStore (zero PostgreSQL).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use control::{get_operation, Operation, OperationStatus};
 use hmac::{Hmac, Mac};
-use meta::MetaStoreHandle;
+use meta::{MetaStore, MetaStoreHandle};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
+
+const WEBHOOK_PREFIX: &str = "/platform/webhooks/";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookSubscription {
     pub id: String,
     pub name: String,
     pub url: String,
+    pub principal: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredWebhook {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub secret: String,
     pub principal: String,
     pub created_at_ms: i64,
 }
@@ -32,42 +43,19 @@ pub struct CreateWebhookRequest {
 
 #[derive(Clone)]
 pub struct WebhookStore {
-    pool: PgPool,
+    meta: Arc<MetaStoreHandle>,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 impl WebhookStore {
-    pub async fn connect(database_url: &str) -> Result<Self, sqlx::Error> {
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect(database_url)
-            .await?;
-        let store = Self { pool };
-        store.ensure_schema().await?;
-        Ok(store)
-    }
-
-    async fn ensure_schema(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS platform_webhook_subscriptions (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                name TEXT NOT NULL,
-                url TEXT NOT NULL,
-                secret TEXT NOT NULL,
-                principal TEXT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                revoked_at TIMESTAMPTZ
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
-        sqlx::query(
-            "CREATE INDEX IF NOT EXISTS idx_platform_webhooks_principal ON platform_webhook_subscriptions(principal) WHERE revoked_at IS NULL",
-        )
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+    pub fn new(meta: Arc<MetaStoreHandle>) -> Self {
+        Self { meta }
     }
 
     fn validate_url(url: &str) -> Result<(), String> {
@@ -86,85 +74,73 @@ impl WebhookStore {
         if req.secret.len() < 16 {
             return Err("secret must be at least 16 characters".to_string());
         }
-        let row = sqlx::query_as::<_, (String, String, String, i64)>(
-            r#"
-            INSERT INTO platform_webhook_subscriptions (name, url, secret, principal)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id::text, name, url, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
-            "#,
-        )
-        .bind(&req.name)
-        .bind(&req.url)
-        .bind(&req.secret)
-        .bind(principal)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
+        let id = Uuid::new_v4().to_string();
+        let created_at_ms = now_ms();
+        let stored = StoredWebhook {
+            id: id.clone(),
+            name: req.name.clone(),
+            url: req.url.clone(),
+            secret: req.secret,
+            principal: principal.to_string(),
+            created_at_ms,
+        };
+        let bytes = serde_json::to_vec(&stored).map_err(|e| e.to_string())?;
+        self.meta
+            .put(&format!("{WEBHOOK_PREFIX}{id}"), bytes, None)
+            .await
+            .map_err(|e| e.to_string())?;
 
         Ok(WebhookSubscription {
-            id: row.0,
-            name: row.1,
-            url: row.2,
+            id,
+            name: req.name,
+            url: req.url,
             principal: principal.to_string(),
-            created_at_ms: row.3,
+            created_at_ms,
         })
     }
 
-    pub async fn list(&self, principal: &str) -> Result<Vec<WebhookSubscription>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, String, String, i64)>(
-            r#"
-            SELECT id::text, name, url, (EXTRACT(EPOCH FROM created_at) * 1000)::bigint
-            FROM platform_webhook_subscriptions
-            WHERE principal = $1 AND revoked_at IS NULL
-            ORDER BY created_at DESC
-            "#,
-        )
-        .bind(principal)
-        .fetch_all(&self.pool)
-        .await?;
-
-        Ok(rows
+    pub async fn list(&self, principal: &str) -> anyhow::Result<Vec<WebhookSubscription>> {
+        let items = self.meta.list_prefix(WEBHOOK_PREFIX).await?;
+        let mut out: Vec<WebhookSubscription> = items
             .into_iter()
-            .map(|(id, name, url, created_at_ms)| WebhookSubscription {
-                id,
-                name,
-                url,
-                principal: principal.to_string(),
-                created_at_ms,
+            .filter_map(|(_, bytes, _)| serde_json::from_slice::<StoredWebhook>(&bytes).ok())
+            .filter(|w| w.principal == principal)
+            .map(|w| WebhookSubscription {
+                id: w.id,
+                name: w.name,
+                url: w.url,
+                principal: w.principal,
+                created_at_ms: w.created_at_ms,
             })
-            .collect())
+            .collect();
+        out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+        Ok(out)
     }
 
-    pub async fn revoke(&self, principal: &str, id: &str) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            r#"
-            UPDATE platform_webhook_subscriptions
-            SET revoked_at = now()
-            WHERE id::text = $1 AND principal = $2 AND revoked_at IS NULL
-            "#,
-        )
-        .bind(id)
-        .bind(principal)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+    pub async fn revoke(&self, principal: &str, id: &str) -> anyhow::Result<bool> {
+        let key = format!("{WEBHOOK_PREFIX}{id}");
+        let Some((bytes, _)) = self.meta.get(&key).await? else {
+            return Ok(false);
+        };
+        let stored: StoredWebhook = serde_json::from_slice(&bytes)?;
+        if stored.principal != principal {
+            return Ok(false);
+        }
+        self.meta.delete(&key).await?;
+        Ok(true)
     }
 
     async fn list_delivery_targets(
         &self,
         principal: &str,
-    ) -> Result<Vec<(String, String)>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, String)>(
-            r#"
-            SELECT url, secret
-            FROM platform_webhook_subscriptions
-            WHERE principal = $1 AND revoked_at IS NULL
-            "#,
-        )
-        .bind(principal)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows)
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let items = self.meta.list_prefix(WEBHOOK_PREFIX).await?;
+        Ok(items
+            .into_iter()
+            .filter_map(|(_, bytes, _)| serde_json::from_slice::<StoredWebhook>(&bytes).ok())
+            .filter(|w| w.principal == principal)
+            .map(|w| (w.url, w.secret))
+            .collect())
     }
 }
 
@@ -294,17 +270,7 @@ pub async fn platform_list_webhooks(
         return resp;
     }
     let Some(store) = &st.auth.webhooks else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "message": "webhook store unavailable (set NEBULA_PLATFORM_DB_URL)",
-                    "code": "service_unavailable",
-                    "type": "configuration_error",
-                }
-            })),
-        )
-            .into_response();
+        return service_unavailable();
     };
     match store.list(&ctx.principal).await {
         Ok(items) => (StatusCode::OK, Json(json!({ "webhooks": items }))).into_response(),
@@ -362,7 +328,7 @@ fn service_unavailable() -> Response {
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
             "error": {
-                "message": "webhook store unavailable (set NEBULA_PLATFORM_DB_URL)",
+                "message": "webhook store unavailable",
                 "code": "service_unavailable",
                 "type": "configuration_error",
             }

@@ -24,7 +24,6 @@ uuid.workspace = true
 
 chrono.workspace = true
 
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres"] }
 sha2 = "0.10"
 hex = "0.4"
 hmac = "0.12"

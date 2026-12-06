@@ -454,6 +454,43 @@ async fn run_overview(
             );
         }
     }
+
+    if let Some(eps) = &overview.endpoints {
+        if !eps.is_empty() {
+            println!("\n[Active Endpoints]");
+            println!(
+                "  {:<20} {:<4} {:<10} {:<16} {:<10} {:<8} {:<8}",
+                "Model UID", "Rep", "Status", "Node", "Run/Wait", "KV%", "Hit%"
+            );
+            for e in eps {
+                let rw = match (e.running_requests, e.waiting_requests) {
+                    (Some(r), Some(w)) => format!("{r}/{w}"),
+                    _ => e
+                        .pending_requests
+                        .map(|p| format!("p={p}"))
+                        .unwrap_or_else(|| "-".into()),
+                };
+                let kv = e
+                    .kv_cache_usage
+                    .map(|v| format!("{:.0}%", v * 100.0))
+                    .unwrap_or_else(|| "-".into());
+                let hit = e
+                    .prefix_cache_hit_rate
+                    .map(|v| format!("{:.0}%", v * 100.0))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "  {:<20} {:<4} {:<10} {:<16} {:<10} {:<8} {:<8}",
+                    e.model_uid,
+                    e.replica_id,
+                    format!("{:?}", e.status),
+                    e.node_id,
+                    rw,
+                    kv,
+                    hit
+                );
+            }
+        }
+    }
     println!();
     Ok(())
 }

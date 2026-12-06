@@ -22,7 +22,7 @@ Hard limit **80 lines**, machine-checked by [`scripts/check_agents_budget.sh`](s
 | Read-only observe / triage / troubleshoot | skill [`diagnose-nebula`](.agents/skills/diagnose-nebula/SKILL.md), [`docs/manual/observability.md`](docs/manual/observability.md) |
 | KV affinity / `pd_split` / prefix tuning | skill [`tune-nebula-kv`](.agents/skills/tune-nebula-kv/SKILL.md), [`docs/dev/kv-governance.md`](docs/dev/kv-governance.md) |
 | Break-glass Raft / MetaStore recovery | skill [`recover-nebula-control-plane`](.agents/skills/recover-nebula-control-plane/SKILL.md) |
-| `git stash` / SQL / design docs | skills `git-stash-safe`, `add-sql-migration`, `verify-design-doc` |
+| `git stash` / design docs | skills `git-stash-safe`, `verify-design-doc` |
 | Release / PR review / local CI push | skills `release`, `review`, `pre-push-local-gates` |
 | MetaStore / HA / K8s / engineering / commits | [`docs/dev/metad.md`](docs/dev/metad.md), [`docs/arch/ha.md`](docs/arch/ha.md), [`docs/dev/k8s.md`](docs/dev/k8s.md), [`engineering.md`](docs/ai/agents/engineering.md), [`commit-style.md`](docs/ai/agents/commit-style.md) |
 
@@ -46,4 +46,4 @@ Hard limit **80 lines**, machine-checked by [`scripts/check_agents_budget.sh`](s
 Authoritative skills: `.agents/skills/`.
 
 - **Nebula Ops**: `deploy-nebula-cluster` · `operate-nebula` · `diagnose-nebula` · `tune-nebula-kv` · `recover-nebula-control-plane`
-- **Repo / Dev**: `git-stash-safe` · `add-sql-migration` · `promote-lesson` · `verify-design-doc` · `pre-push-local-gates` · `release` · `review` · `api-key-lifecycle-security`
+- **Repo / Dev**: `git-stash-safe` · `promote-lesson` · `verify-design-doc` · `pre-push-local-gates` · `release` · `review` · `api-key-lifecycle-security`

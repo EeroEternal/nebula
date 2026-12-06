@@ -3,6 +3,7 @@ mod bench_cmd;
 mod chat;
 mod client;
 mod config;
+mod context_cmd;
 mod error;
 mod meta_cmd;
 mod node_cmd;
@@ -51,7 +52,39 @@ async fn main() {
     }
 }
 
-async fn run(args: Args, output: OutputFormat) -> CliResult {
+async fn run(mut args: Args, output: OutputFormat) -> CliResult {
+    // Apply active saved context as fallback when defaults are still in effect.
+    if let Some(ctx) = context_cmd::load_active_context() {
+        if args.meta_endpoint == "nebula://127.0.0.1:2380" {
+            if let Some(ep) = ctx.meta_endpoint {
+                args.meta_endpoint = ep;
+            }
+        }
+        if args.gateway_url == "http://127.0.0.1:8081" {
+            if let Some(u) = ctx.gateway_url {
+                args.gateway_url = u;
+            }
+        }
+        if args.router_url == "http://127.0.0.1:8080" {
+            if let Some(u) = ctx.router_url {
+                args.router_url = u;
+            }
+        }
+        if args.scheduler_url == "http://127.0.0.1:8082" {
+            if let Some(u) = ctx.scheduler_url {
+                args.scheduler_url = u;
+            }
+        }
+        if args.observe_url == "http://127.0.0.1:8742" {
+            if let Some(u) = ctx.observe_url {
+                args.observe_url = u;
+            }
+        }
+        if args.token.is_none() {
+            args.token = ctx.token;
+        }
+    }
+
     let meta_endpoints = args.meta_endpoints();
     let client = Client::builder()
         .timeout(Duration::from_secs(args.request_timeout.max(1)))
@@ -108,6 +141,9 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
                     return Err(e.into());
                 }
             }
+        }
+        Command::Context { subcommand } => {
+            context_cmd::run_context_command(subcommand, output)?;
         }
         Command::Version => {
             let info = serde_json::json!({

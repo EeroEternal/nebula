@@ -55,7 +55,7 @@ fi
 
 if [ "${RUN_SMOKE:-0}" = "1" ]; then
   echo "========== smoke (mock engine) =========="
-  cargo build --release -p gateway -p router -p bff
+  cargo build --release -p gateway -p router
   ./scripts/ci_smoke.sh
 fi
 
