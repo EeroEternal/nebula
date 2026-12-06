@@ -5,6 +5,7 @@ pub mod tokenspeed;
 pub mod vllm;
 pub mod zstep;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ pub struct EngineStartContext {
     pub gpu_indices: Option<Vec<u32>>,
     pub engine_config_path: String,
     pub extra_args: Option<Vec<String>>,
+    /// Allowlisted engine runtime environment overrides (e.g. Evolith `Sm120Policy` / `SailPolicy`).
+    pub extra_env: Option<BTreeMap<String, String>>,
     pub ready_timeout: Duration,
     /// pd_split replica role (Mixed = replicated/today's behavior).
     pub role: common::ReplicaRole,

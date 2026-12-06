@@ -52,6 +52,9 @@ pub struct AppState {
     /// (`NEBULA_GATEWAY_QUOTA_MEMBERS`). Used for shutdown deregistration.
     pub member_registry: Option<Arc<crate::quota_members::MemberRegistry>>,
     pub session_extract: common::SessionExtractConfig,
+    /// Opt-in zero-PII shadow traffic shape recorder (`NEBULA_SHADOW_SHAPE_LOG_PATH`)
+    /// for Evolith calibration (`shadow_calibration.py`).
+    pub shadow_shapes: common::ShadowShapeRecorder,
 }
 
 impl AsRef<common::auth::AuthConfig> for AppState {

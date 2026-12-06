@@ -457,6 +457,7 @@ async fn add_replacement_replicas_from_plan(
     // Use the first existing assignment as a template for extra_args/engine_type/docker_image
     let template = plan.assignments.first();
     let extra_args = template.and_then(|a| a.extra_args.clone());
+    let extra_env = template.and_then(|a| a.extra_env.clone());
     let engine_type = template.and_then(|a| a.engine_type.clone());
     let docker_image = template.and_then(|a| a.docker_image.clone());
 
@@ -569,6 +570,7 @@ async fn add_replacement_replicas_from_plan(
                     gpu_index: s.gpu_index,
                     gpu_indices: s.gpu_indices.clone(),
                     extra_args: s.extra_args.clone().or_else(|| extra_args.clone()),
+                    extra_env: s.extra_env.clone().or_else(|| extra_env.clone()),
                     engine_type: s.engine_type.clone().or_else(|| engine_type.clone()),
                     docker_image: rep_image,
                     pool_id: s.pool_id.clone(),
@@ -646,6 +648,9 @@ async fn add_replacement_replicas_from_plan(
                     extra_args: stale
                         .and_then(|s| s.extra_args.clone())
                         .or_else(|| extra_args.clone()),
+                    extra_env: stale
+                        .and_then(|s| s.extra_env.clone())
+                        .or_else(|| extra_env.clone()),
                     engine_type: stale
                         .and_then(|s| s.engine_type.clone())
                         .or_else(|| engine_type.clone()),
@@ -817,6 +822,7 @@ mod assignment_tests {
             gpu_index: Some(replica_id),
             gpu_indices: Some(vec![replica_id]),
             extra_args: None,
+            extra_env: None,
             engine_type: Some("vllm".into()),
             docker_image: Some("nebula/vllm:0.23.0-lmcache0.5.5".into()),
             pool_id: None,

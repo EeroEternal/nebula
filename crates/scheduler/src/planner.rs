@@ -268,6 +268,7 @@ fn make_assignment(
     port: u16,
     gpu_indices: Vec<u32>,
     extra_args: Option<Vec<String>>,
+    extra_env: Option<std::collections::BTreeMap<String, String>>,
     engine_type: Option<String>,
     docker_image: Option<String>,
     role: ReplicaRole,
@@ -291,6 +292,7 @@ fn make_assignment(
         gpu_index,
         gpu_indices: gpu_indices_field,
         extra_args,
+        extra_env,
         engine_type,
         docker_image,
         pool_id: None,
@@ -309,6 +311,11 @@ pub async fn build_plan_multi(
 ) -> anyhow::Result<PlacementPlan> {
     let replicas = req.request.replicas.max(1);
     let extra_args = build_extra_args(req);
+    let extra_env = req
+        .request
+        .config
+        .as_ref()
+        .and_then(|c| c.extra_env.clone());
     let mut assignments = Vec::with_capacity(replicas as usize);
 
     for replica_id in 0..replicas {
@@ -332,6 +339,7 @@ pub async fn build_plan_multi(
             port,
             gpu_indices,
             extra_args.clone(),
+            extra_env.clone(),
             req.request.engine_type.clone(),
             req.request.docker_image.clone(),
             ReplicaRole::Mixed,
@@ -374,6 +382,7 @@ pub async fn build_plan_from_deployment(
         let extra_args = merged_config
             .as_ref()
             .and_then(|c| build_extra_args_from_config(spec.engine_type.as_deref(), c));
+        let extra_env = merged_config.as_ref().and_then(|c| c.extra_env.clone());
 
         let node_affinity = replica_spec
             .and_then(|s| s.node_id.as_deref())
@@ -432,6 +441,7 @@ pub async fn build_plan_from_deployment(
             port,
             gpu_indices,
             extra_args.clone(),
+            extra_env.clone(),
             spec.engine_type.clone(),
             concrete_image,
             role,

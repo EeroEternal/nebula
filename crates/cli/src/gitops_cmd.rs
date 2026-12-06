@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use common::{HardwarePool, ModelDeployment, ModelLoadRequest, ModelSlo, NodeStatus};
+use common::{
+    HardwarePool, ModelDeployment, ModelLoadRequest, ModelSlo, NodeStatus, SpeculativeMethod,
+};
 use meta::{MetaStore, MetaStoreHandle};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -66,9 +68,157 @@ pub struct PlanReport {
     pub capacity: CapacityPrecheck,
 }
 
+/// Parse Evolith `export-nebula` `extra_args` & `env` fields into a typed `ModelConfig`.
+fn hydrate_evolith_bundle_into_config(
+    val: &serde_json::Value,
+    req: &mut ModelLoadRequest,
+) -> CliResult<()> {
+    let mut cfg = req.config.clone().unwrap_or_default();
+
+    if let Some(env_obj) = val.get("env").and_then(|v| v.as_object()) {
+        let mut map = cfg.extra_env.take().unwrap_or_default();
+        for (k, v) in env_obj {
+            let val_str = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                other => other.to_string(),
+            };
+            map.insert(k.clone(), val_str);
+        }
+        if !map.is_empty() {
+            cfg.extra_env = Some(map);
+        }
+    }
+
+    if let Some(args) = val.get("extra_args").and_then(|v| v.as_array()) {
+        let strs: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
+        let mut spec = cfg.speculative_config.clone().unwrap_or_default();
+        let mut spec_touched = false;
+        let mut i = 0;
+        while i < strs.len() {
+            match strs[i] {
+                "--world-size" | "--tensor-parallel-size" | "--tp" if i + 1 < strs.len() => {
+                    if let Ok(n) = strs[i + 1].parse::<u32>() {
+                        cfg.tensor_parallel_size = Some(n);
+                    }
+                    i += 2;
+                }
+                "--page-block-tokens" | "--block-size" if i + 1 < strs.len() => {
+                    if let Ok(n) = strs[i + 1].parse::<u32>() {
+                        cfg.block_size = Some(n);
+                    }
+                    i += 2;
+                }
+                "--max-prefill-chunk" if i + 1 < strs.len() => {
+                    if let Ok(n) = strs[i + 1].parse::<u32>() {
+                        cfg.max_prefill_chunk = Some(n);
+                    }
+                    i += 2;
+                }
+                "--max-seqs" | "--max-num-seqs" if i + 1 < strs.len() => {
+                    if let Ok(n) = strs[i + 1].parse::<u32>() {
+                        cfg.max_num_seqs = Some(n);
+                    }
+                    i += 2;
+                }
+                "--max-step-tokens" | "--max-num-batched-tokens" if i + 1 < strs.len() => {
+                    if let Ok(n) = strs[i + 1].parse::<u32>() {
+                        cfg.max_num_batched_tokens = Some(n);
+                    }
+                    i += 2;
+                }
+                "--max-model-len" if i + 1 < strs.len() => {
+                    if let Ok(n) = strs[i + 1].parse::<u32>() {
+                        cfg.max_model_len = Some(n);
+                    }
+                    i += 2;
+                }
+                "--gpu-memory-utilization" if i + 1 < strs.len() => {
+                    if let Ok(v) = strs[i + 1].parse::<f32>() {
+                        cfg.gpu_memory_utilization = Some(v);
+                    }
+                    i += 2;
+                }
+                "--kv-cache-dtype" if i + 1 < strs.len() => {
+                    cfg.kv_cache_dtype = Some(strs[i + 1].to_string());
+                    i += 2;
+                }
+                "--tokenizer-mode" if i + 1 < strs.len() => {
+                    cfg.tokenizer_mode = Some(strs[i + 1].to_string());
+                    i += 2;
+                }
+                "--enable-prefix-caching" => {
+                    cfg.enable_prefix_caching = Some(true);
+                    i += 1;
+                }
+                "--no-enable-prefix-caching" => {
+                    cfg.enable_prefix_caching = Some(false);
+                    i += 1;
+                }
+                "--speculative-method" if i + 1 < strs.len() => {
+                    let parsed = match strs[i + 1].to_ascii_lowercase().as_str() {
+                        "dspark" => Some(SpeculativeMethod::Dspark),
+                        "mtp" => Some(SpeculativeMethod::Mtp),
+                        "ngram" => Some(SpeculativeMethod::Ngram),
+                        "dfly2" => Some(SpeculativeMethod::Dfly2),
+                        "dflash2" => Some(SpeculativeMethod::Dflash2),
+                        "draft_model" => Some(SpeculativeMethod::DraftModel),
+                        "none" => None,
+                        other => {
+                            return Err(CliError::general(format!(
+                                "unsupported speculative method '{other}' in Evolith extra_args"
+                            )));
+                        }
+                    };
+                    spec.method = parsed;
+                    spec_touched = parsed.is_some();
+                    i += 2;
+                }
+                "--num-speculative-tokens" if i + 1 < strs.len() => {
+                    if let Ok(k) = strs[i + 1].parse::<u32>() {
+                        spec.num_speculative_tokens = Some(k);
+                        spec_touched = true;
+                    }
+                    i += 2;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if spec_touched && spec.method.is_some() {
+            cfg.speculative_config = Some(spec);
+        }
+    }
+
+    // Validate translated config against Nebula's engine capability & env allowlist.
+    common::validate_engine_and_config(req.engine_type.as_deref(), Some(&cfg))
+        .map_err(|e| CliError::general(format!("invalid Evolith/model config: {e}")))?;
+
+    if cfg.tensor_parallel_size.is_some()
+        || cfg.block_size.is_some()
+        || cfg.max_prefill_chunk.is_some()
+        || cfg.max_num_seqs.is_some()
+        || cfg.max_num_batched_tokens.is_some()
+        || cfg.max_model_len.is_some()
+        || cfg.gpu_memory_utilization.is_some()
+        || cfg.kv_cache_dtype.is_some()
+        || cfg.tokenizer_mode.is_some()
+        || cfg.enable_prefix_caching.is_some()
+        || cfg.speculative_config.is_some()
+        || cfg.extra_env.as_ref().is_some_and(|m| !m.is_empty())
+    {
+        req.config = Some(cfg);
+    }
+    Ok(())
+}
+
 /// Parse a YAML or JSON manifest string into a `ClusterManifest`.
-/// Falls back to legacy single-model `ModelLoadRequest` JSON/YAML when top-level
-/// `model_uid` is present.
+/// Supports:
+/// 1. Multi-resource `ClusterManifest` (YAML/JSON)
+/// 2. Legacy single-model `ModelLoadRequest` (JSON/YAML)
+/// 3. Evolith `export-nebula` deployment bundle (`nebula-deployment.json` with `extra_args` & `env`)
 pub fn parse_manifest_str(raw: &str, path_hint: Option<&Path>) -> CliResult<ClusterManifest> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -91,15 +241,18 @@ pub fn parse_manifest_str(raw: &str, path_hint: Option<&Path>) -> CliResult<Clus
             .map_err(|e| CliError::general(format!("failed to parse JSON manifest: {e}")))?
     };
 
-    // Legacy single-model `ModelLoadRequest` compatibility.
+    // Legacy single-model `ModelLoadRequest` or Evolith `export-nebula` bundle compatibility.
     if value.get("model_uid").is_some()
         && value.get("models").is_none()
         && value.get("pools").is_none()
         && value.get("slos").is_none()
     {
-        let req: ModelLoadRequest = serde_json::from_value(value).map_err(|e| {
+        let mut req: ModelLoadRequest = serde_json::from_value(value.clone()).map_err(|e| {
             CliError::general(format!("invalid single-model ModelLoadRequest: {e}"))
         })?;
+        if value.get("env").is_some() || value.get("extra_args").is_some() {
+            hydrate_evolith_bundle_into_config(&value, &mut req)?;
+        }
         return Ok(ClusterManifest {
             api_version: default_api_version(),
             pools: Vec::new(),
@@ -110,6 +263,15 @@ pub fn parse_manifest_str(raw: &str, path_hint: Option<&Path>) -> CliResult<Clus
 
     let manifest: ClusterManifest = serde_json::from_value(value)
         .map_err(|e| CliError::general(format!("invalid ClusterManifest: {e}")))?;
+    // Validate each model's config (including allowlisted extra_env).
+    for req in &manifest.models {
+        if req.config.is_some() {
+            common::validate_engine_and_config(req.engine_type.as_deref(), req.config.as_ref())
+                .map_err(|e| {
+                    CliError::general(format!("invalid config for model '{}': {e}", req.model_uid))
+                })?;
+        }
+    }
     Ok(manifest)
 }
 

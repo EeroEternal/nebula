@@ -44,6 +44,7 @@ mod tests {
                 gpu_index: None,
                 gpu_indices: None,
                 extra_args: None,
+                extra_env: None,
                 engine_type: None,
                 docker_image: None,
                 pool_id: None,

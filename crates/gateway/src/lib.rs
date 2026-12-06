@@ -331,6 +331,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         response_state: Arc::new(responses::ResponseStateStore::default()),
         member_registry,
         session_extract: common::SessionExtractConfig::from_env(),
+        shadow_shapes: common::ShadowShapeRecorder::from_env(),
     };
 
     // Engine queue capacity is a cluster budget too: keep it divided by the live
