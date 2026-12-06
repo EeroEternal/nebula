@@ -87,23 +87,27 @@ fn put_array_header(out: &mut Vec<u8>, n: usize) {
     }
 }
 
-/// `sha256_cbor` over a CBOR text string (the seed hashing path).
-fn sha256_cbor_text(s: &str) -> [u8; 32] {
+fn put_text(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
-    let mut buf = Vec::with_capacity(b.len() + 1);
     // CBOR major type 3 (text string), minimal length encoding.
     match b.len() {
-        0..=23 => buf.push(0x60 | b.len() as u8),
+        0..=23 => out.push(0x60 | b.len() as u8),
         24..=255 => {
-            buf.push(0x78);
-            buf.push(b.len() as u8);
+            out.push(0x78);
+            out.push(b.len() as u8);
         }
         _ => {
-            buf.push(0x79);
-            buf.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            out.push(0x79);
+            out.extend_from_slice(&(b.len() as u16).to_be_bytes());
         }
     }
-    buf.extend_from_slice(b);
+    out.extend_from_slice(b);
+}
+
+/// `sha256_cbor` over a CBOR text string (the seed hashing path).
+fn sha256_cbor_text(s: &str) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(s.len() + 3);
+    put_text(&mut buf, s);
     let mut h = Sha256::new();
     h.update(&buf);
     let mut out = [0u8; 32];
@@ -111,16 +115,30 @@ fn sha256_cbor_text(s: &str) -> [u8; 32] {
     out
 }
 
-/// `sha256_cbor` over the 3-tuple `(parent, token_ids, extra_keys=None)`.
-fn block_hash(parent: &[u8; 32], tokens: &[u32]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(8 + tokens.len() * 3);
+/// `sha256_cbor` over the 3-tuple `(parent, token_ids, extra_keys)`.
+///
+/// Matches vLLM's `generate_block_hash_extra_keys`: when `cache_salt` is
+/// present on block 0, `extra_keys` is `(("cache_salt", salt),)`. Subsequent
+/// blocks pass `extra_keys = None` (`0xf6`) and inherit the salt through
+/// `parent` chaining.
+fn block_hash(parent: &[u8; 32], tokens: &[u32], cache_salt: Option<&str>) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(8 + tokens.len() * 3 + cache_salt.map_or(1, |s| s.len() + 16));
     put_array_header(&mut buf, 3);
     put_bytes(&mut buf, parent);
     put_array_header(&mut buf, tokens.len());
     for t in tokens {
         put_uint(&mut buf, *t as u64);
     }
-    buf.push(0xf6); // extra_keys = null (no LoRA / mm / cache_salt)
+    match cache_salt.filter(|s| !s.is_empty()) {
+        Some(salt) => {
+            // CBOR: [( "cache_salt", salt )]
+            put_array_header(&mut buf, 1);
+            put_array_header(&mut buf, 2);
+            put_text(&mut buf, "cache_salt");
+            put_text(&mut buf, salt);
+        }
+        None => buf.push(0xf6), // extra_keys = null
+    }
     let mut h = Sha256::new();
     h.update(&buf);
     let mut out = [0u8; 32];
@@ -137,16 +155,27 @@ pub fn external(hash: &[u8; 32]) -> [u8; 8] {
     out
 }
 
-fn chain(token_ids: &[u32], block_size: usize, none: &[u8; 32]) -> Vec<[u8; 32]> {
+fn chain_with_salt(
+    token_ids: &[u32],
+    block_size: usize,
+    none: &[u8; 32],
+    cache_salt: Option<&str>,
+) -> Vec<[u8; 32]> {
     let block_size = block_size.max(1);
     let mut parent = *none;
     let mut hashes = Vec::with_capacity(token_ids.len() / block_size);
-    for chunk in token_ids.chunks_exact(block_size) {
-        let h = block_hash(&parent, chunk);
+    for (idx, chunk) in token_ids.chunks_exact(block_size).enumerate() {
+        let salt = if idx == 0 { cache_salt } else { None };
+        let h = block_hash(&parent, chunk, salt);
         parent = h;
         hashes.push(h);
     }
     hashes
+}
+
+#[cfg(test)]
+fn chain(token_ids: &[u32], block_size: usize, none: &[u8; 32]) -> Vec<[u8; 32]> {
+    chain_with_salt(token_ids, block_size, none, None)
 }
 
 /// Compute the chained block hashes for a token sequence (seed from
@@ -156,7 +185,21 @@ fn chain(token_ids: &[u32], block_size: usize, none: &[u8; 32]) -> Vec<[u8; 32]>
 /// vLLM's `request_block_hasher`. Longer shared prefixes → longer matching
 /// hash chains.
 pub fn compute_block_hashes(token_ids: &[u32], block_size: usize) -> Vec<[u8; 32]> {
-    chain(token_ids, block_size, none_hash())
+    chain_with_salt(token_ids, block_size, none_hash(), None)
+}
+
+/// Compute chained block hashes with an optional vLLM `cache_salt` mixed into
+/// block 0 (`extra_keys = (("cache_salt", salt),)`).
+///
+/// Later blocks inherit the salt automatically via parent chaining, keeping
+/// prefix caches isolated across tenants or trust groups while remaining
+/// bit-for-bit identical to vLLM's `BlockStored` event hashes.
+pub fn compute_block_hashes_with_salt(
+    token_ids: &[u32],
+    block_size: usize,
+    cache_salt: Option<&str>,
+) -> Vec<[u8; 32]> {
+    chain_with_salt(token_ids, block_size, none_hash(), cache_salt)
 }
 
 #[cfg(test)]
@@ -250,11 +293,40 @@ mod tests {
         let toks16 = [
             37, 57610, 37611, 9934, 11, 7722, 1467, 1549, 11, 24132, 279, 4734, 1852, 15870, 17, 20,
         ];
-        let h0 = block_hash(&none_hash_for_seed("42"), &toks16);
+        let h0 = block_hash(&none_hash_for_seed("42"), &toks16, None);
         assert_eq!(
             hex(&h0),
             "2763d1b38ccd686cef2b915fc70c8de1b4c2590dc90848b00e188110150879a6"
         );
         assert_eq!(u64::from_be_bytes(external(&h0)), 1015703622044383654u64);
+    }
+
+    #[test]
+    fn cache_salt_chain_matches_real_vllm_v033() {
+        // Ground truth extracted from vllm/vllm-openai:v0.33.0 (PYTHONHASHSEED=42,
+        // sha256_cbor) via generate_block_hash_extra_keys + hash_block_tokens
+        // for tokens 100..132 with cache_salt="tenant-a".
+        const H0_SALT_HEX: &str =
+            "1b6c7d67b91080e3d1bcf365a34ae35ae81f910209d2af895a78f74e6ccb639f";
+        const H1_SALT_HEX: &str =
+            "03ae06c272431f91dbe3e34c3cbea961d8009e5fe12960c71f8a9e48865052f3";
+
+        let toks: Vec<u32> = (100..132).collect();
+        let none = none_hash_for_seed("42");
+
+        let hs_a = chain_with_salt(&toks, 16, &none, Some("tenant-a"));
+        assert_eq!(hs_a.len(), 2);
+        assert_eq!(hex(&hs_a[0]), H0_SALT_HEX);
+        assert_eq!(hex(&hs_a[1]), H1_SALT_HEX);
+
+        // Empty salt collapses to unsalted (matches vLLM's `if request.cache_salt`).
+        let hs_empty = chain_with_salt(&toks, 16, &none, Some(""));
+        assert_eq!(hex(&hs_empty[0]), H0_42_HEX);
+        assert_eq!(hex(&hs_empty[1]), H1_42_HEX);
+
+        // Distinct tenant salts diverge on block 0 and stay orthogonal on block 1.
+        let hs_b = chain_with_salt(&toks, 16, &none, Some("tenant-b"));
+        assert_ne!(hs_a[0], hs_b[0]);
+        assert_ne!(hs_a[1], hs_b[1]);
     }
 }

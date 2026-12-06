@@ -1,4 +1,9 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nebula_common::{EndpointInfo, EndpointStats};
+
+/// Global lock-free counter for Power-of-Two Choices candidate sampling.
+static P2C_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// A candidate endpoint with its optional stats, presented to the routing strategy.
 pub struct Candidate<'a> {
@@ -9,8 +14,9 @@ pub struct Candidate<'a> {
 /// Tunable weights and aggregation bounds for [`PrefixAffinity`].
 ///
 /// Defaults match the baseline constants (`waiting=96`, `running=64`, `kv=16`,
-/// `preemption=32`, `max_owners=2`, `owner_slack=4`) so behaviour is backward
-/// compatible when `NEBULA_PREFIX_*` environment variables are unset.
+/// `preemption=32`, `max_owners=2`, `owner_slack=4`, `cold_fallback_p2c=false`)
+/// so behaviour is backward compatible when `NEBULA_PREFIX_*` /
+/// `NEBULA_COLD_FALLBACK_P2C` environment variables are unset.
 #[derive(Debug, Clone, Copy)]
 pub struct PrefixAffinityTuning {
     pub wait_cost_waiting: f64,
@@ -23,6 +29,10 @@ pub struct PrefixAffinityTuning {
     /// Maximum extra `pending_requests` above cluster `min_pending` tolerated on the
     /// `max_owners` Rendezvous subset before spilling cold traffic to other replicas.
     pub owner_load_slack: u64,
+    /// When `true` (`NEBULA_COLD_FALLBACK_P2C=1`), cold/unmatched fallbacks use
+    /// Power-of-Two Choices instead of global `LeastPending` to prevent herd
+    /// behavior on large replica pools.
+    pub cold_fallback_p2c: bool,
 }
 
 impl Default for PrefixAffinityTuning {
@@ -34,6 +44,7 @@ impl Default for PrefixAffinityTuning {
             preemption_penalty: PREEMPTION_PENALTY_WEIGHT,
             max_owners: DEFAULT_PREFIX_MAX_OWNERS,
             owner_load_slack: DEFAULT_PREFIX_OWNER_SLACK,
+            cold_fallback_p2c: false,
         }
     }
 }
@@ -63,6 +74,10 @@ impl PrefixAffinityTuning {
             .and_then(|v| v.trim().parse::<u64>().ok())
         {
             out.owner_load_slack = slack;
+        }
+        if let Ok(raw) = std::env::var("NEBULA_COLD_FALLBACK_P2C") {
+            let s = raw.trim().to_ascii_lowercase();
+            out.cold_fallback_p2c = s == "1" || s == "true" || s == "yes";
         }
         out
     }
@@ -162,7 +177,8 @@ pub fn select_bounded_rendezvous(
 /// the request's KV prefix chain, per-replica matched block counts across
 /// all candidate owners, the model's prefix block granularity (`block_size`,
 /// defaulting to 16 tokens when 0), optional Rendezvous seed for node aggregation,
-/// optional sliding-window active preemption set, and tunable cost weights.
+/// optional sliding-window active preemption set, optional cold-start slow-start
+/// penalties for newly-ready replicas, and tunable cost weights.
 pub struct SelectionCtx<'a> {
     pub prefix_owner: Option<u32>,
     pub prefix_matches: Option<&'a std::collections::HashMap<u32, usize>>,
@@ -173,6 +189,9 @@ pub struct SelectionCtx<'a> {
     /// When `Some`, identifies replicas with sliding-window preemption increases (`delta > 0`),
     /// avoiding permanent penalties from monotonic `num_preemptions_total` counters.
     pub active_preemptions: Option<&'a std::collections::HashSet<u32>>,
+    /// Optional per-replica decaying virtual pending penalty for newly-ready replicas
+    /// (`NEBULA_ENDPOINT_WARMUP_SECS`), protecting cold joins from uncached prefill bursts.
+    pub cold_start_penalties: Option<&'a std::collections::HashMap<u32, f64>>,
     pub tuning: PrefixAffinityTuning,
 }
 
@@ -184,6 +203,7 @@ impl SelectionCtx<'_> {
             block_size: 16,
             prefix_key_seed: None,
             active_preemptions: None,
+            cold_start_penalties: None,
             tuning: PrefixAffinityTuning::default(),
         }
     }
@@ -194,6 +214,14 @@ impl SelectionCtx<'_> {
         } else {
             self.block_size as f64
         }
+    }
+
+    #[inline]
+    pub fn cold_start_penalty_for(&self, replica_id: u32) -> f64 {
+        self.cold_start_penalties
+            .and_then(|m| m.get(&replica_id).copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
     }
 }
 
@@ -218,6 +246,31 @@ pub trait RoutingStrategy: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
+#[inline]
+fn candidate_is_lighter(ctx: &SelectionCtx<'_>, a: &Candidate<'_>, b: &Candidate<'_>) -> bool {
+    let ap = a.stats.map(|s| s.pending_requests).unwrap_or(0) as f64
+        + ctx.cold_start_penalty_for(a.endpoint.replica_id);
+    let bp = b.stats.map(|s| s.pending_requests).unwrap_or(0) as f64
+        + ctx.cold_start_penalty_for(b.endpoint.replica_id);
+    if (ap - bp).abs() > 1e-9 {
+        return ap < bp;
+    }
+    let aw = a
+        .stats
+        .and_then(|s| s.waiting_requests)
+        .unwrap_or_else(|| a.stats.map(|s| s.pending_requests).unwrap_or(0));
+    let bw = b
+        .stats
+        .and_then(|s| s.waiting_requests)
+        .unwrap_or_else(|| b.stats.map(|s| s.pending_requests).unwrap_or(0));
+    if aw != bw {
+        return aw < bw;
+    }
+    let akv = a.stats.and_then(|s| s.kv_cache_usage).unwrap_or(f64::MAX);
+    let bkv = b.stats.and_then(|s| s.kv_cache_usage).unwrap_or(f64::MAX);
+    akv < bkv
+}
+
 // ---------------------------------------------------------------------------
 // LeastPending — pick the endpoint with fewest pending requests (current default)
 // ---------------------------------------------------------------------------
@@ -225,39 +278,81 @@ pub trait RoutingStrategy: Send + Sync {
 pub struct LeastPending;
 
 impl RoutingStrategy for LeastPending {
-    fn select(&self, _ctx: &SelectionCtx<'_>, candidates: &[Candidate]) -> Option<Selection> {
-        let mut best_idx: Option<usize> = None;
-        let mut best_pending = u64::MAX;
-        let mut best_waiting = u64::MAX;
-        let mut best_kv = f64::MAX;
-
-        for (i, c) in candidates.iter().enumerate() {
-            let pending = c.stats.map(|s| s.pending_requests).unwrap_or(0);
-            let waiting = c.stats.and_then(|s| s.waiting_requests).unwrap_or(pending);
-            let kv = c.stats.and_then(|s| s.kv_cache_usage).unwrap_or(f64::MAX);
-            let is_better = if pending != best_pending {
-                pending < best_pending
-            } else if waiting != best_waiting {
-                waiting < best_waiting
-            } else {
-                kv < best_kv
-            };
-            if is_better {
-                best_pending = pending;
-                best_waiting = waiting;
-                best_kv = kv;
-                best_idx = Some(i);
+    fn select(&self, ctx: &SelectionCtx<'_>, candidates: &[Candidate]) -> Option<Selection> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut best_idx = 0usize;
+        for i in 1..candidates.len() {
+            if candidate_is_lighter(ctx, &candidates[i], &candidates[best_idx]) {
+                best_idx = i;
             }
         }
-
-        best_idx.map(|index| Selection {
-            index,
+        Some(Selection {
+            index: best_idx,
             fallback_reason: None,
         })
     }
 
     fn name(&self) -> &'static str {
         "least_pending"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PowerOfTwoChoices (P2C) — sample two distinct replicas and pick the lighter
+// one, preventing herd behavior on large pools when stats lag behind bursts.
+// ---------------------------------------------------------------------------
+
+pub struct PowerOfTwoChoices;
+
+/// Deterministic Power-of-Two Choices helper using SplitMix64 mixing on `seed`.
+pub fn select_p2c_with_seed(
+    ctx: &SelectionCtx<'_>,
+    candidates: &[Candidate],
+    seed: u64,
+) -> Option<Selection> {
+    let n = candidates.len();
+    if n == 0 {
+        return None;
+    }
+    if n <= 2 {
+        return LeastPending.select(ctx, candidates);
+    }
+    let h1 = rendezvous_score(seed, 0x517c_c1b7);
+    let h2 = rendezvous_score(seed.wrapping_add(0x9E37_79B9_7F4A_7C15), 0x27d4_eb2d);
+    let idx_a = (h1 as usize) % n;
+    let mut idx_b = (h2 as usize) % (n - 1);
+    if idx_b >= idx_a {
+        idx_b += 1;
+    }
+    let chosen = if candidate_is_lighter(ctx, &candidates[idx_b], &candidates[idx_a]) {
+        idx_b
+    } else {
+        idx_a
+    };
+    Some(Selection {
+        index: chosen,
+        fallback_reason: None,
+    })
+}
+
+impl RoutingStrategy for PowerOfTwoChoices {
+    fn select(&self, ctx: &SelectionCtx<'_>, candidates: &[Candidate]) -> Option<Selection> {
+        let tick = P2C_COUNTER.fetch_add(1, Ordering::Relaxed);
+        select_p2c_with_seed(ctx, candidates, tick)
+    }
+
+    fn name(&self) -> &'static str {
+        "power_of_two"
+    }
+}
+
+fn select_cold_fallback(ctx: &SelectionCtx<'_>, candidates: &[Candidate]) -> Option<Selection> {
+    if ctx.tuning.cold_fallback_p2c {
+        PowerOfTwoChoices.select(ctx, candidates)
+    } else {
+        LeastPending.select(ctx, candidates)
     }
 }
 
@@ -398,7 +493,7 @@ impl RoutingStrategy for PrefixAffinity {
                     });
                 }
             }
-            return LeastPending.select(ctx, candidates).map(|mut s| {
+            return select_cold_fallback(ctx, candidates).map(|mut s| {
                 s.fallback_reason = Some("no_signal");
                 s
             });
@@ -435,7 +530,7 @@ impl RoutingStrategy for PrefixAffinity {
                     });
                 }
             }
-            return LeastPending.select(ctx, candidates).map(|mut s| {
+            return select_cold_fallback(ctx, candidates).map(|mut s| {
                 s.fallback_reason = Some("owner_unavailable");
                 s
             });
@@ -518,8 +613,10 @@ impl RoutingStrategy for PrefixAffinity {
             } else {
                 0.0
             };
+            let cold_start_cost = ctx.cold_start_penalty_for(rid) * tuning.wait_cost_running;
             let score = saved_tokens + consolidation_bonus
                 - queue_cost
+                - cold_start_cost
                 - tuning.kv_usage_penalty * kv_usage
                 - preemption_penalty;
             // Tie-break: higher score > deeper matched blocks > primary prefix_owner > lower index
@@ -557,11 +654,12 @@ impl RoutingStrategy for PrefixAffinity {
 pub fn parse_strategy(name: &str) -> Result<Box<dyn RoutingStrategy>, String> {
     match name {
         "least_pending" => Ok(Box::new(LeastPending)),
+        "power_of_two" | "p2c" => Ok(Box::new(PowerOfTwoChoices)),
         "least_kv_cache" => Ok(Box::new(LeastKvCache)),
         "prefix_cache_aware" => Ok(Box::new(PrefixCacheAware)),
         "prefix_affinity" => Ok(Box::new(PrefixAffinity)),
         other => Err(format!(
-            "unknown routing strategy '{}', available: least_pending, least_kv_cache, prefix_cache_aware, prefix_affinity",
+            "unknown routing strategy '{}', available: least_pending, power_of_two, p2c, least_kv_cache, prefix_cache_aware, prefix_affinity",
             other
         )),
     }
@@ -968,5 +1066,177 @@ mod tests {
             .collect();
         let spilled = select_bounded_rendezvous(&busy_candidates, seed_b, 2, 4).unwrap();
         assert!(spilled != top0 && spilled != top1);
+    }
+
+    #[test]
+    fn test_power_of_two_choices_avoids_herd_and_prefers_lighter_sample() {
+        assert_eq!(
+            parse_strategy("power_of_two").unwrap().name(),
+            "power_of_two"
+        );
+        assert_eq!(parse_strategy("p2c").unwrap().name(), "power_of_two");
+
+        // 10 replicas: all have 0 pending (stale stats during a cold burst).
+        // LeastPending always picks index 0 (herd behavior); P2C spreads across
+        // the pool over 200 requests.
+        let eps: Vec<EndpointInfo> = (0..10u32).map(|r| make_ep("m", r)).collect();
+        let stats: Vec<EndpointStats> = (0..10u32)
+            .map(|r| make_stats("m", r, 0, Some(0.1), None))
+            .collect();
+        let candidates: Vec<Candidate> = (0..10)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&stats[i]),
+            })
+            .collect();
+
+        let mut counts = [0usize; 10];
+        for seed in 0..200u64 {
+            let sel = select_p2c_with_seed(&SelectionCtx::none(), &candidates, seed).unwrap();
+            counts[sel.index] += 1;
+        }
+        let touched = counts.iter().filter(|&&c| c > 0).count();
+        assert!(
+            touched >= 8,
+            "P2C should spread equal-load cold bursts across replicas, got {counts:?}"
+        );
+
+        // When one replica is heavily overloaded (pending=100) and all others are 0,
+        // P2C must NEVER pick the overloaded replica because every pair contains a
+        // 0-pending peer.
+        let mut skewed_stats = stats.clone();
+        skewed_stats[3].pending_requests = 100;
+        let skewed: Vec<Candidate> = (0..10)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&skewed_stats[i]),
+            })
+            .collect();
+        for seed in 0..200u64 {
+            let sel = select_p2c_with_seed(&SelectionCtx::none(), &skewed, seed).unwrap();
+            assert_ne!(
+                sel.index, 3,
+                "P2C must never pick the sole overloaded replica"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cold_start_penalty_protects_new_replica_until_warm_or_peers_busy() {
+        let ep0 = make_ep("m", 0);
+        let ep1 = make_ep("m", 1);
+        // Replica 0 is established (pending=1), Replica 1 just joined (pending=0, cold).
+        let s0 = make_stats("m", 0, 1, Some(0.2), None);
+        let s1 = make_stats("m", 1, 0, Some(0.0), None);
+        let candidates = vec![
+            Candidate {
+                endpoint: &ep0,
+                stats: Some(&s0),
+            },
+            Candidate {
+                endpoint: &ep1,
+                stats: Some(&s1),
+            },
+        ];
+
+        // Without cold-start penalty, LeastPending immediately routes to Replica 1.
+        let without = LeastPending
+            .select(&SelectionCtx::none(), &candidates)
+            .unwrap();
+        assert_eq!(without.index, 1);
+
+        // With cold-start penalty=3.0 on Replica 1 (effective pending 3.0 > 1.0),
+        // LeastPending keeps traffic on established Replica 0.
+        let mut penalties = std::collections::HashMap::new();
+        penalties.insert(1u32, 3.0);
+        let with_ramp = LeastPending
+            .select(
+                &SelectionCtx {
+                    cold_start_penalties: Some(&penalties),
+                    ..SelectionCtx::none()
+                },
+                &candidates,
+            )
+            .unwrap();
+        assert_eq!(with_ramp.index, 0);
+
+        // Once Replica 0 gets busy (pending=5 > 0 + 3.0), traffic spills to Replica 1.
+        let s0_busy = make_stats("m", 0, 5, Some(0.5), None);
+        let busy_candidates = vec![
+            Candidate {
+                endpoint: &ep0,
+                stats: Some(&s0_busy),
+            },
+            Candidate {
+                endpoint: &ep1,
+                stats: Some(&s1),
+            },
+        ];
+        let spilled = LeastPending
+            .select(
+                &SelectionCtx {
+                    cold_start_penalties: Some(&penalties),
+                    ..SelectionCtx::none()
+                },
+                &busy_candidates,
+            )
+            .unwrap();
+        assert_eq!(spilled.index, 1);
+
+        // In PrefixAffinity, once Replica 1 actually owns warm KV blocks (e.g. 32 blocks =
+        // 512 saved tokens > 3.0 * 64 = 192 penalty), it wins immediately.
+        let mut matches = std::collections::HashMap::new();
+        matches.insert(1u32, 32usize);
+        let warm_win = PrefixAffinity
+            .select(
+                &SelectionCtx {
+                    prefix_owner: Some(1),
+                    prefix_matches: Some(&matches),
+                    block_size: 16,
+                    cold_start_penalties: Some(&penalties),
+                    ..SelectionCtx::none()
+                },
+                &candidates,
+            )
+            .unwrap();
+        assert_eq!(warm_win.index, 1);
+        assert_eq!(warm_win.fallback_reason, None);
+    }
+
+    #[test]
+    fn test_prefix_affinity_cold_fallback_p2c_spreads_no_signal_requests() {
+        let eps: Vec<EndpointInfo> = (0..8u32).map(|r| make_ep("m", r)).collect();
+        let stats: Vec<EndpointStats> = (0..8u32)
+            .map(|r| make_stats("m", r, 0, Some(0.1), None))
+            .collect();
+        let candidates: Vec<Candidate> = (0..8)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&stats[i]),
+            })
+            .collect();
+
+        let tuning = PrefixAffinityTuning {
+            cold_fallback_p2c: true,
+            ..PrefixAffinityTuning::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let sel = PrefixAffinity
+                .select(
+                    &SelectionCtx {
+                        tuning,
+                        ..SelectionCtx::none()
+                    },
+                    &candidates,
+                )
+                .unwrap();
+            assert_eq!(sel.fallback_reason, Some("no_signal"));
+            seen.insert(sel.index);
+        }
+        assert!(
+            seen.len() >= 4,
+            "cold_fallback_p2c should distribute unmatched requests, only hit {seen:?}"
+        );
     }
 }

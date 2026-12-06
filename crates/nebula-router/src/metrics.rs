@@ -348,8 +348,12 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
     body.push_str(&format!(
         "# HELP nebula_router_session_affinity_spillover_total Sticky session turns that escaped an overloaded or congested anchor replica.\n\
          # TYPE nebula_router_session_affinity_spillover_total counter\n\
-         nebula_router_session_affinity_spillover_total {}\n",
+         nebula_router_session_affinity_spillover_total {}\n\
+         # HELP nebula_router_cold_start_ramp_applied_total Routing decisions where a newly-ready cold replica received a decaying slow-start penalty.\n\
+         # TYPE nebula_router_cold_start_ramp_applied_total counter\n\
+         nebula_router_cold_start_ramp_applied_total {}\n",
         st.router.session_affinity_spillover_total(),
+        st.router.cold_start_ramp_applied_total(),
     ));
     body.push_str(&format!(
         "# HELP nebula_router_prefix_index_entries Live prefix-index entries (KV-event routing hints).\n\

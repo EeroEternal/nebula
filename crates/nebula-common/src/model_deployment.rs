@@ -235,14 +235,20 @@ pub fn validate_replica_specs(replicas: u32, specs: &[ReplicaPlacementSpec]) -> 
 pub fn kv_sharing_env(role: ReplicaRole, kv: &KvSharingSpec) -> Vec<(&'static str, String)> {
     // L1 (host DRAM): declared size wins; undeclared keeps the historical 5 GB so
     // existing deployments do not change behaviour when they upgrade.
-    let local_cpu_size = kv.local_cpu_size_gb.unwrap_or(5);
-    let mut env = vec![
-        ("LMCACHE_USE_EXPERIMENTAL", "True".to_string()),
-        ("LMCACHE_LOCAL_CPU", "True".to_string()),
-        ("LMCACHE_MAX_LOCAL_CPU_SIZE", local_cpu_size.to_string()),
-        ("LMCACHE_REMOTE_URL", kv.remote_url.clone()),
-        ("LMCACHE_REMOTE_SERDE", kv.serde.clone()),
-    ];
+    // Explicit `Some(0)` disables host DRAM L1 (NVMe-backed L2-only offload).
+    let mut env = vec![("LMCACHE_USE_EXPERIMENTAL", "True".to_string())];
+    match kv.local_cpu_size_gb {
+        Some(0) => {
+            env.push(("LMCACHE_LOCAL_CPU", "False".to_string()));
+        }
+        other => {
+            let local_cpu_size = other.unwrap_or(5);
+            env.push(("LMCACHE_LOCAL_CPU", "True".to_string()));
+            env.push(("LMCACHE_MAX_LOCAL_CPU_SIZE", local_cpu_size.to_string()));
+        }
+    }
+    env.push(("LMCACHE_REMOTE_URL", kv.remote_url.clone()));
+    env.push(("LMCACHE_REMOTE_SERDE", kv.serde.clone()));
     // Pin lease TTL for Tool-Pause spine pins (no unpin API exists; the TTL is the policy).
     if let Some(sec) = kv.pin_timeout_sec {
         env.push(("LMCACHE_PIN_TIMEOUT_SEC", sec.to_string()));
@@ -704,9 +710,21 @@ pub fn validate_pd_split_with_context(
 
                 // Rule: declared tier quotas must be sane. A disk tier without a size is
                 // silently 0 GB in LMCache, i.e. declared but disabled.
+                // `local_cpu_size_gb == Some(0)` is only allowed when an explicit L2 NVMe
+                // tier (`local_disk_path` + `local_disk_size_gb > 0`) is configured
+                // (L1 DRAM-bypass / NVMe-backed KV cache).
+                let has_disk_tier = kv
+                    .local_disk_path
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|p| !p.is_empty())
+                    && kv.local_disk_size_gb.unwrap_or(0) > 0;
                 if let Some(gb) = kv.local_cpu_size_gb {
-                    if gb == 0 {
-                        return Err("kv_sharing.local_cpu_size_gb must be > 0".into());
+                    if gb == 0 && !has_disk_tier {
+                        return Err(
+                            "kv_sharing.local_cpu_size_gb must be > 0 unless an L2 NVMe tier (local_disk_path + local_disk_size_gb > 0) is declared"
+                                .into(),
+                        );
                     }
                 }
                 if let Some(sec) = kv.pin_timeout_sec {
@@ -1388,6 +1406,31 @@ mod tests {
             pin_budget_gb: None,
         });
         assert!(validate_pd_split(&ok, Some("vllm")).is_ok());
+
+        // L1 DRAM-bypass (NVMe-only): local_cpu_size_gb=0 is valid when L2 NVMe is declared,
+        // emits LMCACHE_LOCAL_CPU=False, and omits LMCACHE_MAX_LOCAL_CPU_SIZE.
+        let mut nvme_only = pd_dep();
+        nvme_only.kv_sharing = Some(KvSharingSpec {
+            remote_url: "lm://store:6800".into(),
+            serde: "naive".into(),
+            local_cpu_size_gb: Some(0),
+            local_disk_path: Some("/nvme/kv".into()),
+            local_disk_size_gb: Some(128),
+            pin_timeout_sec: None,
+            pin_budget_gb: None,
+        });
+        assert!(validate_pd_split(&nvme_only, Some("vllm")).is_ok());
+        let env = kv_sharing_env(ReplicaRole::Prefill, nvme_only.kv_sharing.as_ref().unwrap());
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "LMCACHE_LOCAL_CPU" && v == "False"));
+        assert!(!env.iter().any(|(k, _)| *k == "LMCACHE_MAX_LOCAL_CPU_SIZE"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "LMCACHE_LOCAL_DISK" && v == "/nvme/kv"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| *k == "LMCACHE_MAX_LOCAL_DISK_SIZE" && v == "128"));
     }
 
     #[test]
