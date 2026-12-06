@@ -320,6 +320,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bff"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "axum",
+ "chrono",
+ "clap",
+ "common",
+ "control",
+ "meta",
+ "rand 0.8.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "urlencoding",
+ "uuid",
+ "xtrace-client",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -520,10 +547,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3e64b0cc0439b12df2fa678eae89a1c56a529fd067a9115f7827f1fffd22b32"
 
 [[package]]
+name = "cli"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "common",
+ "futures-util",
+ "meta",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b05b61dc5112cbb17e4b6cd61790d9845d13888356391624cbe7e41efeac1e75"
+
+[[package]]
+name = "common"
+version = "1.11.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "clap",
+ "futures-util",
+ "http",
+ "openssl",
+ "opentelemetry 0.27.1",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk 0.27.1",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+ "uuid",
+ "xlite-transport",
+ "xtrace-client",
+]
 
 [[package]]
 name = "compact_str"
@@ -579,6 +654,25 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "control"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "common",
+ "hex",
+ "meta",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
+]
 
 [[package]]
 name = "core-foundation"
@@ -1118,6 +1212,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "clap",
+ "common",
+ "control",
+ "futures-core",
+ "futures-util",
+ "hex",
+ "hmac",
+ "http",
+ "meta",
+ "reqwest",
+ "router",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "unigateway-sdk 2.7.0",
+ "uuid",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1618,6 +1744,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "k8s-controller"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "common",
+ "futures-util",
+ "meta",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1752,6 +1896,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5449c8c750f1a07ea702bbd212bd999fceece9b3d1508b17023b3e174583124b"
 
 [[package]]
+name = "meta"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "etcd-client",
+ "futures-core",
+ "openraft",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1841,172 +2007,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nebula-bff"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "argon2",
- "async-trait",
- "axum",
- "chrono",
- "clap",
- "nebula-common",
- "nebula-control",
- "nebula-meta",
- "rand 0.8.5",
- "reqwest",
- "serde",
- "serde_json",
- "sqlx",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "urlencoding",
- "uuid",
- "xtrace-client",
-]
-
-[[package]]
-name = "nebula-cli"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures-util",
- "nebula-common",
- "nebula-meta",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "nebula-common"
-version = "1.11.0"
-dependencies = [
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "clap",
- "futures-util",
- "http",
- "openssl",
- "opentelemetry 0.27.1",
- "opentelemetry-otlp",
- "opentelemetry_sdk 0.27.1",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
- "tower 0.5.3",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
- "uuid",
- "xlite-transport",
- "xtrace-client",
-]
-
-[[package]]
-name = "nebula-control"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "axum",
- "hex",
- "nebula-common",
- "nebula-meta",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "nebula-gateway"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "bytes",
- "chrono",
- "clap",
- "futures-core",
- "futures-util",
- "hex",
- "hmac",
- "http",
- "nebula-common",
- "nebula-control",
- "nebula-meta",
- "nebula-router",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "sqlx",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "unigateway-sdk 2.7.0",
- "uuid",
-]
-
-[[package]]
-name = "nebula-k8s-controller"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "clap",
- "futures-util",
- "nebula-common",
- "nebula-meta",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "nebula-meta"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "clap",
- "etcd-client",
- "futures-core",
- "openraft",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "nebula-node"
+name = "node"
 version = "1.11.0"
 dependencies = [
  "anyhow",
@@ -2014,9 +2015,9 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "common",
  "futures-util",
- "nebula-common",
- "nebula-meta",
+ "meta",
  "reqwest",
  "serde",
  "serde_json",
@@ -2027,73 +2028,6 @@ dependencies = [
  "tracing-subscriber",
  "unigateway",
  "unigateway-sdk 1.7.0",
- "xtrace-client",
-]
-
-[[package]]
-name = "nebula-observe"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "clap",
- "nebula-common",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "xtrace",
-]
-
-[[package]]
-name = "nebula-router"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "axum",
- "bytes",
- "chrono",
- "clap",
- "dashmap",
- "futures-core",
- "futures-util",
- "http",
- "minijinja",
- "nebula-common",
- "nebula-meta",
- "reqwest",
- "rmpv",
- "serde",
- "serde_json",
- "sha2",
- "tokenizers",
- "tokio",
- "tokio-stream",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "xtrace-client",
- "zeromq",
-]
-
-[[package]]
-name = "nebula-scheduler"
-version = "1.11.0"
-dependencies = [
- "anyhow",
- "axum",
- "chrono",
- "clap",
- "futures-util",
- "http-body-util",
- "nebula-common",
- "nebula-meta",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tower 0.5.3",
- "tracing",
- "tracing-subscriber",
- "uuid",
  "xtrace-client",
 ]
 
@@ -2167,6 +2101,19 @@ name = "number_prefix"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
+
+[[package]]
+name = "observe"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "common",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "xtrace",
+]
 
 [[package]]
 name = "once_cell"
@@ -3097,6 +3044,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "router"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "chrono",
+ "clap",
+ "common",
+ "dashmap",
+ "futures-core",
+ "futures-util",
+ "http",
+ "meta",
+ "minijinja",
+ "reqwest",
+ "rmpv",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokenizers",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "xtrace-client",
+ "zeromq",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3234,6 +3212,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "891d81b926048e76efe18581bf793546b4c0eaf8448d72be8de2bbee5fd166e1"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "scheduler"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "clap",
+ "common",
+ "futures-util",
+ "http-body-util",
+ "meta",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "xtrace-client",
 ]
 
 [[package]]

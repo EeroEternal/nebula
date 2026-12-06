@@ -1,17 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
-  "crates/nebula-common",
-  "crates/nebula-control",
-  "crates/nebula-meta",
-  "crates/nebula-bff",
-  "crates/nebula-router",
-  "crates/nebula-scheduler",
-  "crates/nebula-gateway",
-  "crates/nebula-node",
-  "crates/nebula-cli",
-  "crates/nebula-observe",
-  "crates/nebula-k8s-controller",
+  "crates/common",
+  "crates/control",
+  "crates/meta",
+  "crates/bff",
+  "crates/router",
+  "crates/scheduler",
+  "crates/gateway",
+  "crates/node",
+  "crates/cli",
+  "crates/observe",
+  "crates/k8s-controller",
 ]
 
 [workspace.package]
