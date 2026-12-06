@@ -6,6 +6,37 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-06
+
+### Breaking Changes
+- **Headless CLI-First architecture — Web UI (`frontend/`) and BFF/PostgreSQL (`crates/bff`, `sqlx`) removed.** Nebula is now a pure headless, zero-PostgreSQL, CLI-first orchestration platform. All cluster operations, observability, API key lifecycle, and webhook persistence run directly via the `nebula` CLI, Gateway `/platform/v1/*`, and MetaStore (`/api_keys/`, `/webhooks/`).
+- **Workspace crates and binary names simplified (dropped redundant `nebula-` prefix).** Workspace members are now `crates/{common,control,meta,router,scheduler,gateway,node,cli,observe,k8s-controller}` with unified CLI binary `nebula` (`crates/cli`). Update any scripts or systemd units that previously invoked `nebula-cli` or `nebula-{gateway,router,scheduler,node}` to `nebula` / `nebula serve <role>` or the simplified binary names.
+
+### Added
+- **True Single-Binary Control/Data Plane (`nebula up` & `nebula serve`).**
+  - Embedded `scheduler`, `router`, and `gateway` directly into the `nebula` CLI binary (`crates/cli`), making `nebula up` and `nebula serve meta|scheduler|router|gateway` run 100% in-process with zero sibling binaries, zero etcd, and zero PostgreSQL (`node` remains a separate binary to isolate GPU/Docker runtime dependencies).
+  - Global tracing initialization (`crates/common/src/telemetry.rs`) is now idempotent (`try_init`), supporting multiple in-process control-plane roles cleanly.
+- **Pluggable `MetaStore` Engine with OpenRaft HA, Append-Only WAL, Watch Fan-out Proxy, and Telemetry Dual-Channel (`crates/meta`).**
+  - Added `LocalMetaStore` (in-memory & CRC32 WAL+Snapshot), 3–5 node `RaftMetaStore` (OpenRaft with $O(1)$ append-only CRC32 `raft-wal.log`, automatic Follower-to-Leader write forwarding, and Leader-only deterministic lease/TTL expiry), `PrefixRouterMetaStore` (hot/cold prefix sharding), `CachedMetaStore` (stateless Watch Fan-out Proxy for 1,000–10,000+ GPU clusters), HTTP/SSE server with Prometheus `/metrics`, and optional `etcd://` compatibility.
+  - Added `ephemeral_prefixes` (default `/stats/,/download_progress/`) in-memory fast path to `RaftMetaStore` so high-frequency telemetry bypasses Raft consensus and disk WAL while remaining transparently readable, listable, and SSE-watchable; exposed `nebula_meta_ephemeral_writes_total` on `/metrics` and `ephemeral_writes_total` on `/v1/raft/metrics`.
+- **Built-in MCP Server (`nebula serve mcp`).**
+  - Implemented standard JSON-RPC 2.0 over stdio MCP server (`crates/cli/src/mcp_cmd.rs`) exposing 14 schema-typed tools (10 read-only observability/planning tools including `nebula_observe_doctor`, `nebula_capacity`, `nebula_plan`, and 4 guarded mutating tools with `dry_run` support) so Claude, Cursor, Antigravity, and OpenClaw can operate Nebula natively without shell-scraping wrappers.
+- **GitOps Declarative Cluster Management (`nebula plan` & multi-resource `nebula apply -f`).**
+  - Added `ClusterManifest` supporting YAML (`.yaml`/`.yml`) and JSON (`.json`) for `pools`, `slos`, and `models` (with automatic backwards compatibility for legacy single-model `ModelLoadRequest` JSON).
+  - Added `nebula plan -f <file>` to diff desired state against live MetaStore and run GPU/VRAM capacity pre-checks; upgraded `nebula apply -f <file>` for idempotent convergence with `--dry-run`, `--wait`, and `--idempotency-key`.
+- **Agent-Native CLI, Observability Suite, Multi-Cluster Contexts & 5-Skill Package.**
+  - Added global `--json` / `-o json`, structured JSON error envelopes, deterministic semantic exit codes (`0..5`), `--dry-run`, `--wait`, `--expected-revision`, `nebula capabilities`, `nebula observe {overview,doctor,kv,latency,metrics,watch,traces}`, `nebula top`, `nebula capacity`, `nebula benchmark`, `nebula context {set,use,list,delete}`, `nebula completions`, `nebula {node,endpoint,cache,disk,meta,slo,canary,audit,operation}`, and CLI contract test suite (`crates/cli/tests/cli_contract.rs`).
+  - Added 5 authoritative operational Agent skills under `.agents/skills/`: `deploy-nebula-cluster`, `operate-nebula`, `diagnose-nebula`, `tune-nebula-kv`, and `recover-nebula-control-plane`.
+- **Inference Routing & Serving Optimizations (PRs #96–#99).**
+  - Implemented llm-d v1.0 Phase 1–3 serving optimizations, vLLM `cache_salt` hashing alignment, P2C + cold-start ramp routing, L1 DRAM-bypass, automatic KV `block_size` alignment from live engine events, synthetic ISL/hit benchmark, and `zstep` `NEBULA_KV_EVENTS_ENDPOINT` / `NEBULA_KV_HASH_SEED` 3-frame KV event wiring.
+
+### Changed
+- **Gateway API keys and webhooks migrated from PostgreSQL to `MetaStore` (`crates/gateway`).** Gateway now persists API keys (`/api_keys/`) and webhooks (`/webhooks/`) in `MetaStore` with zero SQL/PostgreSQL dependency.
+- **Documentation refreshed for headless v2.0.0.** Rewrote `README.md`, added `docs/manual/cli.md`, `docs/manual/observability.md`, and `docs/dev/metad.md`, and updated `docs/arch/architecture.svg`.
+
+### Removed
+- Removed `frontend/` React Web UI, `crates/bff`, PostgreSQL (`sqlx`) dependencies from all core crates, legacy `docs/design*`, `screenshots/`, and UI-only scripts/skills.
+
 ## [1.11.0] - 2026-11-19
 
 ### Added
