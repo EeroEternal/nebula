@@ -37,7 +37,7 @@ services:
   gateway:
     build:
       context: .
-      dockerfile: crates/nebula-gateway/Dockerfile
+      dockerfile: crates/gateway/Dockerfile
     environment:
       ETCD_ENDPOINT: http://etcd:2379
       NEBULA_ROUTER_URL: http://router:18081
@@ -53,7 +53,7 @@ services:
   bff:
     build:
       context: .
-      dockerfile: crates/nebula-bff/Dockerfile
+      dockerfile: crates/bff/Dockerfile
     environment:
       ETCD_ENDPOINT: http://etcd:2379
       NEBULA_ROUTER_URL: http://router:18081
@@ -74,12 +74,12 @@ services:
   router:
     build:
       context: .
-      dockerfile: crates/nebula-router/Dockerfile
+      dockerfile: crates/router/Dockerfile
     environment:
       RUST_LOG: info
       ETCD_ENDPOINT: http://etcd:2379
     command: >-
-      /app/nebula-router
+      /app/router
       --listen-addr 0.0.0.0:18081
       --etcd-endpoint http://etcd:2379
     ports:
@@ -91,11 +91,11 @@ services:
   scheduler:
     build:
       context: .
-      dockerfile: crates/nebula-scheduler/Dockerfile
+      dockerfile: crates/scheduler/Dockerfile
     environment:
       ETCD_ENDPOINT: http://etcd:2379
     command: >-
-      /app/nebula-scheduler
+      /app/scheduler
       --etcd-endpoint http://etcd:2379
       --default-node-id node_gpu0
       --default-port 10814

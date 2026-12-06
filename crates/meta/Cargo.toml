@@ -1,0 +1,35 @@
+[package]
+name = "meta"
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "metad"
+path = "src/bin/metad.rs"
+
+[features]
+default = ["raft"]
+raft = ["dep:openraft"]
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+clap.workspace = true
+futures-core.workspace = true
+openraft = { version = "0.9", features = ["serde", "storage-v2"], optional = true }
+reqwest = { workspace = true, features = ["stream"] }
+tokio.workspace = true
+tokio-stream.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+etcd-client = "0.14"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

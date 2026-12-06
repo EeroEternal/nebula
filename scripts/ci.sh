@@ -49,13 +49,13 @@ python3 -m unittest discover -s scripts/benchmark -p 'test_*.py'
 
 if [ "${RUN_HA_QUOTA:-0}" = "1" ]; then
   echo "========== HA cluster-quota drill (issue #68, needs etcd on PATH) =========="
-  cargo build -p nebula-gateway
+  cargo build -p gateway
   ./scripts/ha_quota_drill.sh
 fi
 
 if [ "${RUN_SMOKE:-0}" = "1" ]; then
   echo "========== smoke (mock engine) =========="
-  cargo build --release -p nebula-gateway -p nebula-router -p nebula-bff
+  cargo build --release -p gateway -p router -p bff
   ./scripts/ci_smoke.sh
 fi
 
