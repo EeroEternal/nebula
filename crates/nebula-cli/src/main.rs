@@ -2,6 +2,9 @@ mod args;
 mod chat;
 mod client;
 mod config;
+mod meta_cmd;
+mod node_cmd;
+mod observe;
 mod output;
 
 use anyhow::Result;
@@ -12,7 +15,7 @@ use nebula_common::{ClusterStatus, ModelLoadRequest};
 
 use crate::args::{
     AdminCommand, Args, CacheCommand, ClusterCommand, Command, DiskCommand, ModelCommand,
-    PoolCommand, TemplateCommand,
+    OutputFormat, PoolCommand, TemplateCommand,
 };
 use crate::client::auth;
 use crate::config::build_config;
@@ -32,10 +35,32 @@ fn bff_v2_url(bff_url: &str, path: &str) -> String {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    let output = args.effective_output();
+    let meta_endpoints = args.meta_endpoints();
     let client = Client::new();
     let token = args.token;
 
     match args.command {
+        Command::Observe { subcommand } => {
+            observe::run_observe_command(
+                subcommand,
+                &meta_endpoints,
+                &args.gateway_url,
+                &args.router_url,
+                &client,
+                output,
+            )
+            .await?;
+        }
+        Command::Node { subcommand } => {
+            node_cmd::run_node_command(subcommand, &meta_endpoints, output).await?;
+        }
+        Command::Endpoint { subcommand } => {
+            node_cmd::run_endpoint_command(subcommand, &meta_endpoints, output).await?;
+        }
+        Command::Meta { subcommand } => {
+            meta_cmd::run_meta_command(subcommand, &meta_endpoints, &client, output).await?;
+        }
         Command::Cluster { subcommand } => match subcommand {
             ClusterCommand::Status => {
                 let url = platform_url(&args.gateway_url, "/cluster/status");
@@ -44,7 +69,11 @@ async fn main() -> Result<()> {
                     .await?
                     .json()
                     .await?;
-                print_cluster_status(status);
+                if output == OutputFormat::Json {
+                    println!("{}", serde_json::to_string_pretty(&status)?);
+                } else {
+                    print_cluster_status(status);
+                }
             }
         },
         Command::Model { subcommand } => match subcommand {
@@ -53,7 +82,11 @@ async fn main() -> Result<()> {
                 let resp = auth(client.get(&url), token.as_ref()).send().await?;
                 if resp.status().is_success() {
                     let models: Vec<serde_json::Value> = resp.json().await?;
-                    print_models_v2(&models);
+                    if output == OutputFormat::Json {
+                        println!("{}", serde_json::to_string_pretty(&models)?);
+                    } else {
+                        print_models_v2(&models);
+                    }
                 } else {
                     eprintln!("✗ Failed to list models: {}", resp.text().await?);
                 }
@@ -63,7 +96,11 @@ async fn main() -> Result<()> {
                 let resp = auth(client.get(&url), token.as_ref()).send().await?;
                 if resp.status().is_success() {
                     let model: serde_json::Value = resp.json().await?;
-                    print_model_detail_v2(&model);
+                    if output == OutputFormat::Json {
+                        println!("{}", serde_json::to_string_pretty(&model)?);
+                    } else {
+                        print_model_detail_v2(&model);
+                    }
                 } else {
                     eprintln!("✗ Failed to get model: {}", resp.text().await?);
                 }
