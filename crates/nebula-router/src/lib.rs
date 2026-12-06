@@ -221,6 +221,12 @@ pub struct Router {
     circuit_failure_threshold: u32,
     circuit_open_ms: u64,
     endpoint_circuit: DashMap<(String, u32), EndpointCircuitState>,
+    /// Rebuildable local timestamp when each `(model_uid, replica_id)` became Ready,
+    /// used for slow-start cold-replica protection (`NEBULA_ENDPOINT_WARMUP_SECS`).
+    endpoint_ready_since: DashMap<(String, u32), std::time::Instant>,
+    endpoint_warmup_ms: AtomicU64,
+    endpoint_warmup_penalty: f64,
+    cold_start_ramp_applied_total: AtomicU64,
 }
 
 impl std::fmt::Debug for Router {
@@ -299,6 +305,16 @@ impl Router {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_PREEMPTION_WINDOW_MS);
+        let endpoint_warmup_ms = std::env::var("NEBULA_ENDPOINT_WARMUP_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1000);
+        let endpoint_warmup_penalty = std::env::var("NEBULA_ENDPOINT_WARMUP_PENALTY")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(4.0);
         let prefix_tuning = strategy::PrefixAffinityTuning::from_env();
         let tool_pause_pin_base = tool_pause_pin_base_from_env();
         if tool_pause_pin_base.is_some() {
@@ -379,6 +395,10 @@ impl Router {
             circuit_failure_threshold,
             circuit_open_ms,
             endpoint_circuit: DashMap::new(),
+            endpoint_ready_since: DashMap::new(),
+            endpoint_warmup_ms: AtomicU64::new(endpoint_warmup_ms),
+            endpoint_warmup_penalty,
+            cold_start_ramp_applied_total: AtomicU64::new(0),
         })
     }
 
@@ -387,10 +407,23 @@ impl Router {
     }
 
     pub fn replace_all_endpoints(&self, infos: Vec<EndpointInfo>) {
+        let keep: std::collections::HashSet<(String, u32)> = infos
+            .iter()
+            .map(|i| (i.model_uid.clone(), i.replica_id))
+            .collect();
+        self.endpoint_ready_since.retain(|k, _| keep.contains(k));
         self.endpoints.clear();
+        let now_inst = std::time::Instant::now();
         for info in infos {
-            self.endpoints
-                .insert((info.model_uid.clone(), info.replica_id), info);
+            let key = (info.model_uid.clone(), info.replica_id);
+            if info.status == EndpointStatus::Ready {
+                self.endpoint_ready_since
+                    .entry(key.clone())
+                    .or_insert(now_inst);
+            } else {
+                self.endpoint_ready_since.remove(&key);
+            }
+            self.endpoints.insert(key, info);
         }
         self.session_affinity.clear();
         self.session_last_seen.clear();
@@ -400,16 +433,83 @@ impl Router {
 
     pub fn upsert_endpoint(&self, info: EndpointInfo) {
         let key = (info.model_uid.clone(), info.replica_id);
+        let mut reset_warmup = false;
         if let Some(old) = self.endpoints.get(&key) {
             if old.base_url != info.base_url {
                 self.endpoint_circuit.remove(&key);
+                reset_warmup = true;
             }
+            if old.status != EndpointStatus::Ready && info.status == EndpointStatus::Ready {
+                reset_warmup = true;
+            }
+        }
+        if info.status == EndpointStatus::Ready {
+            if reset_warmup {
+                self.endpoint_ready_since
+                    .insert(key.clone(), std::time::Instant::now());
+            } else {
+                self.endpoint_ready_since
+                    .entry(key.clone())
+                    .or_insert_with(std::time::Instant::now);
+            }
+        } else {
+            self.endpoint_ready_since.remove(&key);
         }
         self.endpoints.insert(key, info);
     }
 
     pub fn remove_endpoint(&self, model_uid: &str, replica_id: u32) {
-        self.endpoints.remove(&(model_uid.to_string(), replica_id));
+        let key = (model_uid.to_string(), replica_id);
+        self.endpoints.remove(&key);
+        self.endpoint_ready_since.remove(&key);
+    }
+
+    /// Configure cold-start slow-start warmup window in milliseconds (0 disables).
+    pub fn set_endpoint_warmup_ms(&self, warmup_ms: u64) {
+        self.endpoint_warmup_ms.store(warmup_ms, Ordering::Relaxed);
+    }
+
+    pub fn cold_start_ramp_applied_total(&self) -> u64 {
+        self.cold_start_ramp_applied_total.load(Ordering::Relaxed)
+    }
+
+    fn compute_cold_start_penalties(
+        &self,
+        candidates_data: &[(EndpointInfo, Option<EndpointStats>)],
+    ) -> Option<std::collections::HashMap<u32, f64>> {
+        let warmup_ms = self.endpoint_warmup_ms.load(Ordering::Relaxed);
+        if warmup_ms == 0 || self.endpoint_warmup_penalty <= 0.0 || candidates_data.len() <= 1 {
+            return None;
+        }
+        let now_inst = std::time::Instant::now();
+        let warmup_f = warmup_ms as f64;
+        let mut penalties = std::collections::HashMap::new();
+        for (ep, _) in candidates_data {
+            let key = (ep.model_uid.clone(), ep.replica_id);
+            if let Some(since) = self.endpoint_ready_since.get(&key) {
+                let elapsed_ms = now_inst.saturating_duration_since(*since).as_millis() as f64;
+                if elapsed_ms < warmup_f {
+                    let frac = (1.0 - elapsed_ms / warmup_f).clamp(0.0, 1.0);
+                    let penalty = self.endpoint_warmup_penalty * frac;
+                    if penalty > 1e-6 {
+                        penalties.insert(ep.replica_id, penalty);
+                    }
+                }
+            }
+        }
+        if penalties.is_empty() {
+            None
+        } else {
+            // Only apply ramp when at least one peer is already warmed up, so a brand-new
+            // cluster where all replicas start simultaneously still distributes normally.
+            if penalties.len() == candidates_data.len() {
+                None
+            } else {
+                self.cold_start_ramp_applied_total
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(penalties)
+            }
+        }
     }
 
     pub fn upsert_stats(&self, stats: EndpointStats) {
@@ -750,7 +850,9 @@ impl Router {
         self.record_routed_prompt_tokens(model_uid, ids.len() as u64);
         self.remember_session_prefix(tenant_id, session_id, &ids);
         let block_size = self.effective_block_size(model_uid);
-        let hashes = kv_hash::compute_block_hashes(&ids, block_size);
+        let cache_salt = Self::body_cache_salt(body);
+        let hashes =
+            kv_hash::compute_block_hashes_with_salt(&ids, block_size, cache_salt.as_deref());
         let warm = if has_roles {
             let matched = self.controller_warm_tokens(model_uid, &ids).await;
             self.evaluate_pd_warm_threshold(model_uid, hashes.first().copied(), matched)
@@ -758,6 +860,19 @@ impl Router {
             false
         };
         (Some(hashes), warm)
+    }
+
+    /// Extract optional vLLM-compatible `cache_salt` from a JSON request body.
+    ///
+    /// When present and non-empty, `kv_hash::compute_block_hashes_with_salt`
+    /// mixes `(("cache_salt", salt),)` into block 0 so Router prefix hashes
+    /// remain bit-for-bit aligned with vLLM's tenant-isolated KV events.
+    pub fn body_cache_salt(body: &[u8]) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        v.get("cache_salt")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     }
 
     /// Effective KV block size for `model_uid`: explicit model spec override takes
@@ -1709,12 +1824,15 @@ impl Router {
             .map(|h0| u64::from_be_bytes(crate::kv_hash::external(h0)))
             .or(session_seed);
 
+        let cold_start_penalties = self.compute_cold_start_penalties(&candidates_data);
+
         let sel_ctx = SelectionCtx {
             prefix_owner,
             prefix_matches: scoped_prefix_matches.as_ref(),
             block_size,
             prefix_key_seed,
             active_preemptions: Some(&active_preempting),
+            cold_start_penalties: cold_start_penalties.as_ref(),
             tuning: self.prefix_tuning,
         };
 
@@ -4106,5 +4224,74 @@ mod session_and_prefix_consolidation_tests {
             .prefix_hasher
             .set_model_block_size("deepseek-v41-coding", 64);
         assert_eq!(router.effective_block_size("deepseek-v41-coding"), 64);
+    }
+
+    #[test]
+    fn body_cache_salt_extracts_non_empty_salt_and_isolates_hashes() {
+        assert_eq!(
+            Router::body_cache_salt(br#"{"prompt":"hi","cache_salt":"tenant-a"}"#).as_deref(),
+            Some("tenant-a")
+        );
+        assert_eq!(
+            Router::body_cache_salt(br#"{"prompt":"hi","cache_salt":""}"#),
+            None
+        );
+        assert_eq!(Router::body_cache_salt(br#"{"prompt":"hi"}"#), None);
+
+        let toks: Vec<u32> = (100..132).collect();
+        let unsalted = kv_hash::compute_block_hashes_with_salt(&toks, 16, None);
+        let salt_a = kv_hash::compute_block_hashes_with_salt(&toks, 16, Some("tenant-a"));
+        let salt_b = kv_hash::compute_block_hashes_with_salt(&toks, 16, Some("tenant-b"));
+        assert_ne!(unsalted[0], salt_a[0]);
+        assert_ne!(salt_a[0], salt_b[0]);
+        assert_ne!(salt_a[1], salt_b[1]);
+    }
+
+    #[test]
+    fn cold_start_ramp_protects_newly_joined_replica_until_peers_busy() {
+        let router = Router::with_strategy(Box::new(LeastPending));
+        router.set_endpoint_warmup_ms(60_000);
+        let now = now_ms();
+
+        // Replica 0 is already established (backdate ready_since past warmup window).
+        router.upsert_endpoint(ready_ep("m1", 0));
+        router.endpoint_ready_since.insert(
+            ("m1".to_string(), 0),
+            std::time::Instant::now() - std::time::Duration::from_secs(120),
+        );
+        router.upsert_stats(EndpointStats {
+            model_uid: "m1".into(),
+            replica_id: 0,
+            last_updated_ms: now,
+            pending_requests: 1,
+            ..Default::default()
+        });
+
+        // Replica 1 just joined with 0 pending.
+        router.upsert_endpoint(ready_ep("m1", 1));
+        router.upsert_stats(EndpointStats {
+            model_uid: "m1".into(),
+            replica_id: 1,
+            last_updated_ms: now,
+            pending_requests: 0,
+            ..Default::default()
+        });
+
+        let ctx = ExecutionContext::default();
+        // With warmup penalty (~4.0 > 1.0), established Replica 0 handles the request.
+        let chosen = router.route(&ctx, "m1", None, false).unwrap();
+        assert_eq!(chosen.replica_id, 0);
+        assert_eq!(router.cold_start_ramp_applied_total(), 1);
+
+        // Once Replica 0 gets busy (pending=6 > 0 + 4.0), traffic spills to Replica 1.
+        router.upsert_stats(EndpointStats {
+            model_uid: "m1".into(),
+            replica_id: 0,
+            last_updated_ms: now,
+            pending_requests: 6,
+            ..Default::default()
+        });
+        let spilled = router.route(&ctx, "m1", None, false).unwrap();
+        assert_eq!(spilled.replica_id, 1);
     }
 }
