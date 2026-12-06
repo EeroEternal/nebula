@@ -21,8 +21,15 @@ Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平
 ## 2. 控制面启动（`nebula serve`）与自省（`version` / `capabilities`）
 
 ```bash
-# 单节点 WAL 持久化 MetaStore
+# 一键零依赖本地全栈（内嵌 WAL MetaStore + Scheduler + Gateway 含内嵌 Router）
+nebula up --data-dir /tmp/nebula-meta --auth-disabled
+
+# 按角色启动（单节点 WAL / 3 节点 Raft / Watch Proxy / 其他组件）
 nebula serve meta --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
+nebula serve scheduler --listen-addr 0.0.0.0:8082
+nebula serve router --listen-addr 0.0.0.0:8080
+nebula serve gateway --listen-addr 0.0.0.0:8081
+nebula serve node --node-id gpu-01
 
 # 3 节点 Raft 高可用集群
 PEERS="1=http://m1:2381,2=http://m2:2382,3=http://m3:2383"
@@ -31,9 +38,10 @@ nebula serve meta --node-id 1 --listen 0.0.0.0:2381 --peers "$PEERS" --data-dir 
 # 千卡/万卡 Watch Fan-out 代理层
 nebula serve meta --listen 0.0.0.0:2380 --proxy-upstream "nebula://m1:2381,nebula://m2:2382,nebula://m3:2383"
 
-# Agent 自省：查看版本、支持特性与后端连通性
+# Agent 自省与 Shell 补全
 nebula version --json
 nebula capabilities --json
+nebula completions zsh > ~/.zsh/completions/_nebula
 ```
 
 ---
@@ -49,6 +57,10 @@ nebula observe kv --json
 nebula observe latency --component router --json
 nebula observe metrics --component all --filter kv --json
 nebula observe watch --prefix /endpoints/ --limit 20 --json
+nebula observe traces --limit 20 --json
+
+# 内置流式并发压测（TTFT / TPOT / E2E p50/p95/p99 与 tok/s）
+nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --json
 
 # 实时终端仪表盘（支持 --once --json）
 nebula top --interval 2

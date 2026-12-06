@@ -1,27 +1,27 @@
 # Nebula 部署指南
 
-> **给谁看：** 实施工程师按下面步骤安装；产品/运维只需知道「装好后用控制台 `:5173`、API 走网关 `:8081`」。  
+> **给谁看：** 实施工程师与运维按下面步骤安装。Nebula 是纯无头（Headless）、CLI-First 的推理编排平台：日常管理与观测走 `nebula` CLI（见 [`cli.md`](./cli.md)），推理 API 走网关 `:8081`。  
 > 各模块说明（网关、监控、多副本等）：[`module.md`](./module.md)。
 
 ## 0. 装完以后怎么用
 
 | 入口 | 地址（默认） | 用途 |
 |------|--------------|------|
-| 控制台 | `http://<主机>:5173` | 部署模型、看监控、管租户 |
-| 推理 API | `http://<主机>:8081` | 业务系统调用大模型（OpenAI 兼容） |
-| 控制台后台 | `http://<主机>:18090` | 一般无需直接访问，由控制台页面调用 |
+| `nebula` CLI | 本地命令 + `NEBULA_META_ENDPOINT` | 部署模型、扩缩容、排空、观测与诊断 |
+| MetaStore | `nebula://127.0.0.1:2380`（或 etcd `:2379`） | 控制面协调层（`nebula serve meta` WAL/Raft） |
+| 推理 API | `http://<主机>:8081` | 业务系统调用大模型（OpenAI/Anthropic 兼容） |
 
-推荐用 `deploy/nebula.env` + `./bin/nebula-up.sh` 一键启动，见本文第 10 节。
+单机体验可直接用 `nebula up` 一键拉起全套控制面与数据面；生产环境推荐 `nebula serve <role>` 或 `./bin/nebula-up.sh`。
 
 ## 1. 环境要求
 
 | 依赖 | 版本/说明 |
 |------|-----------|
 | **Rust** | stable（用于编译 nebula 各组件） |
-| **etcd** | v3.x，监听 `127.0.0.1:2379` |
-| **vLLM** | 支持 `vllm serve` 的版本 |
+| **MetaStore** | 内置 `nebula serve meta`（零外部依赖 WAL/Raft），或兼容 etcd v3.x |
+| **推理引擎** | vLLM / SGLang / zstep / TokenSpeed |
 | **NVIDIA GPU** | 需要足够显存加载目标模型 |
-| **CUDA** | 与 vLLM 兼容的版本 |
+| **CUDA** | 与引擎兼容的版本 |
 
 ## 2. 编译
 
@@ -30,11 +30,8 @@ cargo build --workspace
 ```
 
 编译产物位于 `target/debug/`（或 `target/release/`），包含：
-- `nebula-scheduler`
-- `nebula-node`
-- `nebula-router`
-- `nebula-gateway`
-- `nebula-bff`
+- `nebula`（主 CLI 与 `nebula serve <meta|scheduler|router|gateway>`、`nebula up`）
+- `metad` / `scheduler` / `router` / `gateway` / `node` / `k8s-controller`（独立角色二进制）
 
 ## 3. 启动 etcd
 

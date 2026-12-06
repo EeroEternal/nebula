@@ -39,6 +39,14 @@ pub struct Args {
     )]
     pub scheduler_url: String,
 
+    /// Observe (xtrace) URL for trace queries
+    #[arg(
+        long,
+        env = "NEBULA_OBSERVE_URL",
+        default_value = "http://127.0.0.1:8742"
+    )]
+    pub observe_url: String,
+
     /// MetaStore endpoint(s): `nebula://host:2380`, `etcd://host:2379`, `local:///path`, `memory://`
     #[arg(
         long = "meta-endpoint",
@@ -106,6 +114,50 @@ pub enum Command {
     Serve {
         #[command(subcommand)]
         subcommand: crate::serve_cmd::ServeCommand,
+    },
+    /// Start a zero-dependency local Nebula stack (embedded MetaStore + Scheduler + Gateway w/ embedded Router)
+    Up {
+        /// WAL persistence directory (omit for pure in-memory ephemeral stack)
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Embedded MetaStore port
+        #[arg(long, default_value_t = 2380)]
+        meta_port: u16,
+        /// Scheduler listen port
+        #[arg(long, default_value_t = 8082)]
+        scheduler_port: u16,
+        /// Gateway listen port
+        #[arg(long, default_value_t = 8081)]
+        gateway_port: u16,
+        /// Disable Gateway bearer token auth for local dev
+        #[arg(long, default_value_t = false)]
+        auth_disabled: bool,
+    },
+    /// Run a lightweight streaming latency & throughput benchmark against Gateway
+    Benchmark {
+        /// Model name/UID to benchmark
+        #[arg(long, short = 'm')]
+        model: String,
+        /// Prompt text to send
+        #[arg(
+            long,
+            default_value = "Explain KV cache prefix sharing in 2 sentences."
+        )]
+        prompt: String,
+        /// Total requests to send
+        #[arg(long, default_value_t = 8)]
+        requests: usize,
+        /// Concurrent requests
+        #[arg(long, short = 'c', default_value_t = 2)]
+        concurrency: usize,
+        /// Max output tokens per request
+        #[arg(long, default_value_t = 64)]
+        max_tokens: u32,
+    },
+    /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
+    Completions {
+        /// Target shell
+        shell: clap_complete::Shell,
     },
     /// Show CLI version and build metadata
     Version,
@@ -299,6 +351,18 @@ pub enum ObserveCommand {
         /// Optional maximum number of events to print before exiting
         #[arg(long)]
         limit: Option<usize>,
+    },
+    /// Query distributed traces directly from `observe` (xtrace)
+    Traces {
+        /// Optional exact trace_id filter
+        #[arg(long)]
+        trace_id: Option<String>,
+        /// Optional model filter
+        #[arg(long)]
+        model: Option<String>,
+        /// Max traces to return
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
     },
 }
 

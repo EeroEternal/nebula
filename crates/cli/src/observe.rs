@@ -175,12 +175,14 @@ fn extract_label(labels: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_observe_command(
     subcommand: ObserveCommand,
     meta_endpoints: &[String],
     gateway_url: &str,
     router_url: &str,
     scheduler_url: &str,
+    observe_url: &str,
     client: &Client,
     output: OutputFormat,
 ) -> CliResult {
@@ -229,7 +231,59 @@ pub async fn run_observe_command(
         ObserveCommand::Watch { prefix, limit } => {
             run_watch(meta_endpoints, &prefix, limit, output).await
         }
+        ObserveCommand::Traces {
+            trace_id,
+            model,
+            limit,
+        } => {
+            run_traces_observe(
+                observe_url,
+                client,
+                trace_id.as_deref(),
+                model.as_deref(),
+                limit,
+                output,
+            )
+            .await
+        }
     }
+}
+
+async fn run_traces_observe(
+    observe_url: &str,
+    client: &Client,
+    trace_id: Option<&str>,
+    model: Option<&str>,
+    limit: usize,
+    output: OutputFormat,
+) -> CliResult {
+    let base = observe_url.trim_end_matches('/');
+    let url = match trace_id {
+        Some(tid) => format!("{base}/api/public/traces/{tid}"),
+        None => format!("{base}/api/public/traces"),
+    };
+    let mut req = client.get(&url).timeout(Duration::from_secs(5));
+    if trace_id.is_none() {
+        let mut q: Vec<(&str, String)> = vec![("limit", limit.to_string())];
+        if let Some(m) = model {
+            q.push(("name", m.to_string()));
+        }
+        req = req.query(&q);
+    }
+    if let Ok(tok) = std::env::var("OBSERVE_TOKEN") {
+        if !tok.trim().is_empty() {
+            req = req.bearer_auth(tok);
+        }
+    }
+    let resp = crate::error::ensure_success(req.send().await?).await?;
+    let val: serde_json::Value = resp.json().await?;
+    if output == OutputFormat::Json {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        println!("\n=== Nebula Traces ({base}) ===\n");
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

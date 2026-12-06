@@ -9,7 +9,7 @@
 #   ./scripts/nebula-stack.sh stop     # drop pod expectation -> delete pod -> stop control plane -> stop etcd
 #   ./scripts/nebula-stack.sh start    # start etcd -> start control plane -> restore pod expectation
 #
-# Why delete the etcd deployment first on stop: nebula-k8s-controller reconciles
+# Why delete the etcd deployment first on stop: k8s-controller reconciles
 # `/deployments/{model_uid}` into Pods, so deleting the Pod alone gets recreated.
 set -euo pipefail
 
@@ -66,37 +66,37 @@ start_one_proc() {
     return 0
   fi
   case "$p" in
-    nebula-router)
+    router)
       log "starting router :$ROUTER_PORT"
-      nohup "$BIN_DIR/nebula-router" --listen-addr "0.0.0.0:$ROUTER_PORT" \
+      nohup "$BIN_DIR/router" --listen-addr "0.0.0.0:$ROUTER_PORT" \
         --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/router.log" 2>&1 &
       ;;
-    nebula-gateway)
+    gateway)
       log "starting gateway :$GATEWAY_PORT"
-      nohup "$BIN_DIR/nebula-gateway" --listen-addr "0.0.0.0:$GATEWAY_PORT" \
+      nohup "$BIN_DIR/gateway" --listen-addr "0.0.0.0:$GATEWAY_PORT" \
         --router-url "http://127.0.0.1:$ROUTER_PORT" \
         --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/gateway.log" 2>&1 &
       ;;
-    nebula-bff)
+    bff)
       log "starting bff :$BFF_PORT"
-      nohup "$BIN_DIR/nebula-bff" --listen-addr "0.0.0.0:$BFF_PORT" \
+      nohup "$BIN_DIR/bff" --listen-addr "0.0.0.0:$BFF_PORT" \
         --etcd-endpoint "$ETCD_ENDPOINT" \
         --database-url "$BFF_DATABASE_URL" >"$LOG_DIR/bff.log" 2>&1 &
       ;;
-    nebula-k8s-controller)
+    k8s-controller)
       log "starting k8s-controller (namespace=$K8S_NAMESPACE gpu-node=$GPU_NODE)"
-      nohup "$BIN_DIR/nebula-k8s-controller" --etcd-endpoint "$ETCD_ENDPOINT" \
+      nohup "$BIN_DIR/k8s-controller" --etcd-endpoint "$ETCD_ENDPOINT" \
         --namespace "$K8S_NAMESPACE" --gpu-node "$GPU_NODE" >"$LOG_DIR/k8s-controller.log" 2>&1 &
       ;;
   esac
 }
 
 start_procs() {
-  start_one_proc nebula-router
+  start_one_proc router
   sleep 1
-  start_one_proc nebula-gateway
-  start_one_proc nebula-bff
-  start_one_proc nebula-k8s-controller
+  start_one_proc gateway
+  start_one_proc bff
+  start_one_proc k8s-controller
   sleep 2
 }
 
@@ -196,7 +196,7 @@ cmd_start() {
 cmd_restart_control_plane() {
   ensure_etcd_up
   local p i failed=0
-  for p in nebula-router nebula-gateway nebula-bff nebula-k8s-controller; do
+  for p in router gateway bff k8s-controller; do
     if proc_running "$p"; then
       log "stopping $p for binary upgrade"
       pkill -f "$BIN_DIR/$p" || true
@@ -247,7 +247,7 @@ cmd_stop() {
 
   # 3) stop the control plane
   local p
-  for p in nebula-k8s-controller nebula-bff nebula-gateway nebula-router; do
+  for p in k8s-controller bff gateway router; do
     if proc_running "$p"; then
       log "stopping $p"
       pkill -f "$BIN_DIR/$p" || true

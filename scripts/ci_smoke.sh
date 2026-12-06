@@ -81,9 +81,9 @@ need_bin() {
 
 echo "========== CI smoke (mock engine) =========="
 
-need_bin nebula-router
-need_bin nebula-gateway
-need_bin nebula-bff
+need_bin router
+need_bin gateway
+need_bin bff
 
 wait_compose_postgres() {
   local i
@@ -159,19 +159,19 @@ echo "--- start control plane ---"
 env NEBULA_AUTH_DISABLED=1 \
     NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS=1500 \
     NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS=1500 \
-    "$BIN/nebula-router" \
+    "$BIN/router" \
   --listen-addr 127.0.0.1:18081 \
   --etcd-endpoint "$ETCD_ENDPOINT" \
   --model-uid "$MODEL_UID" >"$ROOT/logs/ci-router.log" 2>&1 &
 PIDS+=("$!")
 
-env NEBULA_AUTH_DISABLED=1 "$BIN/nebula-gateway" \
+env NEBULA_AUTH_DISABLED=1 "$BIN/gateway" \
   --listen-addr 127.0.0.1:8081 \
   --router-url "$ROUTER" \
   --bff-url "$BFF" >"$ROOT/logs/ci-gateway.log" 2>&1 &
 PIDS+=("$!")
 
-env OBSERVE_AUTH_MODE=internal "$BIN/nebula-bff" \
+env OBSERVE_AUTH_MODE=internal "$BIN/bff" \
   --listen-addr 127.0.0.1:18090 \
   --etcd-endpoint "$ETCD_ENDPOINT" \
   --router-url "$ROUTER" \
@@ -229,7 +229,7 @@ EMBEDDED_GATEWAY="${EMBEDDED_GATEWAY:-http://127.0.0.1:8082}"
 env NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=embedded \
     NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS=1500 NEBULA_PROXY_FIRST_BYTE_TOTAL_BUDGET_MS=8000 \
     NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS=1500 \
-    "$BIN/nebula-gateway" \
+    "$BIN/gateway" \
   --listen-addr 127.0.0.1:8082 \
   --router-url "$EMBEDDED_GATEWAY" \
   --etcd-endpoint "$ETCD_ENDPOINT" >"$ROOT/logs/ci-gateway-embedded.log" 2>&1 &

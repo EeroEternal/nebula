@@ -35,7 +35,7 @@ OBSERVE_TOKEN="${OBSERVE_TOKEN:-}"
 OBSERVE_AUTH_MODE="${OBSERVE_AUTH_MODE:-internal}"
 BFF_DATABASE_URL="${BFF_DATABASE_URL:-postgresql://postgres:postgres@127.0.0.1:5432/nebula}"
 
-# Set START_BFF=1 to run nebula-bff locally (recommended for frontend /api + /api/v2).
+# Set START_BFF=1 to run bff locally (recommended for frontend /api + /api/v2).
 # Example: START_BFF=1 OBSERVE_TOKEN=nebula-xtrace-token-2026 ./bin/nebula-up.sh
 START_BFF="${START_BFF:-0}"
 
@@ -87,18 +87,18 @@ fi
 # 2. Start Router
 echo "Starting Nebula Router..."
 if [ "$NEBULA_AUTH_DISABLED" = "1" ]; then
-	nohup env NEBULA_AUTH_DISABLED=1 "$NEBULA_ROOT/target/release/nebula-router" \
+	nohup env NEBULA_AUTH_DISABLED=1 "$NEBULA_ROOT/target/release/router" \
 		--listen-addr "0.0.0.0:$ROUTER_PORT" \
 		--etcd-endpoint "$ETCD_ENDPOINT" > "$LOG_DIR/router.log" 2>&1 &
 else
-	nohup "$NEBULA_ROOT/target/release/nebula-router" \
+	nohup "$NEBULA_ROOT/target/release/router" \
 		--listen-addr "0.0.0.0:$ROUTER_PORT" \
 		--etcd-endpoint "$ETCD_ENDPOINT" > "$LOG_DIR/router.log" 2>&1 &
 fi
 
 # 2.5 Start Scheduler
 echo "Starting Nebula Scheduler..."
-nohup "$NEBULA_ROOT/target/release/nebula-scheduler" \
+nohup "$NEBULA_ROOT/target/release/scheduler" \
     --etcd-endpoint "$ETCD_ENDPOINT" \
     --default-node-id "$NODE_ID" \
     --default-port "$NODE_PORT" > "$LOG_DIR/scheduler.log" 2>&1 &
@@ -106,7 +106,7 @@ nohup "$NEBULA_ROOT/target/release/nebula-scheduler" \
 # 2.6 Start BFF (optional)
 if [ "$START_BFF" = "1" ]; then
     echo "Starting Nebula BFF..."
-    nohup "$NEBULA_ROOT/target/release/nebula-bff" \
+    nohup "$NEBULA_ROOT/target/release/bff" \
         --listen-addr "0.0.0.0:$BFF_PORT" \
         --etcd-endpoint "$ETCD_ENDPOINT" \
         --router-url "http://127.0.0.1:$ROUTER_PORT" \
@@ -118,14 +118,14 @@ fi
 
 # 3. Start Gateway
 if [ "$NEBULA_AUTH_DISABLED" = "1" ]; then
-	nohup env NEBULA_AUTH_DISABLED=1 "$NEBULA_ROOT/target/release/nebula-gateway" \
+	nohup env NEBULA_AUTH_DISABLED=1 "$NEBULA_ROOT/target/release/gateway" \
 		--listen-addr "0.0.0.0:$GATEWAY_PORT" \
 		--router-url "http://127.0.0.1:$ROUTER_PORT" \
 		--bff-url "http://127.0.0.1:$BFF_PORT" \
 		--xtrace-url "$OBSERVE_URL" \
 		--xtrace-token "$OBSERVE_TOKEN" > "$LOG_DIR/gateway.log" 2>&1 &
 else
-	nohup "$NEBULA_ROOT/target/release/nebula-gateway" \
+	nohup "$NEBULA_ROOT/target/release/gateway" \
 		--listen-addr "0.0.0.0:$GATEWAY_PORT" \
 		--router-url "http://127.0.0.1:$ROUTER_PORT" \
 		--bff-url "http://127.0.0.1:$BFF_PORT" \
@@ -135,7 +135,7 @@ fi
 
 # 4. Start Node (docker mode — all vLLM runs inside containers)
 echo "Starting Nebula Node ($NODE_ID) [docker: $VLLM_IMAGE]..."
-nohup "$NEBULA_ROOT/target/release/nebula-node" \
+nohup "$NEBULA_ROOT/target/release/node" \
     --node-id "$NODE_ID" \
     --etcd-endpoint "$ETCD_ENDPOINT" \
     --vllm-docker-image "$VLLM_IMAGE" \

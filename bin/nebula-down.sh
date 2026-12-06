@@ -23,11 +23,11 @@ stop_by_pattern() {
 
 echo "Stopping Nebula Service Stack..."
 
-stop_by_pattern "Gateway" "nebula-gateway"
-stop_by_pattern "BFF" "nebula-bff"
-stop_by_pattern "Scheduler" "nebula-scheduler"
-stop_by_pattern "Router" "nebula-router"
-stop_by_pattern "Node Daemon" "nebula-node"
+stop_by_pattern "Gateway" "gateway"
+stop_by_pattern "BFF" "bff"
+stop_by_pattern "Scheduler" "scheduler"
+stop_by_pattern "Router" "router"
+stop_by_pattern "Node Daemon" "node"
 stop_by_pattern "vLLM Engine" "vllm"
 
 # Optional: Stop Etcd? Usually we might want to keep it running, but for dev simplicity:

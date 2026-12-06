@@ -6,7 +6,7 @@ LOG_DIR="${ROOT_DIR}/logs"
 ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
 BFF_PORT="${BFF_PORT:-18090}"
 ETCD_DATA_DIR="${ETCD_DATA_DIR:-/tmp/nebula-replit-etcd}"
-TARGET="${ROOT_DIR}/target/release/nebula-bff"
+TARGET="${ROOT_DIR}/target/release/bff"
 
 mkdir -p "${LOG_DIR}" "${ETCD_DATA_DIR}"
 
@@ -51,7 +51,7 @@ fi
 BFF_DATABASE_URL="${BFF_DATABASE_URL:-}"
 if [[ -z "${BFF_DATABASE_URL}" ]]; then
 	if [[ -z "${DATABASE_URL:-}" ]]; then
-		echo "ERROR: DATABASE_URL is required to start nebula-bff in Replit." >&2
+		echo "ERROR: DATABASE_URL is required to start bff in Replit." >&2
 		exit 1
 	fi
 	BFF_DATABASE_URL="${DATABASE_URL%/*}/nebula"
@@ -68,8 +68,8 @@ if ! psql --dbname="${BFF_DATABASE_URL}" -Atqc "SELECT 1" >/dev/null 2>&1; then
 fi
 
 if [[ ! -x "${TARGET}" ]]; then
-	echo "Building nebula-bff..."
-	cargo build -p nebula-bff --release
+	echo "Building bff..."
+	cargo build -p bff --release
 fi
 
 # A workflow restart can briefly leave the previous process behind. Reclaim
