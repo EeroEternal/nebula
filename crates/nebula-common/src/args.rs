@@ -2,11 +2,13 @@ use clap::Args;
 
 #[derive(Debug, Args, Clone)]
 pub struct CommonArgs {
-    /// etcd endpoint(s) for cluster coordination.
-    /// Comma-separated list is supported for HA (e.g. `http://e1:2379,http://e2:2379,http://e3:2379`).
+    /// MetaStore endpoint(s) for cluster coordination.
+    /// Supports URI schemes: `nebula://host:2380`, `etcd://host:2379` (or legacy `http://...`),
+    /// `local:///path/to/data`, `memory://`. Comma-separated lists are supported for HA.
     #[arg(
-        long = "etcd-endpoint",
-        env = "ETCD_ENDPOINT",
+        long = "meta-endpoint",
+        visible_alias = "etcd-endpoint",
+        env = "NEBULA_META_ENDPOINT",
         default_value = "http://127.0.0.1:2379"
     )]
     pub etcd_endpoint: String,
@@ -25,9 +27,21 @@ pub struct CommonArgs {
 }
 
 impl CommonArgs {
-    /// Parse `ETCD_ENDPOINT` into one or more client URLs.
-    pub fn etcd_endpoints(&self) -> Vec<String> {
+    /// Parse `NEBULA_META_ENDPOINT` (or legacy `ETCD_ENDPOINT`) into one or more client URLs.
+    pub fn meta_endpoints(&self) -> Vec<String> {
+        if self.etcd_endpoint == "http://127.0.0.1:2379" {
+            if let Ok(legacy) = std::env::var("ETCD_ENDPOINT") {
+                if !legacy.trim().is_empty() {
+                    return parse_etcd_endpoints(&legacy);
+                }
+            }
+        }
         parse_etcd_endpoints(&self.etcd_endpoint)
+    }
+
+    /// Backwards-compatible alias for `meta_endpoints()`.
+    pub fn etcd_endpoints(&self) -> Vec<String> {
+        self.meta_endpoints()
     }
 }
 

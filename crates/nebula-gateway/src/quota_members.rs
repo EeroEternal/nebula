@@ -16,14 +16,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use nebula_common::quota_shard::MemberView;
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 use tokio::sync::Mutex;
 
 /// Registry prefix. Writers: each Gateway (its own key). Readers: all Gateways.
 pub const MEMBERS_PREFIX: &str = "/gateways/";
 
 pub struct MemberRegistry {
-    store: Arc<EtcdMetaStore>,
+    store: Arc<MetaStoreHandle>,
     self_id: String,
     key: String,
     refresh: Duration,
@@ -35,7 +35,7 @@ pub struct MemberRegistry {
 
 impl MemberRegistry {
     pub fn new(
-        store: Arc<EtcdMetaStore>,
+        store: Arc<MetaStoreHandle>,
         self_id: impl Into<String>,
         refresh: Duration,
         view: Arc<MemberView>,

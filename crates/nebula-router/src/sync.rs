@@ -4,10 +4,10 @@ use std::time::Duration;
 use futures_util::StreamExt;
 
 use nebula_common::{EndpointInfo, EndpointStats, PlacementPlan};
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 pub async fn endpoints_sync_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     router: Arc<crate::Router>,
 ) -> anyhow::Result<()> {
     loop {
@@ -58,7 +58,7 @@ pub async fn endpoints_sync_loop(
 }
 
 pub async fn placement_sync_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     router: Arc<crate::Router>,
 ) -> anyhow::Result<()> {
     loop {
@@ -119,7 +119,7 @@ pub async fn placement_sync_loop(
 
 /// P0-2: control-plane hot path — watch etcd `/stats/` (not xtrace).
 pub async fn stats_sync_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     router: Arc<crate::Router>,
 ) -> anyhow::Result<()> {
     loop {
@@ -171,7 +171,7 @@ pub async fn stats_sync_loop(
 }
 
 pub async fn models_sync_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     router: Arc<crate::Router>,
 ) -> anyhow::Result<()> {
     use nebula_common::ModelSpec;

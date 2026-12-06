@@ -14,14 +14,14 @@ use futures_util::StreamExt;
 use tracing::{error, info, warn};
 
 use nebula_common::{DesiredState, ModelDeployment, ModelSpec, PlacementPlan};
-use nebula_meta::{run_election_loop, ElectionConfig, EtcdMetaStore, LeaderGate, MetaStore};
+use nebula_meta::{run_election_loop, ElectionConfig, LeaderGate, MetaStore, MetaStoreHandle};
 use nebula_scheduler::metrics::{healthz_handler, metrics_handler, AppState, SharedMetrics};
 
 use crate::args::Args;
 use crate::planner::{build_plan_from_deployment, list_used_resources};
 
 async fn write_placement_cas(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     placement_key: &str,
     plan: &mut PlacementPlan,
     leader: &LeaderGate,
@@ -63,7 +63,7 @@ async fn write_placement_cas(
 }
 
 async fn delete_placement_if_leader(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     placement_key: &str,
     leader: &LeaderGate,
 ) -> Result<()> {
@@ -86,7 +86,7 @@ async fn main() -> Result<()> {
     );
     info!("nebula-scheduler starting...");
 
-    let store = EtcdMetaStore::connect(&args.common.etcd_endpoints()).await?;
+    let store = MetaStoreHandle::connect(&args.common.etcd_endpoints()).await?;
     info!("connected to etcd at {}", args.common.etcd_endpoint);
 
     let leader = LeaderGate::new();
@@ -146,7 +146,7 @@ async fn main() -> Result<()> {
 }
 
 /// Watch `/deployments/` prefix for the new declarative model management flow.
-async fn deployment_watch_loop(store: EtcdMetaStore, default_port: u16, leader: LeaderGate) {
+async fn deployment_watch_loop(store: MetaStoreHandle, default_port: u16, leader: LeaderGate) {
     let prefix = "/deployments/";
     loop {
         info!("watching prefix: {}", prefix);

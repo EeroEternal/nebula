@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 
 use futures_util::StreamExt;
 use nebula_common::PlacementPlan;
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use crate::args::Args;
 use crate::heartbeat::heartbeat_loop;
@@ -43,7 +43,7 @@ fn init_xtrace_client(args: &Args) -> Option<xtrace_client::Client> {
 }
 
 async fn periodic_full_reconcile_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     args: Args,
     running: Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     starting: Arc<Mutex<HashSet<ReplicaKey>>>,
@@ -133,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
     );
     tracing::info!(node_id=%args.node_id, "nebula-node starting...");
 
-    let store = EtcdMetaStore::connect(&args.common.etcd_endpoints()).await?;
+    let store = MetaStoreHandle::connect(&args.common.etcd_endpoints()).await?;
 
     // C3: one shared lease for node-ephemeral keys (status/endpoints/stats/cache/…).
     let lease_ttl_secs = ((args.heartbeat_ttl_ms as f64 / 1000.0).ceil() as i64).max(10);

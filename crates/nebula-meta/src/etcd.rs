@@ -69,6 +69,13 @@ impl EtcdMetaStore {
         let _ = stream.message().await?;
         Ok(())
     }
+
+    pub async fn revoke_lease_id(&self, lease_id: i64) -> Result<u64> {
+        let mut cli = self.client.lock().await;
+        let resp = cli.lease_revoke(lease_id).await?;
+        let rev = resp.header().map(|h| h.revision()).unwrap_or_default();
+        Ok(rev as u64)
+    }
 }
 
 #[async_trait::async_trait]
@@ -257,5 +264,21 @@ impl MetaStore for EtcdMetaStore {
         });
 
         Ok(Box::pin(ReceiverStream::new(rx)))
+    }
+
+    async fn grant_lease(&self, ttl_secs: i64) -> Result<i64> {
+        EtcdMetaStore::grant_lease(self, ttl_secs).await
+    }
+
+    async fn put_with_lease(&self, key: &str, value: Vec<u8>, lease_id: i64) -> Result<u64> {
+        EtcdMetaStore::put_with_lease(self, key, value, lease_id).await
+    }
+
+    async fn keep_alive_lease(&self, lease_id: i64) -> Result<()> {
+        self.keep_alive_once(lease_id).await
+    }
+
+    async fn revoke_lease(&self, lease_id: i64) -> Result<u64> {
+        self.revoke_lease_id(lease_id).await
     }
 }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use nebula_control::{get_operation, Operation, OperationStatus};
-use nebula_meta::EtcdMetaStore;
+use nebula_meta::MetaStoreHandle;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -236,7 +236,7 @@ async fn deliver_operation_event(
 /// Poll operation status and deliver webhooks on transitions until terminal.
 pub fn spawn_operation_webhooks(
     http: Client,
-    store: Arc<EtcdMetaStore>,
+    store: Arc<MetaStoreHandle>,
     webhook_store: Option<Arc<WebhookStore>>,
     principal: String,
     operation_id: String,

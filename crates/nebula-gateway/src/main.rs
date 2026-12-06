@@ -87,7 +87,7 @@ async fn main() {
     });
     tracing::info!(transport = upstream.name(), "upstream transport");
 
-    let store = match nebula_meta::EtcdMetaStore::connect(&args.common.etcd_endpoints()).await {
+    let store = match nebula_meta::MetaStoreHandle::connect(&args.common.etcd_endpoints()).await {
         Ok(store) => store,
         Err(e) => {
             tracing::error!(error=%e, "failed to connect to etcd");

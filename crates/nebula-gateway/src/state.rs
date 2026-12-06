@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nebula_common::admission::TenantAdmission;
 use nebula_common::DualWriteEmitter;
-use nebula_meta::EtcdMetaStore;
+use nebula_meta::MetaStoreHandle;
 
 use crate::audit::AuditWriter;
 use crate::metrics::Metrics;
@@ -28,7 +28,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Engine data-plane transport (`NEBULA_UPSTREAM_TRANSPORT`); one attempt per call.
     pub upstream: std::sync::Arc<dyn nebula_common::UpstreamTransport>,
-    pub store: Arc<EtcdMetaStore>,
+    pub store: Arc<MetaStoreHandle>,
     pub auth: GatewayAuth,
     pub metrics: Arc<Metrics>,
     pub dual_write: DualWriteEmitter,

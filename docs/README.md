@@ -60,6 +60,7 @@
 | [`dev/setup.md`](dev/setup.md) | 开发环境 |
 | [`dev/ownership.md`](dev/ownership.md) | 接口归属 |
 | [`dev/etcd.md`](dev/etcd.md) | etcd 放什么 / 不放什么 |
+| [`dev/metad.md`](dev/metad.md) | 可插拔 MetaStore 与 `nebula-metad`：单机 WAL / 3 节点 Raft / 千卡万卡分片与 Watch 扇出代理 |
 | [`dev/contracts.md`](dev/contracts.md) | L1 一致性契约套件验收条目 |
 | [`dev/hotpath-takeover.md`](dev/hotpath-takeover.md) | **网关热路径接管与通用契约架构**：Nebula 与 PowerLLM 等推理系统协同、收益、双模兼容与改造细节 |
 | [`dev/integration.md`](dev/integration.md) | **上层平台集成**：Gateway 推理 / Admin 编排 / 鉴权 / trace / ID 对齐 |

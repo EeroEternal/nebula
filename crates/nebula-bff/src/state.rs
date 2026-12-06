@@ -4,11 +4,11 @@ use reqwest::Client;
 use sqlx::PgPool;
 
 use crate::args::XtraceAuthMode;
-use nebula_meta::EtcdMetaStore;
+use nebula_meta::MetaStoreHandle;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub store: Arc<EtcdMetaStore>,
+    pub store: Arc<MetaStoreHandle>,
     pub db: PgPool,
     pub http: Client,
     pub router_url: String,

@@ -46,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
         &args.common.log_format,
     );
 
-    let store = nebula_meta::EtcdMetaStore::connect(&args.common.etcd_endpoints()).await?;
+    let store = nebula_meta::MetaStoreHandle::connect(&args.common.etcd_endpoints()).await?;
 
     let http = control_plane_http_client().unwrap_or_else(|e| {
         tracing::error!(error=%e, "failed to build reqwest client");

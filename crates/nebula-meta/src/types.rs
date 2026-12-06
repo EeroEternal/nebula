@@ -1,4 +1,6 @@
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -53,4 +55,37 @@ pub trait MetaStore: Send + Sync {
         prefix: &str,
         start_revision_exclusive: Option<u64>,
     ) -> Result<WatchStream>;
+
+    /// Grant a shared lease for ephemeral keys (node status, endpoints, quota members, ...).
+    async fn grant_lease(&self, _ttl_secs: i64) -> Result<i64> {
+        anyhow::bail!("leases are not supported by this MetaStore backend")
+    }
+
+    /// Put a key bound to an existing lease.
+    async fn put_with_lease(&self, key: &str, value: Vec<u8>, _lease_id: i64) -> Result<u64> {
+        self.put(key, value, None).await
+    }
+
+    /// Renew an existing lease once.
+    async fn keep_alive_lease(&self, _lease_id: i64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Revoke a lease and remove all keys bound to it.
+    async fn revoke_lease(&self, _lease_id: i64) -> Result<u64> {
+        Ok(0)
+    }
+}
+
+/// Spawn a background lease keepalive loop (interval ≈ ttl/3, min 2s).
+pub fn spawn_lease_keepalive_task(store: Arc<dyn MetaStore>, lease_id: i64, ttl_secs: i64) {
+    let interval = Duration::from_secs(((ttl_secs.max(3)) / 3) as u64).max(Duration::from_secs(2));
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = store.keep_alive_lease(lease_id).await {
+                tracing::warn!(error=%e, lease_id, "meta lease keepalive failed");
+            }
+            tokio::time::sleep(interval).await;
+        }
+    });
 }

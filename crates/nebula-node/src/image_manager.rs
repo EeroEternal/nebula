@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use tokio::process::Command;
 
 use nebula_common::{EngineImage, ImagePullStatus, NodeImageStatus, VersionPolicy};
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use crate::util::{now_ms, put_node_ephemeral};
 
@@ -17,7 +17,7 @@ const GC_INTERVAL_SECS: u64 = 3600; // 1 hour
 /// 2. Watch `/images/` for new/updated registrations and pull as needed.
 /// 3. Periodically clean up local images that are no longer in the registry.
 pub async fn image_manager_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     node_id: String,
     ttl_ms: u64,
     lease_id: Option<i64>,
@@ -99,7 +99,7 @@ pub async fn image_manager_loop(
 /// Pull an image if it is not already present locally.
 /// Reports status to etcd under `/image_status/{node_id}/{image_id}`.
 async fn pull_if_missing(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     node_id: String,
     img: EngineImage,
     ttl_ms: u64,
@@ -198,7 +198,7 @@ async fn docker_pull(image: &str) -> anyhow::Result<()> {
 
 /// Report image pull status to etcd (node-ephemeral, shared lease).
 async fn report_status(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     img: &EngineImage,
     status: ImagePullStatus,
@@ -229,7 +229,7 @@ async fn report_status(
 
 /// Garbage-collect local nebula-related images that are no longer in the registry
 /// and not used by any running container.
-async fn run_image_gc(store: &EtcdMetaStore) {
+async fn run_image_gc(store: &MetaStoreHandle) {
     // Collect registered image references
     let registered: HashSet<String> = match store.list_prefix("/images/").await {
         Ok(kvs) => kvs
