@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Cursor, Read, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Notify, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::command::{MetaCommand, MetaResponse, MetaSnapshot};
+use crate::command::{MetaCommand, MetaResponse, MetaSnapshot, StoredEntry};
 use crate::engine::{now_ms, StateMachine};
 use crate::remote::RemoteMetaStore;
 use crate::types::{MetaStore, WatchEvent, WatchStream};
@@ -640,6 +641,8 @@ pub struct RaftMetaConfig {
     pub heartbeat_interval_ms: u64,
     pub election_timeout_min_ms: u64,
     pub election_timeout_max_ms: u64,
+    /// Key prefixes handled on the in-memory telemetry fast path (bypassing Raft consensus & WAL).
+    pub ephemeral_prefixes: Vec<String>,
 }
 
 impl RaftMetaConfig {
@@ -651,7 +654,13 @@ impl RaftMetaConfig {
             heartbeat_interval_ms: 200,
             election_timeout_min_ms: 600,
             election_timeout_max_ms: 1200,
+            ephemeral_prefixes: vec!["/stats/".to_string(), "/download_progress/".to_string()],
         }
+    }
+
+    pub fn with_ephemeral_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.ephemeral_prefixes = prefixes;
+        self
     }
 }
 
@@ -660,6 +669,10 @@ pub struct RaftMetaStore {
     node_id: u64,
     raft: NebulaRaft,
     sm_inner: Arc<RwLock<SmInner>>,
+    ephemeral_prefixes: Arc<Vec<String>>,
+    ephemeral_kv: Arc<RwLock<BTreeMap<String, StoredEntry>>>,
+    ephemeral_rev: Arc<AtomicU64>,
+    ephemeral_writes_total: Arc<AtomicU64>,
     tx: broadcast::Sender<WatchEvent>,
     peers: Arc<BTreeMap<u64, BasicNode>>,
     _guard: Arc<SweeperShutdown>,
@@ -711,12 +724,17 @@ impl RaftMetaStore {
             node_id: cfg.node_id,
             raft,
             sm_inner,
+            ephemeral_prefixes: Arc::new(cfg.ephemeral_prefixes),
+            ephemeral_kv: Arc::new(RwLock::new(BTreeMap::new())),
+            ephemeral_rev: Arc::new(AtomicU64::new(0)),
+            ephemeral_writes_total: Arc::new(AtomicU64::new(0)),
             tx,
             peers: Arc::new(peers),
             _guard: guard.clone(),
         };
 
-        // Leader-only deterministic TTL/lease sweeper.
+        // Background sweeper: expires local ephemeral telemetry entries on all nodes,
+        // and runs Leader-only deterministic TTL/lease sweeps on Raft state.
         let sweeper_store = store.clone();
         tokio::spawn(async move {
             let interval = Duration::from_secs(1);
@@ -724,10 +742,14 @@ impl RaftMetaStore {
                 tokio::select! {
                     _ = guard.cancel.notified() => break,
                     _ = tokio::time::sleep(interval) => {
+                        let now = now_ms();
+                        {
+                            let mut eph = sweeper_store.ephemeral_kv.write().await;
+                            eph.retain(|_, e| e.expires_at_ms.is_none_or(|exp| exp > now));
+                        }
                         if sweeper_store.raft.current_leader().await != Some(sweeper_store.node_id) {
                             continue;
                         }
-                        let now = now_ms();
                         let has_expirable = {
                             let sm = sweeper_store.sm_inner.read().await;
                             sm.sm.leases.values().any(|l| l.expires_at_ms <= now)
@@ -768,6 +790,78 @@ impl RaftMetaStore {
         &self.raft
     }
 
+    pub fn ephemeral_writes_total(&self) -> u64 {
+        self.ephemeral_writes_total.load(Ordering::Relaxed)
+    }
+
+    fn is_ephemeral(&self, key: &str) -> bool {
+        self.ephemeral_prefixes
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+    }
+
+    async fn next_ephemeral_revision(&self) -> u64 {
+        let durable_rev = self.sm_inner.read().await.sm.revision;
+        let mut cur = self.ephemeral_rev.load(Ordering::Relaxed);
+        loop {
+            let next = cur.max(durable_rev).saturating_add(1);
+            match self.ephemeral_rev.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    async fn put_ephemeral(
+        &self,
+        key: &str,
+        value: Vec<u8>,
+        ttl_ms: Option<u64>,
+        lease_id: Option<i64>,
+    ) -> u64 {
+        let rev = self.next_ephemeral_revision().await;
+        let expires_at_ms = ttl_ms.map(|ttl| now_ms().saturating_add(ttl.max(1)));
+        let entry = StoredEntry {
+            value: value.clone(),
+            mod_revision: rev,
+            expires_at_ms,
+            lease_id,
+        };
+        {
+            let mut eph = self.ephemeral_kv.write().await;
+            eph.insert(key.to_string(), entry);
+        }
+        self.ephemeral_writes_total.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(WatchEvent {
+            key: key.to_string(),
+            value: Some(value),
+            revision: rev,
+        });
+        rev
+    }
+
+    async fn delete_ephemeral(&self, key: &str) -> u64 {
+        let rev = self.next_ephemeral_revision().await;
+        let removed = {
+            let mut eph = self.ephemeral_kv.write().await;
+            eph.remove(key).is_some()
+        };
+        self.ephemeral_writes_total.fetch_add(1, Ordering::Relaxed);
+        if removed {
+            let _ = self.tx.send(WatchEvent {
+                key: key.to_string(),
+                value: None,
+                revision: rev,
+            });
+        }
+        rev
+    }
+
     /// Axum sub-router exposing internal Raft RPCs (`/v1/raft/*`) + `/v1/raft/metrics`.
     pub fn raft_router(&self) -> Router {
         Router::new()
@@ -775,7 +869,7 @@ impl RaftMetaStore {
             .route("/v1/raft/append", post(handle_append))
             .route("/v1/raft/snapshot", post(handle_snapshot))
             .route("/v1/raft/metrics", get(handle_metrics))
-            .with_state(self.raft.clone())
+            .with_state(self.clone())
     }
 
     /// Build a combined Axum router serving both `/v1/meta/*` and `/v1/raft/*` on one port.
@@ -817,31 +911,31 @@ impl RaftMetaStore {
 }
 
 async fn handle_vote(
-    State(raft): State<NebulaRaft>,
+    State(store): State<RaftMetaStore>,
     Json(req): Json<VoteRequest<u64>>,
 ) -> Result<Json<Result<VoteResponse<u64>, RaftError<u64>>>, StatusCode> {
-    Ok(Json(raft.vote(req).await))
+    Ok(Json(store.raft.vote(req).await))
 }
 
 async fn handle_append(
-    State(raft): State<NebulaRaft>,
+    State(store): State<RaftMetaStore>,
     Json(req): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Result<Json<Result<AppendEntriesResponse<u64>, RaftError<u64>>>, StatusCode> {
-    Ok(Json(raft.append_entries(req).await))
+    Ok(Json(store.raft.append_entries(req).await))
 }
 
 async fn handle_snapshot(
-    State(raft): State<NebulaRaft>,
+    State(store): State<RaftMetaStore>,
     Json(req): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> Result<
     Json<Result<InstallSnapshotResponse<u64>, RaftError<u64, InstallSnapshotError>>>,
     StatusCode,
 > {
-    Ok(Json(raft.install_snapshot(req).await))
+    Ok(Json(store.raft.install_snapshot(req).await))
 }
 
-async fn handle_metrics(State(raft): State<NebulaRaft>) -> Json<serde_json::Value> {
-    let m = raft.metrics().borrow().clone();
+async fn handle_metrics(State(store): State<RaftMetaStore>) -> Json<serde_json::Value> {
+    let m = store.raft.metrics().borrow().clone();
     Json(serde_json::json!({
         "id": m.id,
         "state": format!("{:?}", m.state),
@@ -849,12 +943,16 @@ async fn handle_metrics(State(raft): State<NebulaRaft>) -> Json<serde_json::Valu
         "current_leader": m.current_leader,
         "last_log_index": m.last_log_index,
         "last_applied": m.last_applied.map(|l| l.index),
+        "ephemeral_writes_total": store.ephemeral_writes_total(),
     }))
 }
 
 #[async_trait::async_trait]
 impl MetaStore for RaftMetaStore {
     async fn put(&self, key: &str, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<u64> {
+        if self.is_ephemeral(key) {
+            return Ok(self.put_ephemeral(key, value, ttl_ms, None).await);
+        }
         let expires_at_ms = ttl_ms.map(|ttl| now_ms().saturating_add(ttl.max(1)));
         let cmd = MetaCommand::Put {
             key: key.to_string(),
@@ -874,6 +972,15 @@ impl MetaStore for RaftMetaStore {
 
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>> {
         let now = now_ms();
+        if self.is_ephemeral(key) {
+            let eph = self.ephemeral_kv.read().await;
+            if let Some(entry) = eph.get(key) {
+                if entry.expires_at_ms.is_none_or(|exp| exp > now) {
+                    return Ok(Some((entry.value.clone(), entry.mod_revision)));
+                }
+            }
+            return Ok(None);
+        }
         let guard = self.sm_inner.read().await;
         let Some(entry) = guard.sm.kv.get(key) else {
             return Ok(None);
@@ -895,6 +1002,9 @@ impl MetaStore for RaftMetaStore {
     }
 
     async fn delete(&self, key: &str) -> Result<u64> {
+        if self.is_ephemeral(key) {
+            return Ok(self.delete_ephemeral(key).await);
+        }
         let cmd = MetaCommand::Delete {
             key: key.to_string(),
         };
@@ -918,30 +1028,49 @@ impl MetaStore for RaftMetaStore {
         prefix: &str,
     ) -> Result<(Vec<(String, Vec<u8>, u64)>, u64)> {
         let now = now_ms();
-        let guard = self.sm_inner.read().await;
-        let snap_rev = guard.sm.revision;
-        let mut out = Vec::new();
-        for (k, entry) in guard
-            .sm
-            .kv
-            .range(prefix.to_string()..)
-            .take_while(|(k, _)| k.starts_with(prefix))
-        {
-            if entry.expires_at_ms.is_some_and(|exp| exp <= now) {
-                continue;
-            }
-            if let Some(lid) = entry.lease_id {
-                if guard
-                    .sm
-                    .leases
-                    .get(&lid)
-                    .is_none_or(|l| l.expires_at_ms <= now)
-                {
+        let mut merged: BTreeMap<String, (Vec<u8>, u64)> = BTreeMap::new();
+        let durable_rev = {
+            let guard = self.sm_inner.read().await;
+            for (k, entry) in guard
+                .sm
+                .kv
+                .range(prefix.to_string()..)
+                .take_while(|(k, _)| k.starts_with(prefix))
+            {
+                if entry.expires_at_ms.is_some_and(|exp| exp <= now) {
                     continue;
                 }
+                if let Some(lid) = entry.lease_id {
+                    if guard
+                        .sm
+                        .leases
+                        .get(&lid)
+                        .is_none_or(|l| l.expires_at_ms <= now)
+                    {
+                        continue;
+                    }
+                }
+                merged.insert(k.clone(), (entry.value.clone(), entry.mod_revision));
             }
-            out.push((k.clone(), entry.value.clone(), entry.mod_revision));
+            guard.sm.revision
+        };
+        {
+            let eph = self.ephemeral_kv.read().await;
+            for (k, entry) in eph
+                .range(prefix.to_string()..)
+                .take_while(|(k, _)| k.starts_with(prefix))
+            {
+                if entry.expires_at_ms.is_some_and(|exp| exp <= now) {
+                    continue;
+                }
+                merged.insert(k.clone(), (entry.value.clone(), entry.mod_revision));
+            }
         }
+        let snap_rev = durable_rev.max(self.ephemeral_rev.load(Ordering::Relaxed));
+        let out = merged
+            .into_iter()
+            .map(|(k, (v, rev))| (k, v, rev))
+            .collect();
         Ok((out, snap_rev))
     }
 
@@ -1073,6 +1202,9 @@ impl MetaStore for RaftMetaStore {
     }
 
     async fn put_with_lease(&self, key: &str, value: Vec<u8>, lease_id: i64) -> Result<u64> {
+        if self.is_ephemeral(key) {
+            return Ok(self.put_ephemeral(key, value, None, Some(lease_id)).await);
+        }
         let cmd = MetaCommand::Put {
             key: key.to_string(),
             value: value.clone(),

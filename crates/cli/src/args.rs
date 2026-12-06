@@ -199,9 +199,15 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: MetaCommand,
     },
-    /// Declaratively apply a model manifest JSON file (replaces BFF templates)
+    /// Preview GitOps diff & GPU/VRAM capacity pre-check for a YAML/JSON cluster manifest
+    Plan {
+        /// Path to a YAML or JSON cluster manifest (or legacy single-model ModelLoadRequest)
+        #[arg(short = 'f', long = "file")]
+        file: PathBuf,
+    },
+    /// Declaratively apply a YAML/JSON cluster manifest (pools, slos, models) or single-model JSON
     Apply {
-        /// Path to model deployment JSON file
+        /// Path to cluster manifest (YAML/JSON) or legacy model deployment JSON file
         #[arg(short = 'f', long = "file")]
         file: PathBuf,
         /// Validate and preview request without mutating cluster state

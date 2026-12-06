@@ -9,11 +9,18 @@ Nebula orchestrates black-box inference engines (**vLLM**, **SGLang**, **zstep**
 ## Quickstart (Zero External Dependencies)
 
 ```bash
-# Build the unified CLI + control/data-plane roles
-cargo build --bin nebula --bin scheduler --bin gateway
+# Build the single unified CLI binary (embeds MetaStore, Scheduler, Router, Gateway, and MCP Server)
+cargo build --bin nebula
 
-# Start an all-in-one local stack (embedded WAL MetaStore + Scheduler + Gateway w/ embedded Router)
+# Start an all-in-one single-binary local stack (zero sibling binaries, zero etcd, zero Postgres)
 ./target/debug/nebula up --data-dir /tmp/nebula-meta --auth-disabled
+
+# Connect Claude / Cursor / Antigravity / OpenClaw directly via built-in MCP Server (stdio)
+./target/debug/nebula serve mcp
+
+# GitOps declarative preview & idempotent convergence (YAML or JSON)
+./target/debug/nebula plan -f cluster.yaml
+./target/debug/nebula apply -f cluster.yaml --wait
 
 # Inspect health, capacity, and capabilities from another terminal
 export NEBULA_META_ENDPOINT="nebula://127.0.0.1:2380"
@@ -34,8 +41,8 @@ All 10 crates live under `crates/` with zero PostgreSQL and zero Web UI dependen
 
 | Crate | Role |
 | --- | --- |
-| `crates/cli` (`nebula`) | Unified CLI (`nebula up`, `nebula serve meta\|scheduler\|router\|gateway\|node`, `observe`, `top`, `apply`, `benchmark`, `context`, `completions`) |
-| `crates/meta` (`metad`) | Pluggable `MetaStore`: in-memory, CRC32 WAL+Snapshot, 3-node OpenRaft HA, Prefix Router (hot/cold sharding), Watch Fan-out Cache Proxy, and optional etcd compatibility |
+| `crates/cli` (`nebula`) | Single-binary unified CLI (`nebula up`, `nebula serve meta\|scheduler\|router\|gateway\|mcp\|node`, `plan`, `apply`, `observe`, `top`, `benchmark`, `context`, `completions`) |
+| `crates/meta` (`metad`) | Pluggable `MetaStore`: in-memory, CRC32 WAL+Snapshot, 3-node OpenRaft HA with ephemeral telemetry fast-path (`/stats/`, `/download_progress/`), Prefix Router, Watch Fan-out Cache Proxy, and optional etcd compatibility |
 | `crates/common` | Shared domain types: placement, endpoints, pools, KV governance, SLOs, admission, quota sharding, auth, telemetry |
 | `crates/control` | Shared control-plane services (models, deployments, operations, pools, LMCache controller, SLO/canary evaluation) |
 | `crates/gateway` | OpenAI (`/v1/*`) & Anthropic (`/v1/messages`) data plane + `/platform/v1/*` control API + MetaStore-backed API keys & webhooks + optional embedded router |

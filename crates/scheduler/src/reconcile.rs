@@ -12,8 +12,8 @@ use common::{
 use meta::LeaderGate;
 use meta::{MetaStore, MetaStoreHandle};
 
-use scheduler::metrics::SharedMetrics;
-use scheduler::scale::select_replicas_to_remove;
+use crate::metrics::SharedMetrics;
+use crate::scale::select_replicas_to_remove;
 
 use crate::planner::{allocate_port, list_used_resources, select_node_and_gpus};
 use crate::util::now_ms;

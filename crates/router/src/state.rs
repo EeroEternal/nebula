@@ -8,7 +8,7 @@ use crate::metrics::Metrics;
 #[derive(Clone)]
 pub struct AppState {
     pub model_uid: String,
-    pub router: Arc<router::Router>,
+    pub router: Arc<crate::Router>,
     /// Engine data-plane transport (`NEBULA_UPSTREAM_TRANSPORT`); one attempt per call.
     pub upstream: Arc<dyn UpstreamTransport>,
     pub metrics: Arc<Metrics>,

@@ -27,6 +27,10 @@ pub struct Args {
     #[arg(long, env = "NEBULA_BFF_URL", default_value = "http://127.0.0.1:18090")]
     pub bff_url: String,
 
+    /// Router execution mode: `remote` (default) or `embedded` (in-process routing).
+    #[arg(long, env = "NEBULA_ROUTER_MODE", default_value = "remote")]
+    pub router_mode: String,
+
     #[command(flatten)]
     pub common: common::CommonArgs,
 }

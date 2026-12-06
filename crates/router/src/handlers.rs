@@ -214,7 +214,7 @@ pub async fn proxy_chat_completions(
 
         let ep = match ep {
             Ok(ep) => ep,
-            Err(router::RouteError::Overloaded) => {
+            Err(crate::RouteError::Overloaded) => {
                 st.metrics.record_model_status(&model_uid, 429);
                 return Response::builder()
                     .status(StatusCode::TOO_MANY_REQUESTS)
@@ -312,7 +312,7 @@ pub async fn proxy_chat_completions(
                 let first = if budget.is_zero() {
                     None
                 } else {
-                    router::first_byte::await_first_chunk(resp.bytes_stream(), budget).await
+                    crate::first_byte::await_first_chunk(resp.bytes_stream(), budget).await
                 };
                 match first {
                     // `rest` replays `head` first, so no byte is lost.
@@ -460,10 +460,10 @@ pub async fn proxy_chat_completions(
         let status_code = status.as_u16();
         let request_id_for_task = request_id.clone();
         tokio::spawn(async move {
-            let mut decode_tracker = router::SseDecodeTracker::default();
+            let mut decode_tracker = crate::SseDecodeTracker::default();
             let mut aborted = false;
             let mut tool_pause_marked = false;
-            let mut tool_scanner = router::ToolCallScanner::default();
+            let mut tool_scanner = crate::ToolCallScanner::default();
             loop {
                 tokio::select! {
                     biased;
@@ -508,7 +508,7 @@ pub async fn proxy_chat_completions(
                                     "router upstream stream error; ending stream early"
                                 );
                                 let _ = tx
-                                    .send(Ok(router::sse_error_frame(
+                                    .send(Ok(crate::sse_error_frame(
                                         "upstream_stream_error",
                                         "upstream stream failed before completion",
                                     )))
@@ -523,7 +523,7 @@ pub async fn proxy_chat_completions(
                                     "router upstream SSE deadline exceeded; ending stream"
                                 );
                                 let _ = tx
-                                    .send(Ok(router::sse_error_frame(
+                                    .send(Ok(crate::sse_error_frame(
                                         "upstream_stream_timeout",
                                         "upstream stream stalled past the deadline",
                                     )))
@@ -591,7 +591,7 @@ pub async fn proxy_chat_completions(
         Ok(Err(_)) | Err(_) => Bytes::new(),
     };
     if let Some(ref sid) = ctx.session_id {
-        if router::response_has_tool_calls(&bytes) {
+        if crate::response_has_tool_calls(&bytes) {
             st.router.mark_tool_pause_for_tenant(
                 ctx.tenant_id.as_deref(),
                 sid,

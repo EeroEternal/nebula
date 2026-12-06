@@ -21,15 +21,18 @@ Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平
 ## 2. 控制面启动（`nebula serve`）与自省（`version` / `capabilities`）
 
 ```bash
-# 一键零依赖本地全栈（内嵌 WAL MetaStore + Scheduler + Gateway 含内嵌 Router）
+# 一键零依赖单二进制全栈（进程内运行 WAL MetaStore + Scheduler + Gateway 含内嵌 Router，无需外部二进制）
 nebula up --data-dir /tmp/nebula-meta --auth-disabled
 
-# 按角色启动（单节点 WAL / 3 节点 Raft / Watch Proxy / 其他组件）
+# 按角色进程内启动（meta / scheduler / router / gateway 均已内嵌进 nebula 单二进制；node 仍为独立 GPU 代理）
 nebula serve meta --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
 nebula serve scheduler --listen-addr 0.0.0.0:8082
 nebula serve router --listen-addr 0.0.0.0:8080
 nebula serve gateway --listen-addr 0.0.0.0:8081
 nebula serve node --node-id gpu-01
+
+# 启动内置 MCP Server（JSON-RPC 2.0 over stdio，供 Claude / Cursor / Antigravity / OpenClaw 直连）
+nebula serve mcp
 
 # 3 节点 Raft 高可用集群
 PEERS="1=http://m1:2381,2=http://m2:2382,3=http://m3:2383"
@@ -94,9 +97,18 @@ nebula disk status --json
 
 ---
 
-## 5. 模型声明式部署与生命周期（`apply` / `model` / `scale` / `drain` / `pool` / `chat`）
+## 5. GitOps 声明式集群管理与生命周期（`plan` / `apply` / `model` / `scale` / `drain` / `pool` / `chat`）
 
-所有变更命令均支持 `--dry-run`，异步部署/扩缩容支持 `--wait --timeout <secs>` 与 `--idempotency-key`：
+支持多资源 YAML/JSON 声明式清单（`pools`、`slos`、`models`，自动兼容旧版单模型 `ModelLoadRequest` JSON）。所有变更命令均支持 `--dry-run`，异步部署/扩缩容支持 `--wait --timeout <secs>` 与 `--idempotency-key`：
+
+```bash
+# 预览与当前 MetaStore 的 diff + GPU/VRAM 容量预检（不修改状态）
+nebula plan -f cluster.yaml [--json]
+
+# 幂等收敛 HardwarePools -> SLOs -> Models（支持 --dry-run / --wait）
+nebula apply -f cluster.yaml --dry-run
+nebula apply -f cluster.yaml --wait --timeout 180
+```
 
 ```bash
 # 声明式部署（替代原 BFF 模板）
