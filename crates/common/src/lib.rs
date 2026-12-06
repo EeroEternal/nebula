@@ -22,6 +22,7 @@ pub mod pool;
 pub mod queue;
 pub mod quota_shard;
 pub mod selection;
+pub mod shadow_shape;
 pub mod slo;
 pub mod tenant;
 
@@ -33,13 +34,13 @@ pub use benchmark::{
     RecommendRequest, RecommendResponse, WorkloadClass,
 };
 pub use capability::{
-    parse_version_tuple, resolve_engine_type, score_api_for_engine, static_capability,
-    static_capability_sglang, static_capability_tokenspeed, static_capability_vllm,
-    static_capability_zstep, static_version_support, tool_calling_for_engine,
-    validate_engine_and_config, validate_engine_type, validate_engine_version,
-    validate_model_config, CapabilitySource, EngineCapability, EngineVersionSupport,
-    ObservabilityCapability, QuantFormat, ReplicaCapability, ServingTopologyKind, SupportLevel,
-    DEFAULT_ENGINE_TYPE, KNOWN_ENGINE_TYPES,
+    is_allowed_engine_env_key, parse_version_tuple, resolve_engine_type, score_api_for_engine,
+    static_capability, static_capability_sglang, static_capability_tokenspeed,
+    static_capability_vllm, static_capability_zstep, static_version_support,
+    tool_calling_for_engine, validate_engine_and_config, validate_engine_extra_env,
+    validate_engine_type, validate_engine_version, validate_model_config, CapabilitySource,
+    EngineCapability, EngineVersionSupport, ObservabilityCapability, QuantFormat,
+    ReplicaCapability, ServingTopologyKind, SupportLevel, DEFAULT_ENGINE_TYPE, KNOWN_ENGINE_TYPES,
 };
 pub use capacity::{build_capacity_snapshot, CapacitySnapshot, ModelCapacityRow};
 pub use cluster::ClusterStatus;
@@ -91,6 +92,10 @@ pub use selection::{
     ModelProfile, SelectionConstraints, SelectionPreference, SelectionRequest, SelectionResponse,
     WorkloadHint, ROOFLINE_COMPUTE_BOUND_FP8_REASON, ROOFLINE_MEMORY_BOUND_4BIT_REASON,
     ROOFLINE_NATIVE_W4A4_REASON,
+};
+pub use shadow_shape::{
+    extract_usage_tokens_from_json, summarize_shadow_shapes, ShadowShapeRecorder,
+    ShadowShapeSample, ShadowShapeSummary,
 };
 pub use slo::{
     evaluate_slo, evaluate_slo_with_pools, DiagnosticEvent, ModelSlo, PdPoolTelemetry,

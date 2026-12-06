@@ -375,6 +375,12 @@ pub enum ObserveCommand {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Summarize sanitized zero-PII shadow request shape JSONL (for Evolith calibration)
+    ShadowShapes {
+        /// Path to JSONL recorded via `NEBULA_SHADOW_SHAPE_LOG_PATH`
+        #[arg(long, short = 'f', env = "NEBULA_SHADOW_SHAPE_LOG_PATH")]
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]

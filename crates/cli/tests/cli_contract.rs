@@ -340,3 +340,129 @@ slos:
     let _ = std::fs::remove_file(&manifest_path);
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_evolith_export_bundle_plan_and_shadow_shapes_contract() {
+    let store = Arc::new(LocalMetaStore::in_memory());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, meta::server::build_router(store))
+            .await
+            .unwrap();
+    });
+    let meta_uri = format!("nebula://{addr}");
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    // 1. Valid Evolith `export-nebula` bundle (`hy4_flash` + `dfly2` + `CHUNK=4096` + `ZSTEP_*` env)
+    let bundle_path = std::env::temp_dir().join(format!("evolith-bundle-{ts}.json"));
+    let bundle_json = serde_json::json!({
+        "profile": "sm120_6000d_hy4_flash_zstep",
+        "model_uid": "hy4-flash",
+        "model_name": "/models/Hy4-flash",
+        "engine_type": "zstep",
+        "hardware": "nvidia_sm120",
+        "model_family": "hy4_flash",
+        "docker_image": "ghcr.io/eeroeternal/zstep:sm120",
+        "replicas": 1,
+        "extra_args": [
+            "--world-size", "8",
+            "--page-block-tokens", "128",
+            "--max-prefill-chunk", "4096",
+            "--enable-prefix-caching",
+            "--speculative-method", "dfly2",
+            "--num-speculative-tokens", "5"
+        ],
+        "env": {
+            "ZSTEP_BACKEND": "cuda",
+            "ZSTEP_SHM_ENABLE_PXB_BFP": "1",
+            "ZSTEP_HY4_ENABLE_FUSED_IHC": "1"
+        }
+    });
+    std::fs::write(
+        &bundle_path,
+        serde_json::to_string_pretty(&bundle_json).unwrap(),
+    )
+    .unwrap();
+
+    let out_plan = Command::new(nebula_bin())
+        .args([
+            "--meta-endpoint",
+            &meta_uri,
+            "plan",
+            "-f",
+            bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_plan.status.success(),
+        "evolith bundle plan failed: {}",
+        String::from_utf8_lossy(&out_plan.stderr)
+    );
+    let plan_v: serde_json::Value = serde_json::from_slice(&out_plan.stdout).unwrap();
+    assert_eq!(plan_v["create_count"], 1);
+    assert_eq!(plan_v["capacity"]["requested_gpu_delta"], 8);
+
+    // 2. Evolith bundle with forbidden env key (`LD_PRELOAD`) must fail closed.
+    let bad_bundle_path = std::env::temp_dir().join(format!("evolith-bad-bundle-{ts}.json"));
+    let bad_json = serde_json::json!({
+        "model_uid": "bad-model",
+        "model_name": "/models/bad",
+        "engine_type": "zstep",
+        "replicas": 1,
+        "env": {
+            "LD_PRELOAD": "/tmp/evil.so"
+        }
+    });
+    std::fs::write(&bad_bundle_path, bad_json.to_string()).unwrap();
+    let out_bad = Command::new(nebula_bin())
+        .args([
+            "--meta-endpoint",
+            &meta_uri,
+            "plan",
+            "-f",
+            bad_bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_bad.status.success());
+    assert!(String::from_utf8_lossy(&out_bad.stderr).contains("not allowlisted"));
+
+    // 3. `nebula observe shadow-shapes` summarizes Evolith-compatible JSONL samples.
+    let shapes_path = std::env::temp_dir().join(format!("nebula-shapes-{ts}.jsonl"));
+    let shapes_raw = concat!(
+        "{\"cached_len\":32768,\"uncached_len\":4096,\"output_len\":256,\"concurrency\":4}\n",
+        "{\"cached_len\":65536,\"uncached_len\":8192,\"output_len\":512,\"concurrency\":8}\n"
+    );
+    std::fs::write(&shapes_path, shapes_raw).unwrap();
+    let out_shapes = Command::new(nebula_bin())
+        .args([
+            "observe",
+            "shadow-shapes",
+            "-f",
+            shapes_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_shapes.status.success(),
+        "shadow-shapes failed: {}",
+        String::from_utf8_lossy(&out_shapes.stderr)
+    );
+    let shapes_v: serde_json::Value = serde_json::from_slice(&out_shapes.stdout).unwrap();
+    assert_eq!(shapes_v["sample_count"], 2);
+    assert!(shapes_v["input_len_p95"].as_u64().unwrap() >= 36864);
+
+    let _ = std::fs::remove_file(&bundle_path);
+    let _ = std::fs::remove_file(&bad_bundle_path);
+    let _ = std::fs::remove_file(&shapes_path);
+    server.abort();
+}

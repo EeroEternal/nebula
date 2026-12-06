@@ -394,6 +394,12 @@ pub async fn forward_upstream_response(
         let stage_timing = st.stage_timing;
         let t_upstream = std::time::Instant::now();
         let request_id_owned = request_id.map(|s| s.to_string());
+        let shadow_shapes = st.shadow_shapes.clone();
+        let stream_concurrency = st
+            .metrics
+            .requests_inflight
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1);
         tokio::spawn(async move {
             // Engine queue permit is held for the whole streamed response.
             let _permit = permit;
@@ -403,6 +409,7 @@ pub async fn forward_upstream_response(
             let mut tool_pause_marked = false;
             let mut tool_scanner = router::ToolCallScanner::default();
             let mut decode_tracker = router::SseDecodeTracker::default();
+            let mut last_usage: Option<(u64, u64, u64)> = None;
             loop {
                 tokio::select! {
                     biased;
@@ -435,6 +442,25 @@ pub async fn forward_upstream_response(
                                     }
                                 }
                                 decode_tracker.feed(&b);
+                                if shadow_shapes.is_enabled() {
+                                    if let Ok(text) = std::str::from_utf8(&b) {
+                                        if text.contains("\"usage\"") {
+                                            for line in text.lines() {
+                                                let trimmed = line.trim();
+                                                if let Some(data) = trimmed.strip_prefix("data:") {
+                                                    let data = data.trim();
+                                                    if data != "[DONE]" {
+                                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                                                            if let Some(u) = common::extract_usage_tokens_from_json(&val) {
+                                                                last_usage = Some(u);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if !tool_pause_marked
                                     && session_for_stream.is_some()
                                     && tool_scanner.feed(&b)
@@ -498,6 +524,13 @@ pub async fn forward_upstream_response(
                 }
             }
             if !aborted {
+                if let Some((p, c, o)) = last_usage {
+                    if let Some(sample) =
+                        common::ShadowShapeSample::from_usage(p, c, o, stream_concurrency)
+                    {
+                        shadow_shapes.record(sample);
+                    }
+                }
                 if let Some((ref m, _)) = routed_for_stream {
                     if let Some(req_t0) = req_start {
                         metrics.observe_e2e_latency(m, req_t0.elapsed().as_secs_f64());
@@ -547,6 +580,20 @@ pub async fn forward_upstream_response(
             session_id,
             routed_endpoint.as_ref(),
         );
+    }
+    if status.is_success() && st.shadow_shapes.is_enabled() {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some((p, c, o)) = common::extract_usage_tokens_from_json(&val) {
+                let conc = st
+                    .metrics
+                    .requests_inflight
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1);
+                if let Some(sample) = common::ShadowShapeSample::from_usage(p, c, o, conc) {
+                    st.shadow_shapes.record(sample);
+                }
+            }
+        }
     }
     if let Some(normalized) = maybe_normalize_router_error(status, &bytes) {
         return normalized;

@@ -55,18 +55,19 @@ flowchart LR
 
 | `ModelConfig` 字段 | `zstep` CLI 映射 | 准入校验规则（`validate_model_config`） |
 | :--- | :--- | :--- |
-| `tensor_parallel_size` | `--world-size <N>` | 支持 `1..=8`；若 `gpu_indices.len() > 1` 且未显式指定，由 `nebula-node` 按卡数自动推导 |
+| `tensor_parallel_size` | `--world-size <N>` | 支持 `1..=16`（覆盖 8× SM120 / 16-Die Ascend 910C MegaMoE MC2）；若 `gpu_indices.len() > 1` 且未显式指定，由 `node` 按卡数自动推导 |
 | `gpu_memory_utilization` | `--gpu-memory-utilization <F>` | `(0.0, 1.0]`，由 `zstep` 启动期换算物理 `--num-kv-pages` |
 | `max_model_len` | `--max-model-len <N>` | `>= 1`，`zstep` 据此换算 `--max-pages-per-seq = ceil(max_model_len / page_block_tokens)` 并校验 Prompt 上限 |
-| `max_num_seqs` | `--max-seqs <N>` | [`capability.rs:448`](../../crates/nebula-common/src/capability.rs#L448) 允许 `vllm` 与 `zstep`；`zstep` 要求 `1..=128`（对齐 `MAX_DECODE_GRAPH_SEQS`） |
+| `max_num_seqs` | `--max-seqs <N>` | 允许 `vllm` 与 `zstep`；`zstep` 要求 `1..=128`（对齐 `MAX_DECODE_GRAPH_SEQS`） |
 | `max_num_batched_tokens` | `--max-step-tokens <N>` | `>= max_num_seqs`，映射至 `ShmGeometry.max_step_tokens` 与混合步预算 |
-| `enable_chunked_prefill` | `false` 时传 `--max-prefill-chunk <max_model_len>` | 默认开启（`2048`）；显式 `false` 时要求 `max_num_batched_tokens >= max_model_len` |
-| `block_size` | `--page-block-tokens <N>` | 默认 `16`（`deepseek_v41` 默认 `128`）；配置后同步至 Router `PromptHasher` 动态块粒度表 |
+| `max_prefill_chunk` | `--max-prefill-chunk <N>` | `>= 1`（如 Evolith Issue #51 实测最优 `4096`）；未显式设置且 `enable_chunked_prefill=false` 时回退为 `max_model_len` |
+| `block_size` | `--page-block-tokens <N>` | 默认 `16`（`deepseek_v41`/`hy4_flash` 默认 `128`）；配置后同步至 Router `PromptHasher` 动态块粒度表 |
 | `kv_cache_dtype` | `--kv-cache-dtype <DTYPE>` | 如 `bf16` / `fp8` |
-| `tokenizer_mode` | `--tokenizer-mode <MODE>` | 如 `auto` / `deepseek_v41`（强制启用专用 `encode_messages` 而非通用 Jinja） |
-| `enable_prefix_caching` | `--enable-prefix-caching` / `--no-enable-prefix-caching` | 默认开启（`true`）：`DeepSeek-V4.1-Flash` 按 `128`-token 页缓存，`Qwen3.5-35B-A3B` 按 `64`-token 节点（`4 × 16`-token KV 页 + 30 层 `GatedDeltaNet` 循环状态快照）缓存；显式传 `false` 关闭并隐去 `zstep:prefix_cache_*` 指标 |
+| `tokenizer_mode` | `--tokenizer-mode <MODE>` | 支持 `auto` / `deepseek_v41` / `chatml` / `qwen4_moe` / `hy4_flash` |
+| `enable_prefix_caching` | `--enable-prefix-caching` / `--no-enable-prefix-caching` | 默认开启（`true`）：`DeepSeek-V4.1-Flash` 按 `128`-token 页缓存，`Qwen3.5/4` 按 `64`-token 节点缓存；显式传 `false` 关闭 |
 | `lora_modules` | 无 | `static_capability_zstep().lora = Some(false)`，非空时在控制面直接 `400` 拒绝 |
-| `speculative_config` | `--speculative-method <dspark\|mtp\|ngram>`、`--num-speculative-tokens <K>`；ngram 另映射 `--prompt-lookup-max/min` | 必须显式指定方法；`K ∈ 1..=7`；非空 `draft_model` 字段及 `draft_model` / `dflash2` 方法在控制面直接 `400` 拒绝 |
+| `speculative_config` | `--speculative-method <dspark\|mtp\|ngram\|dfly2>`、`--num-speculative-tokens <K>`；ngram 另映射 `--prompt-lookup-max/min` | 必须显式指定方法；`K ∈ 1..=7`；非空 `draft_model` 字段及 `draft_model` / `dflash2` 方法在控制面直接 `400` 拒绝 |
+| `extra_env` | 容器/子进程环境变量注入 | 严格白名单前缀（`ZSTEP_*`、`FLASHINFER_*`、`PRIMS_*`、`ASCEND_*`、`HCCL_*`），承接 Evolith `Sm120Policy` / `SailPolicy`；当 `ZSTEP_BACKEND=sail\|ascend` 时跳过 Docker `--gpus` 标志 |
 | `trust_remote_code` / `enable_expert_parallel` | 忽略（不报错） | `zstep` 模型路由与 MoE EP 由原生算子内建，无需 Python `trust_remote_code` |
 
 ### 2.3 执行面进程、`/dev/shm` 与算子缓存契约
@@ -158,6 +159,12 @@ Gateway 在 [`proxy_common.rs:672-684`](../../crates/nebula-gateway/src/proxy_co
 | `zstep:time_per_output_token_seconds` | Histogram | Decode 阶段逐 Token 间隔耗时直方图 | Prometheus / 观测面板抓取 |
 | `zstep:request_outcomes_total{outcome=...}` | Counter | `outcome` $\in$ `{"finished","cancelled","rejected_overloaded","failed"}` | 实例级 SLO 与取消率核对 |
 | `zstep:triton_recompilations_total` | Gauge/Counter | 运行期算子 JIT 重编译次数（稳态期望恒为 `0`） | 运行期性能退化诊断 |
+| `zstep:kv_ledger_pages{state=...}` | Gauge | VS-1 ZsLedger 物理 KV 页账本计数（`free`/`private`/`shared`/`draining`/`quarantined`） | `EngineScrapeDiagnostics.{kv_ledger_quarantined_pages,kv_ledger_draining_pages}` |
+
+### Evolith 协同接口（`export-nebula` + 零 PII 影子流量校准）
+
+1. **直接消费 Evolith `export-nebula` 产物**：`nebula plan -f dist/nebula/nebula-deployment.json` 与 `nebula apply -f dist/nebula/nebula-deployment.json` 自动把 Evolith 导出的 `extra_args`（含 `--max-prefill-chunk`、`--speculative-method dfly2|dspark|mtp`、`--world-size`）与白名单 `env`（`Sm120Policy` / `SailPolicy`）翻译并校验为强类型 `ModelConfig`，经 `scheduler` → `PlacementAssignment` 透传至 `node` / `k8s-controller`。
+2. **零 PII 影子流量形状导出**：Gateway 配置 `NEBULA_SHADOW_SHAPE_LOG_PATH=<path>` 后，按 Evolith `shadow_calibration.py` 契约追加纯数值 JSONL（`{"cached_len", "uncached_len", "output_len", "concurrency"}`，不含任何文本或 PII），可通过 `nebula observe shadow-shapes -f <path> [--json]` 检查样本分位数并直接喂给 Evolith 生成动态 32K–128K Agent 验证档位。
 | `zstep:spec_decode_num_drafts_total` | Counter | 已执行的投机验证步数（仅投机解码启用时暴露） | 与接受的草稿 Token 数计算平均接受长度 |
 | `zstep:spec_decode_num_draft_tokens_total` | Counter | 验证步中提出的草稿 Token 累计数 | 草稿接受率与吞吐诊断 |
 | `zstep:spec_decode_num_accepted_tokens_total` | Counter | 被目标模型接受的**草稿** Token 数（不含每步必有的 bonus Token） | `spec_decode_mean_acceptance_length` |

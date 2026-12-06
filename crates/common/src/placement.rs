@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::model_deployment::{KvSharingSpec, ReplicaRole};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,11 @@ pub struct PlacementAssignment {
 
     #[serde(default)]
     pub extra_args: Option<Vec<String>>,
+
+    /// Allowlisted engine runtime environment overrides projected from `ModelConfig.extra_env`
+    /// (e.g. Evolith `Sm120Policy` / `SailPolicy` `ZSTEP_*` knobs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_env: Option<BTreeMap<String, String>>,
 
     /// Engine type: "vllm", "sglang", etc. Defaults to "vllm" if absent.
     #[serde(default)]

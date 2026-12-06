@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -59,6 +60,35 @@ impl ZstepEngine {
         let prefix = parts[1..].iter().map(|s| (*s).to_string()).collect();
         (program, prefix)
     }
+}
+
+/// Filter `ctx.extra_env` through the zstep allowlist (`ZSTEP_*`, `FLASHINFER_*`,
+/// `PRIMS_*`, `ASCEND_*`, `HCCL_*`) and reject control-character injection.
+fn filter_zstep_extra_env(extra_env: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
+    let Some(map) = extra_env else {
+        return Vec::new();
+    };
+    map.iter()
+        .filter(|(k, v)| {
+            common::is_allowed_engine_env_key("zstep", k)
+                && !v.contains('\n')
+                && !v.contains('\r')
+                && !v.contains('\0')
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Returns `false` when `ZSTEP_BACKEND` explicitly selects a non-CUDA hardware
+/// backend (`sail` for T-Head PPU-ZW810E, or `ascend` for Huawei Ascend NPU).
+fn is_cuda_zstep_backend(extra_env: Option<&BTreeMap<String, String>>) -> bool {
+    let Some(backend) = extra_env
+        .and_then(|m| m.get("ZSTEP_BACKEND"))
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return true;
+    };
+    !matches!(backend.as_str(), "sail" | "ascend" | "npu" | "ppu")
 }
 
 /// Build `zs-server serve` CLI arguments from `EngineStartContext` and node defaults.
@@ -193,6 +223,8 @@ impl Engine for ZstepEngine {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|_| std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string()));
+        let policy_envs = filter_zstep_extra_env(ctx.extra_env.as_ref());
+        let use_cuda = is_cuda_zstep_backend(ctx.extra_env.as_ref());
 
         let mut cmd;
         let process_kind;
@@ -219,17 +251,18 @@ impl Engine for ZstepEngine {
                 image=%image,
                 container=%cname,
                 gpu=%gpu_device,
+                use_cuda,
+                policy_env_count=policy_envs.len(),
                 model=%container_model,
                 "launching zstep via docker"
             );
 
             cmd = Command::new("docker");
-            cmd.arg("run")
-                .arg("--name")
-                .arg(&cname)
-                .arg("--gpus")
-                .arg(&gpu_device)
-                .arg("-p")
+            cmd.arg("run").arg("--name").arg(&cname);
+            if use_cuda {
+                cmd.arg("--gpus").arg(&gpu_device);
+            }
+            cmd.arg("-p")
                 .arg(format!("{}:{}", selected_port, selected_port))
                 .arg("-v")
                 .arg(format!("{}:/model", self.config.model_dir))
@@ -246,6 +279,9 @@ impl Engine for ZstepEngine {
                 .arg("FLASHINFER_WORKSPACE_BASE=/model/.cache/flashinfer");
             if let Some(ref seed) = kv_hash_seed {
                 cmd.arg("-e").arg(format!("NEBULA_KV_HASH_SEED={seed}"));
+            }
+            for (k, v) in &policy_envs {
+                cmd.arg("-e").arg(format!("{k}={v}"));
             }
 
             let (program, prefix_args) = self.split_bin();
@@ -268,17 +304,27 @@ impl Engine for ZstepEngine {
         } else {
             let (program, prefix_args) = self.split_bin();
 
-            tracing::info!(bin=%self.config.bin, "using zstep binary");
+            tracing::info!(
+                bin=%self.config.bin,
+                use_cuda,
+                policy_env_count=policy_envs.len(),
+                "using zstep binary"
+            );
             cmd = Command::new(&program);
             for a in &prefix_args {
                 cmd.arg(a);
             }
-            if let Some(ref indices) = ctx.gpu_indices {
-                let devs: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
-                cmd.env("CUDA_VISIBLE_DEVICES", devs.join(","));
+            if use_cuda {
+                if let Some(ref indices) = ctx.gpu_indices {
+                    let devs: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
+                    cmd.env("CUDA_VISIBLE_DEVICES", devs.join(","));
+                }
             }
             if let Some(ref seed) = kv_hash_seed {
                 cmd.env("NEBULA_KV_HASH_SEED", seed);
+            }
+            for (k, v) in &policy_envs {
+                cmd.env(k, v);
             }
             cmd.current_dir(&self.config.cwd);
             cmd.arg("--model-dir")
@@ -572,6 +618,7 @@ mod tests {
             gpu_indices: Some(vec![3]),
             engine_config_path: "/nonexistent.yaml".into(),
             extra_args: None,
+            extra_env: None,
             ready_timeout: Duration::from_secs(60),
             role: common::ReplicaRole::Mixed,
             kv_sharing: None,
@@ -612,6 +659,7 @@ mod tests {
             gpu_indices: Some(vec![0, 1]),
             engine_config_path: "/nonexistent.yaml".into(),
             extra_args: None,
+            extra_env: None,
             ready_timeout: Duration::from_secs(60),
             role: common::ReplicaRole::Mixed,
             kv_sharing: None,
@@ -636,5 +684,30 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(parsed.zstep_worker_root.as_deref(), Some("/opt/worker"));
+    }
+
+    #[test]
+    fn filters_evolith_zstep_policy_env_and_detects_non_cuda_backends() {
+        let mut env = BTreeMap::new();
+        env.insert("ZSTEP_BACKEND".into(), "sail".into());
+        env.insert("ZSTEP_SAIL_MOE_EXPERTS".into(), "fused".into());
+        env.insert(
+            "PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING".into(),
+            "0".into(),
+        );
+        env.insert("LD_PRELOAD".into(), "/evil.so".into());
+        env.insert("ZSTEP_BAD_VAL".into(), "1\nINJECT=1".into());
+
+        let filtered = filter_zstep_extra_env(Some(&env));
+        assert!(filtered
+            .iter()
+            .any(|(k, v)| k == "ZSTEP_BACKEND" && v == "sail"));
+        assert!(filtered
+            .iter()
+            .any(|(k, v)| k == "ZSTEP_SAIL_MOE_EXPERTS" && v == "fused"));
+        assert!(!filtered.iter().any(|(k, _)| k == "LD_PRELOAD"));
+        assert!(!filtered.iter().any(|(k, _)| k == "ZSTEP_BAD_VAL"));
+        assert!(!is_cuda_zstep_backend(Some(&env)));
+        assert!(is_cuda_zstep_backend(None));
     }
 }

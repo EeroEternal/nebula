@@ -287,7 +287,10 @@ fn build_zstep_extra_args(cfg: &ModelConfig) -> Option<Vec<String>> {
         args.push("--max-step-tokens".to_string());
         args.push(tokens.to_string());
     }
-    if cfg.enable_chunked_prefill == Some(false) {
+    if let Some(chunk) = cfg.max_prefill_chunk {
+        args.push("--max-prefill-chunk".to_string());
+        args.push(chunk.to_string());
+    } else if cfg.enable_chunked_prefill == Some(false) {
         let full_chunk = cfg.max_model_len.unwrap_or(32768);
         args.push("--max-prefill-chunk".to_string());
         args.push(full_chunk.to_string());
@@ -320,6 +323,7 @@ fn build_zstep_extra_args(cfg: &ModelConfig) -> Option<Vec<String>> {
             Some(SpeculativeMethod::Dspark) => "dspark",
             Some(SpeculativeMethod::Mtp) => "mtp",
             Some(SpeculativeMethod::Ngram) => "ngram",
+            Some(SpeculativeMethod::Dfly2) => "dfly2",
             _ => "",
         };
         if !method.is_empty() {
@@ -681,8 +685,10 @@ mod tests {
             (SpeculativeMethod::Dspark, "dspark"),
             (SpeculativeMethod::Mtp, "mtp"),
             (SpeculativeMethod::Ngram, "ngram"),
+            (SpeculativeMethod::Dfly2, "dfly2"),
         ] {
             let cfg = ModelConfig {
+                max_prefill_chunk: Some(4096),
                 speculative_config: Some(SpeculativeConfig {
                     method: Some(method),
                     num_speculative_tokens: Some(5),
@@ -695,6 +701,9 @@ mod tests {
             let args = build_engine_extra_args(Some("zstep"), &cfg)
                 .unwrap()
                 .unwrap();
+            assert!(args
+                .windows(2)
+                .any(|w| w == ["--max-prefill-chunk", "4096"]));
             assert!(args
                 .windows(2)
                 .any(|w| w == ["--speculative-method", expected]));

@@ -905,6 +905,29 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
         for (k, v) in &kv_envs {
             envs.push(json!({ "name": k, "value": v }));
         }
+        if let Some(extra_env) = spec
+            .and_then(|s| s.config.as_ref())
+            .and_then(|c| c.extra_env.as_ref())
+        {
+            let eng = if is_zstep {
+                "zstep"
+            } else if is_sglang {
+                "sglang"
+            } else if is_tokenspeed {
+                "tokenspeed"
+            } else {
+                "vllm"
+            };
+            for (k, v) in extra_env {
+                if common::is_allowed_engine_env_key(eng, k)
+                    && !v.contains('\n')
+                    && !v.contains('\r')
+                    && !v.contains('\0')
+                {
+                    envs.push(json!({ "name": k, "value": v }));
+                }
+            }
+        }
     }
 
     if is_sglang {

@@ -101,8 +101,22 @@ fn extract_sglang_metric(line: &str, metric_suffix: &str) -> Option<f64> {
     extract_ns_metric(line, "sglang", metric_suffix)
 }
 
-/// Match a Prometheus metric line whose name is exactly `suffix`, optionally
-/// prefixed by `{namespace}:` or `{namespace}_`.
+/// Match a Prometheus metric line with a specific label key-value pair
+/// (e.g. `state="quarantined"`).
+fn extract_ns_labeled_metric(
+    line: &str,
+    namespace: &str,
+    metric_suffix: &str,
+    label_kv: &str,
+) -> Option<f64> {
+    let brace_start = line.find('{')?;
+    let brace_end = line[brace_start..].find('}')? + brace_start;
+    let labels = &line[brace_start + 1..brace_end];
+    if !labels.split(',').any(|part| part.trim() == label_kv) {
+        return None;
+    }
+    extract_ns_metric(line, namespace, metric_suffix)
+}
 fn extract_ns_metric(line: &str, namespace: &str, metric_suffix: &str) -> Option<f64> {
     let name_end = line.find(|c: char| c == '{' || c.is_whitespace())?;
     let name = &line[..name_end];
@@ -322,6 +336,10 @@ pub struct EngineScrapeDiagnostics {
     pub spec_decode_mean_acceptance_length: Option<f64>,
     /// Cumulative request preemptions / retractions (`num_preemptions_total`).
     pub num_preemptions_total: Option<f64>,
+    /// zstep VS-1 ZsLedger quarantined KV pages (`zstep:kv_ledger_pages{state="quarantined"}`).
+    pub kv_ledger_quarantined_pages: Option<u64>,
+    /// zstep VS-1 ZsLedger draining KV pages (`zstep:kv_ledger_pages{state="draining"}`).
+    pub kv_ledger_draining_pages: Option<u64>,
 }
 
 /// Parse speculative-decoding $\tau$, prefix-cache query counters, and preemption
@@ -343,6 +361,8 @@ pub fn parse_engine_scrape_diagnostics(
     let mut accepted_tokens: Option<f64> = None;
     let mut draft_rounds: Option<f64> = None;
     let mut preemptions: Option<f64> = None;
+    let mut quarantined_pages: Option<u64> = None;
+    let mut draining_pages: Option<u64> = None;
 
     for line in text.lines() {
         if line.starts_with('#') {
@@ -367,6 +387,14 @@ pub fn parse_engine_scrape_diagnostics(
             .or_else(|| extract_ns_metric(line, ns, "num_retractions_total"))
         {
             preemptions = Some(v);
+        } else if let Some(v) =
+            extract_ns_labeled_metric(line, ns, "kv_ledger_pages", "state=\"quarantined\"")
+        {
+            quarantined_pages = Some(v.max(0.0) as u64);
+        } else if let Some(v) =
+            extract_ns_labeled_metric(line, ns, "kv_ledger_pages", "state=\"draining\"")
+        {
+            draining_pages = Some(v.max(0.0) as u64);
         }
     }
 
@@ -383,6 +411,8 @@ pub fn parse_engine_scrape_diagnostics(
         prefix_cache_hits_total: hits,
         spec_decode_mean_acceptance_length: mean_tau,
         num_preemptions_total: preemptions,
+        kv_ledger_quarantined_pages: quarantined_pages,
+        kv_ledger_draining_pages: draining_pages,
     }
 }
 
@@ -566,9 +596,14 @@ vllm:spec_decode_num_drafts_total{model=\"qwen3.8\"} 100\n";
 
         let zstep_text = "\
 zstep:spec_decode_num_accepted_tokens_total 240\n\
-zstep:spec_decode_num_drafts_total 80\n";
+zstep:spec_decode_num_drafts_total 80\n\
+zstep:kv_ledger_pages{state=\"free\"} 1200\n\
+zstep:kv_ledger_pages{state=\"draining\"} 4\n\
+zstep:kv_ledger_pages{state=\"quarantined\"} 2\n";
         let zstep_diag = parse_engine_scrape_diagnostics(Some("zstep"), zstep_text);
         assert_eq!(zstep_diag.spec_decode_mean_acceptance_length, Some(4.0));
+        assert_eq!(zstep_diag.kv_ledger_draining_pages, Some(4));
+        assert_eq!(zstep_diag.kv_ledger_quarantined_pages, Some(2));
 
         let ev = diagnose_hybrid_prefix_cache(
             "qwen3.8-27b",

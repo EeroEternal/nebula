@@ -502,6 +502,7 @@ pub fn merge_model_config(
             max_num_seqs: o.max_num_seqs.or(b.max_num_seqs),
             max_num_batched_tokens: o.max_num_batched_tokens.or(b.max_num_batched_tokens),
             enable_chunked_prefill: o.enable_chunked_prefill.or(b.enable_chunked_prefill),
+            max_prefill_chunk: o.max_prefill_chunk.or(b.max_prefill_chunk),
             required_vram_mb: o.required_vram_mb.or(b.required_vram_mb),
             lora_modules: o.lora_modules.clone().or_else(|| b.lora_modules.clone()),
             served_model_name: o
@@ -524,6 +525,18 @@ pub fn merge_model_config(
                 .speculative_config
                 .clone()
                 .or_else(|| b.speculative_config.clone()),
+            extra_env: match (&b.extra_env, &o.extra_env) {
+                (None, None) => None,
+                (Some(be), None) => Some(be.clone()),
+                (None, Some(oe)) => Some(oe.clone()),
+                (Some(be), Some(oe)) => {
+                    let mut merged = be.clone();
+                    for (k, v) in oe {
+                        merged.insert(k.clone(), v.clone());
+                    }
+                    Some(merged)
+                }
+            },
         }),
     }
 }

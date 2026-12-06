@@ -517,8 +517,8 @@ pub fn validate_model_config(
                 "engine '{engine_type}' does not support tensor parallelism"
             ));
         }
-        if engine_type == "zstep" && tp > 8 {
-            return Err("zstep tensor_parallel_size must be in 1..=8".into());
+        if engine_type == "zstep" && tp > 16 {
+            return Err("zstep tensor_parallel_size must be in 1..=16".into());
         }
     }
 
@@ -543,13 +543,25 @@ pub fn validate_model_config(
                 ));
             }
         }
+        if let Some(chunk) = config.max_prefill_chunk {
+            if chunk == 0 {
+                return Err("max_prefill_chunk must be >= 1".into());
+            }
+        }
         if let Some(ref mode) = config.tokenizer_mode {
-            if !matches!(mode.as_str(), "auto" | "deepseek_v41" | "chatml") {
+            if !matches!(
+                mode.as_str(),
+                "auto" | "deepseek_v41" | "chatml" | "qwen4_moe" | "hy4_flash"
+            ) {
                 return Err(format!(
-                    "unsupported zstep tokenizer_mode '{mode}'; supported: auto, deepseek_v41, chatml"
+                    "unsupported zstep tokenizer_mode '{mode}'; supported: auto, deepseek_v41, chatml, qwen4_moe, hy4_flash"
                 ));
             }
         }
+    }
+
+    if let Some(ref extra_env) = config.extra_env {
+        validate_engine_extra_env(engine_type, extra_env)?;
     }
 
     if let Some(ref modules) = config.lora_modules {
@@ -566,10 +578,15 @@ pub fn validate_model_config(
         if engine_type == "zstep" {
             if !matches!(
                 spec.method,
-                Some(SpeculativeMethod::Dspark | SpeculativeMethod::Mtp | SpeculativeMethod::Ngram)
+                Some(
+                    SpeculativeMethod::Dspark
+                        | SpeculativeMethod::Mtp
+                        | SpeculativeMethod::Ngram
+                        | SpeculativeMethod::Dfly2
+                )
             ) {
                 return Err(
-                    "engine 'zstep' supports speculative_config.method 'dspark', 'mtp', or 'ngram'"
+                    "engine 'zstep' supports speculative_config.method 'dspark', 'mtp', 'ngram', or 'dfly2'"
                         .into(),
                 );
             }
@@ -585,16 +602,16 @@ pub fn validate_model_config(
                 .is_some_and(|s| !s.trim().is_empty())
             {
                 return Err(
-                    "zstep loads built-in DSpark/MTP weights from model_dir and does not accept speculative_config.draft_model"
+                    "zstep loads built-in DSpark/MTP/DFly2 weights from model_dir and does not accept speculative_config.draft_model"
                         .into(),
                 );
             }
         } else if matches!(
             spec.method,
-            Some(SpeculativeMethod::Dspark | SpeculativeMethod::Dflash2)
+            Some(SpeculativeMethod::Dspark | SpeculativeMethod::Dflash2 | SpeculativeMethod::Dfly2)
         ) {
             return Err(
-                "speculative_config.method 'dspark' / 'dflash2' is rejected until verified on live engines; use 'draft_model', 'mtp', or 'ngram'"
+                "speculative_config.method 'dspark' / 'dflash2' / 'dfly2' is rejected until verified on live engines; use 'draft_model', 'mtp', or 'ngram'"
                     .into(),
             );
         }
@@ -640,6 +657,52 @@ pub fn validate_model_config(
         }
     }
 
+    Ok(())
+}
+
+/// Check whether an environment variable key is on the explicit allowlist for
+/// engine runtime policy injection (e.g. Evolith `Sm120Policy` / `SailPolicy`).
+/// Rejects arbitrary process env vars (`PATH`, `LD_PRELOAD`, secrets, etc.).
+pub fn is_allowed_engine_env_key(engine_type: &str, key: &str) -> bool {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return false;
+    }
+    match engine_type {
+        "zstep" => {
+            key.starts_with("ZSTEP_")
+                || key.starts_with("FLASHINFER_")
+                || key.starts_with("PRIMS_")
+                || key.starts_with("ASCEND_")
+                || key.starts_with("HCCL_")
+        }
+        "vllm" => key.starts_with("VLLM_") || key.starts_with("LMCACHE_"),
+        "sglang" => key.starts_with("SGLANG_") || key.starts_with("LMCACHE_"),
+        "tokenspeed" => key.starts_with("TOKENSPEED_") || key.starts_with("LMCACHE_"),
+        _ => false,
+    }
+}
+
+/// Validate `ModelConfig.extra_env` against engine allowlist prefixes and safe value rules.
+pub fn validate_engine_extra_env(
+    engine_type: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (k, v) in env {
+        if !is_allowed_engine_env_key(engine_type, k) {
+            return Err(format!(
+                "extra_env key '{k}' is not allowlisted for engine '{engine_type}'"
+            ));
+        }
+        if v.contains('\n') || v.contains('\r') || v.contains('\0') {
+            return Err(format!(
+                "extra_env value for '{k}' contains forbidden control characters"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -870,16 +933,24 @@ mod tests {
             .unwrap_err()
             .contains("1..=128"));
 
-        let tp_too_large = ModelConfig {
+        let tp_16_ok = ModelConfig {
             tensor_parallel_size: Some(16),
+            ..valid.clone()
+        };
+        validate_model_config("zstep", &tp_16_ok).unwrap();
+
+        let tp_too_large = ModelConfig {
+            tensor_parallel_size: Some(17),
             ..valid.clone()
         };
         assert!(validate_model_config("zstep", &tp_too_large)
             .unwrap_err()
-            .contains("1..=8"));
+            .contains("1..=16"));
 
         let prefix_on = ModelConfig {
             enable_prefix_caching: Some(true),
+            max_prefill_chunk: Some(4096),
+            tokenizer_mode: Some("qwen4_moe".into()),
             ..valid.clone()
         };
         validate_model_config("zstep", &prefix_on).unwrap();
@@ -894,7 +965,11 @@ mod tests {
         };
         validate_model_config("zstep", &with_spec).unwrap();
 
-        for method in [SpeculativeMethod::Dspark, SpeculativeMethod::Ngram] {
+        for method in [
+            SpeculativeMethod::Dspark,
+            SpeculativeMethod::Ngram,
+            SpeculativeMethod::Dfly2,
+        ] {
             let supported = ModelConfig {
                 speculative_config: Some(SpeculativeConfig {
                     method: Some(method),
@@ -905,6 +980,31 @@ mod tests {
             };
             validate_model_config("zstep", &supported).unwrap();
         }
+
+        // Allowlisted Evolith Sm120Policy / SailPolicy env vars pass; arbitrary keys fail closed.
+        let mut good_env = BTreeMap::new();
+        good_env.insert("ZSTEP_BACKEND".into(), "cuda".into());
+        good_env.insert("ZSTEP_SHM_ENABLE_PXB_BFP".into(), "1".into());
+        good_env.insert("FLASHINFER_NVFP4_ATTN_LEGACY_PREPROCESS".into(), "0".into());
+        good_env.insert(
+            "PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING".into(),
+            "0".into(),
+        );
+        let with_env = ModelConfig {
+            extra_env: Some(good_env),
+            ..valid.clone()
+        };
+        validate_model_config("zstep", &with_env).unwrap();
+
+        let mut bad_env = BTreeMap::new();
+        bad_env.insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+        let with_bad_env = ModelConfig {
+            extra_env: Some(bad_env),
+            ..valid.clone()
+        };
+        assert!(validate_model_config("zstep", &with_bad_env)
+            .unwrap_err()
+            .contains("not allowlisted"));
 
         let too_many_drafts = ModelConfig {
             speculative_config: Some(SpeculativeConfig {
@@ -928,7 +1028,7 @@ mod tests {
             };
             assert!(validate_model_config("zstep", &rejected)
                 .unwrap_err()
-                .contains("dspark', 'mtp', or 'ngram"));
+                .contains("dspark', 'mtp', 'ngram', or 'dfly2"));
         }
 
         let missing_method = ModelConfig {
@@ -937,7 +1037,7 @@ mod tests {
         };
         assert!(validate_model_config("zstep", &missing_method)
             .unwrap_err()
-            .contains("dspark', 'mtp', or 'ngram"));
+            .contains("dspark', 'mtp', 'ngram', or 'dfly2"));
 
         let unexpected_draft_model = ModelConfig {
             speculative_config: Some(SpeculativeConfig {

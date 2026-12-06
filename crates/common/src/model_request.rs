@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,30 +64,31 @@ pub enum SpeculativeMethod {
     DraftModel,
     Dspark,
     Dflash2,
+    Dfly2,
     Ngram,
 }
 
 impl SpeculativeMethod {
     /// Known vLLM `--speculative-config.method` values (`"mtp"`, `"draft_model"`, `"ngram"`).
-    /// Note: `Dspark` and `Dflash2` are rejected at [`crate::capability::validate_model_config`]
-    /// admission until their exact CLI flags are verified on live engines.
+    /// Note: `Dspark`, `Dflash2`, and `Dfly2` are rejected at
+    /// [`crate::capability::validate_model_config`] admission for vLLM.
     pub fn as_vllm_method(&self) -> Option<&'static str> {
         match self {
             Self::Mtp => Some("mtp"),
             Self::DraftModel => Some("draft_model"),
             Self::Ngram => Some("ngram"),
-            Self::Dspark | Self::Dflash2 => None,
+            Self::Dspark | Self::Dflash2 | Self::Dfly2 => None,
         }
     }
 
     /// Known SGLang `--speculative-algorithm` values (`"NEXTN"` for MTP, `"STANDALONE"` for
-    /// `DraftModel`). `Ngram`, `Dspark`, and `Dflash2` are rejected by
+    /// `DraftModel`). `Ngram`, `Dspark`, `Dflash2`, and `Dfly2` are rejected by
     /// [`crate::capability::validate_model_config`].
     pub fn as_sglang_algorithm(&self) -> Option<&'static str> {
         match self {
             Self::Mtp => Some("NEXTN"),
             Self::DraftModel => Some("STANDALONE"),
-            Self::Ngram | Self::Dspark | Self::Dflash2 => None,
+            Self::Ngram | Self::Dspark | Self::Dflash2 | Self::Dfly2 => None,
         }
     }
 }
@@ -122,6 +125,11 @@ pub struct ModelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_chunked_prefill: Option<bool>,
 
+    /// Explicit prefill chunk size (`--max-prefill-chunk` on zstep, e.g. `4096` for
+    /// Evolith Issue #51 `vg64 + CHUNK=4096` mixed-workload stall gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_prefill_chunk: Option<u32>,
+
     #[serde(default)]
     pub required_vram_mb: Option<u64>,
 
@@ -153,9 +161,14 @@ pub struct ModelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_prefix_caching: Option<bool>,
 
-    /// Declarative speculative decoding kit (DSpark / DFlash2 / MTP + Context Lookup).
+    /// Declarative speculative decoding kit (DSpark / DFlash2 / DFly2 / MTP + Context Lookup).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speculative_config: Option<SpeculativeConfig>,
+
+    /// Allowlisted engine runtime environment overrides (e.g. Evolith `Sm120Policy` /
+    /// `SailPolicy` `ZSTEP_*` / `FLASHINFER_*` / `PRIMS_*` / `ASCEND_*` / `HCCL_*`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_env: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
