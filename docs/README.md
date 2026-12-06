@@ -11,6 +11,8 @@
 | [`manual/positioning.md`](manual/positioning.md) | 产品定位与特性：是什么、模块说明、术语、能做什么 / 还在路上 |
 | [`manual/module.md`](manual/module.md) | 各功能模块：目录/网关/BFF/监控告警/高可用 |
 | [`manual/deployment.md`](manual/deployment.md) | 怎么安装、默认端口、常见问题 |
+| [`manual/cli.md`](manual/cli.md) | **Nebula CLI 使用手册**：全局参数、模型/节点/端点/MetaStore 命令、JSON 输出与退出码 |
+| [`manual/observability.md`](manual/observability.md) | **观测与排障指南**：`observe overview/doctor/metrics/watch`、Raft 状态与故障决策树 |
 | [`manual/autotune.md`](manual/autotune.md) | 独立 GPU 实验、vLLM 有界调参、证据门禁与故障回退 |
 | [`manual/etcd-ha.md`](manual/etcd-ha.md) | 生产 etcd 三节点：拓扑、迁移要点、演练与排障 |
 

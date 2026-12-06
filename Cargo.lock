@@ -1875,10 +1875,12 @@ dependencies = [
  "clap",
  "futures-util",
  "nebula-common",
+ "nebula-meta",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-stream",
  "tracing",
  "tracing-subscriber",
 ]
