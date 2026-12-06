@@ -10,7 +10,7 @@ use serde_json::json;
 use nebula_control::{
     get_idempotency, hash_body, put_idempotency, IdempotencyRecord, Operation, ServiceError,
 };
-use nebula_meta::EtcdMetaStore;
+use nebula_meta::MetaStoreHandle;
 
 pub fn extract_idempotency_key(headers: &HeaderMap) -> Option<String> {
     headers
@@ -22,7 +22,7 @@ pub fn extract_idempotency_key(headers: &HeaderMap) -> Option<String> {
 }
 
 pub async fn check_idempotency(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     principal: &str,
     headers: &HeaderMap,
     path: &str,
@@ -44,7 +44,7 @@ pub async fn check_idempotency(
 }
 
 pub async fn record_idempotency(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     principal: &str,
     headers: &HeaderMap,
     path: &str,

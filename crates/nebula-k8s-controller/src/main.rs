@@ -15,12 +15,17 @@ use nebula_common::{
     model_spec::ModelSpec,
     EndpointInfo, EndpointKind, EndpointStatus,
 };
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 pub struct Args {
-    #[arg(long, env = "ETCD_ENDPOINT", default_value = "http://127.0.0.1:2379")]
+    #[arg(
+        long = "meta-endpoint",
+        visible_alias = "etcd-endpoint",
+        env = "NEBULA_META_ENDPOINT",
+        default_value = "http://127.0.0.1:2379"
+    )]
     pub etcd_endpoint: String,
 
     #[arg(long, env = "K8S_NAMESPACE", default_value = "powerllm")]
@@ -34,13 +39,19 @@ pub struct Args {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
+    let endpoint_raw = if args.etcd_endpoint == "http://127.0.0.1:2379" {
+        std::env::var("ETCD_ENDPOINT").unwrap_or_else(|_| args.etcd_endpoint.clone())
+    } else {
+        args.etcd_endpoint.clone()
+    };
+    let endpoints = nebula_common::parse_etcd_endpoints(&endpoint_raw);
     tracing::info!(
-        etcd=%args.etcd_endpoint,
+        meta=%endpoint_raw,
         namespace=%args.namespace,
         "nebula-k8s-controller starting"
     );
 
-    let store = Arc::new(EtcdMetaStore::connect(std::slice::from_ref(&args.etcd_endpoint)).await?);
+    let store = Arc::new(MetaStoreHandle::connect(&endpoints).await?);
     let namespace = args.namespace.clone();
     let gpu_node = args.gpu_node.clone();
     let metrics = Arc::new(ControllerMetrics::default());
@@ -230,7 +241,7 @@ where
 }
 
 async fn reconcile_once(
-    store: &Arc<EtcdMetaStore>,
+    store: &Arc<MetaStoreHandle>,
     namespace: &str,
     gpu_node: &str,
     metrics: &Arc<ControllerMetrics>,
@@ -265,7 +276,7 @@ async fn reconcile_once(
 }
 
 async fn ensure_model_running(
-    store: &Arc<EtcdMetaStore>,
+    store: &Arc<MetaStoreHandle>,
     namespace: &str,
     gpu_node: &str,
     dep: &ModelDeployment,
@@ -340,7 +351,7 @@ fn replica_node(dep: &ModelDeployment, replica_id: u32, default_node: &str) -> S
 
 /// Delete pods / endpoints / stats for replicas >= `replicas` (scale-down).
 async fn cleanup_extra_replicas(
-    store: &Arc<EtcdMetaStore>,
+    store: &Arc<MetaStoreHandle>,
     namespace: &str,
     model_uid: &str,
     replicas: u32,
@@ -429,7 +440,7 @@ async fn resolve_replica_image(
 }
 
 async fn ensure_replica_running(
-    store: &Arc<EtcdMetaStore>,
+    store: &Arc<MetaStoreHandle>,
     namespace: &str,
     gpu_node: &str,
     dep: &ModelDeployment,
@@ -628,7 +639,7 @@ async fn ensure_replica_running(
 }
 
 async fn ensure_model_stopped(
-    store: &Arc<EtcdMetaStore>,
+    store: &Arc<MetaStoreHandle>,
     namespace: &str,
     dep: &ModelDeployment,
 ) -> anyhow::Result<()> {

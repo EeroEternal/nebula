@@ -6,7 +6,7 @@ use chrono::Utc;
 use tokio::sync::Mutex;
 
 use nebula_common::{EndpointInfo, EndpointStatus, EngineAlertType, EngineProbeAlert, NodeStatus};
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use crate::docker_api::{
     EngineMetricSnapshot, NodeMetricsSnapshot, ScrapeOutcomeRecord, SharedNodeMetrics,
@@ -104,7 +104,7 @@ fn engine_probe_alert_key(node_id: &str, model_uid: &str, replica_id: u32) -> St
 }
 
 async fn emit_engine_probe_alert(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     alert: &EngineProbeAlert,
     ttl_ms: u64,
     lease_id: Option<i64>,
@@ -120,7 +120,7 @@ async fn emit_engine_probe_alert(
 }
 
 async fn clear_engine_probe_alert(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_uid: &str,
     replica_id: u32,
@@ -169,7 +169,7 @@ async fn probe_container(container_name: &str) -> ContainerProbeOutcome {
 }
 
 pub async fn register_endpoint(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     info: &EndpointInfo,
     ttl_ms: u64,
     lease_id: Option<i64>,
@@ -186,7 +186,7 @@ pub async fn register_endpoint(
 
 /// P0-2: publish latest engine stats for control-plane consumers (Router/Scheduler/Drain).
 pub async fn register_stats(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     stats: &nebula_common::EndpointStats,
     ttl_ms: u64,
     lease_id: Option<i64>,
@@ -202,7 +202,7 @@ pub async fn register_stats(
 }
 
 pub async fn register_capability(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     cap: &nebula_common::ReplicaCapability,
     ttl_ms: u64,
     lease_id: Option<i64>,
@@ -218,7 +218,7 @@ pub async fn register_capability(
 }
 
 pub async fn delete_endpoint(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     model_uid: &str,
     replica_id: u32,
 ) -> anyhow::Result<()> {
@@ -228,7 +228,7 @@ pub async fn delete_endpoint(
 }
 
 pub async fn delete_stats(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     model_uid: &str,
     replica_id: u32,
 ) -> anyhow::Result<()> {
@@ -238,7 +238,7 @@ pub async fn delete_stats(
 }
 
 pub async fn delete_capability(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     model_uid: &str,
     replica_id: u32,
 ) -> anyhow::Result<()> {
@@ -249,7 +249,7 @@ pub async fn delete_capability(
 
 #[allow(clippy::too_many_arguments)] // node runtime wiring; a params struct would only relocate the noise
 pub async fn heartbeat_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     node_id: String,
     ttl_ms: u64,
     interval_ms: u64,

@@ -5,14 +5,14 @@ use nebula_common::{
     HardwarePool, KvSharingSpec, ModelConfig, ModelDeployment, ModelRequest, ModelSpec, NodeStatus,
     PlacementAssignment, PlacementPlan, ReplicaRole,
 };
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use crate::util::now_ms;
 
 const NODE_STALE_MS: u64 = 60_000;
 
 async fn load_allowed_pool_nodes(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     allowed_pools: Option<&[String]>,
 ) -> anyhow::Result<Option<HashSet<String>>> {
     let Some(pools) = allowed_pools else {
@@ -46,7 +46,7 @@ async fn load_allowed_pool_nodes(
     Ok(Some(allowed_node_ids))
 }
 
-async fn load_image_platforms(store: &EtcdMetaStore, docker_image: Option<&str>) -> Vec<String> {
+async fn load_image_platforms(store: &MetaStoreHandle, docker_image: Option<&str>) -> Vec<String> {
     let Some(wanted) = docker_image.map(str::trim).filter(|s| !s.is_empty()) else {
         return Vec::new();
     };
@@ -65,7 +65,7 @@ async fn load_image_platforms(store: &EtcdMetaStore, docker_image: Option<&str>)
 }
 
 pub async fn resolve_concrete_image(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     image_ref: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let Some(wanted) = image_ref.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -92,7 +92,7 @@ fn node_matches_platforms(node: &NodeStatus, platforms: &[String]) -> bool {
 }
 
 pub async fn list_used_resources(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
 ) -> anyhow::Result<(HashSet<u16>, HashMap<String, HashSet<u32>>)> {
     let mut used_ports = HashSet::new();
     let mut used_gpus: HashMap<String, HashSet<u32>> = HashMap::new();
@@ -115,7 +115,7 @@ pub async fn list_used_resources(
 }
 
 pub async fn select_node_and_gpus(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     req: &ModelRequest,
     used_gpus: &HashMap<String, HashSet<u32>>,
 ) -> anyhow::Result<(String, Vec<u32>)> {
@@ -301,7 +301,7 @@ fn make_assignment(
 
 #[allow(dead_code)] // legacy model_requests path removed in B5; kept for tests/tools
 pub async fn build_plan_multi(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     req: &ModelRequest,
     default_port: u16,
     mut used_ports: HashSet<u16>,
@@ -353,7 +353,7 @@ pub async fn build_plan_multi(
 
 /// Build a PlacementPlan from a ModelSpec + ModelDeployment (new declarative path).
 pub async fn build_plan_from_deployment(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     spec: &ModelSpec,
     deployment: &ModelDeployment,
     default_port: u16,
@@ -469,7 +469,7 @@ pub fn node_eligible_for_placement(node: &NodeStatus, now: u64, require_cuda: bo
 
 /// Check whether `node_id` has a fresh `/nodes/` heartbeat (and is CUDA if `require_cuda`).
 pub async fn is_node_healthy_for_placement(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     require_cuda: bool,
 ) -> bool {
@@ -491,7 +491,7 @@ pub async fn is_node_healthy_for_placement(
 /// Node/GPU selection for deployment path. Respects optional affinity and pool constraints.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn select_node_and_gpus_for_deployment(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     config: &Option<ModelConfig>,
     node_affinity: Option<&str>,
     gpu_affinity: Option<&[u32]>,

@@ -8,7 +8,7 @@ use nebula_common::{
     EndpointInfo, EndpointKind, EndpointStatus, ModelRequest, ModelRequestStatus, ModelSpec,
     PlacementAssignment, PlacementPlan,
 };
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use crate::args::Args;
 use crate::engine::{
@@ -151,7 +151,11 @@ pub fn has_local_replica(running: &HashMap<ReplicaKey, RunningModel>, model_uid:
     running.keys().any(|(uid, _)| uid == model_uid)
 }
 
-async fn pending_requests(store: &EtcdMetaStore, model_uid: &str, replica_id: u32) -> Option<u64> {
+async fn pending_requests(
+    store: &MetaStoreHandle,
+    model_uid: &str,
+    replica_id: u32,
+) -> Option<u64> {
     let key = format!("/stats/{model_uid}/{replica_id}");
     let Ok(Some((bytes, _))) = store.get(&key).await else {
         return None;
@@ -160,7 +164,7 @@ async fn pending_requests(store: &EtcdMetaStore, model_uid: &str, replica_id: u3
     Some(stats.pending_requests)
 }
 
-pub(crate) async fn mark_request_failed(store: &EtcdMetaStore, request_id: &str, reason: String) {
+pub(crate) async fn mark_request_failed(store: &MetaStoreHandle, request_id: &str, reason: String) {
     let key = format!("/model_requests/{request_id}");
     let loaded = store.get(&key).await;
     let Ok(Some((bytes, _rev))) = loaded else {
@@ -185,7 +189,7 @@ pub(crate) async fn mark_request_failed(store: &EtcdMetaStore, request_id: &str,
 }
 
 async fn mark_endpoint_draining(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     endpoint_state: &Arc<Mutex<HashMap<ReplicaKey, EndpointInfo>>>,
     model_uid: &str,
     replica_id: u32,
@@ -224,7 +228,7 @@ async fn stop_engine_outside(mut rm: RunningModel) -> anyhow::Result<()> {
 }
 
 async fn finish_drain_stop(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     running: &Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     endpoint_state: &Arc<Mutex<HashMap<ReplicaKey, EndpointInfo>>>,
     model_uid: &str,
@@ -248,7 +252,7 @@ async fn finish_drain_stop(
 
 /// Scale-in / unassign: stop accepting new traffic, wait for idle or timeout, then stop.
 async fn drain_then_stop(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     args: &Args,
     running: &Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     endpoint_state: &Arc<Mutex<HashMap<ReplicaKey, EndpointInfo>>>,
@@ -325,7 +329,7 @@ async fn drain_then_stop(
 }
 
 async fn drain_all_local(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     args: &Args,
     running: &Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     endpoint_state: &Arc<Mutex<HashMap<ReplicaKey, EndpointInfo>>>,
@@ -342,7 +346,7 @@ async fn drain_all_local(
 }
 
 async fn stop_replica(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     running: &Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     endpoint_state: &Arc<Mutex<HashMap<ReplicaKey, EndpointInfo>>>,
     model_uid: &str,
@@ -366,7 +370,7 @@ async fn stop_replica(
 
 /// Heavy start path with no `running` lock held (C2).
 async fn launch_replica_engine(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     args: &Args,
     plan: &PlacementPlan,
     assignment: &PlacementAssignment,
@@ -568,7 +572,7 @@ async fn launch_replica_engine(
 }
 
 async fn start_replica(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     args: &Args,
     running: &Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     starting: &Arc<Mutex<HashSet<ReplicaKey>>>,
@@ -636,7 +640,7 @@ async fn start_replica(
 /// side-effects run outside the lock.
 #[allow(clippy::too_many_arguments)] // reconcile entrypoint wired from node runtime
 pub async fn reconcile_model(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     args: &Args,
     running: &Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
     starting: &Arc<Mutex<HashSet<ReplicaKey>>>,

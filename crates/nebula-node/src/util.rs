@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -11,7 +11,7 @@ pub fn now_ms() -> u64 {
 
 /// Put a node-ephemeral key on the shared lease (or per-put TTL fallback).
 pub async fn put_node_ephemeral(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     key: &str,
     bytes: Vec<u8>,
     ttl_ms: u64,

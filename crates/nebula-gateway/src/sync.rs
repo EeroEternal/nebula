@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use nebula_common::{ModelSpec, Tenant};
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 use tokio::sync::{Notify, RwLock};
 
 #[derive(Debug, Default)]
@@ -186,7 +186,7 @@ impl GatewayMetaSnapshot {
 /// Background loop watching `/tenants/` and keeping `GatewayMetaSnapshot` updated.
 /// This is the sole writer for tenant entries in `GatewayMetaSnapshot`.
 pub async fn gateway_tenants_sync_loop(
-    store: Arc<EtcdMetaStore>,
+    store: Arc<MetaStoreHandle>,
     snapshot: GatewayMetaSnapshot,
 ) -> anyhow::Result<()> {
     loop {
@@ -248,7 +248,7 @@ pub async fn gateway_tenants_sync_loop(
 /// Background loop watching `/models/` specs and keeping `GatewayMetaSnapshot` updated.
 /// This is the sole writer for model spec entries in `GatewayMetaSnapshot`.
 pub async fn gateway_models_sync_loop(
-    store: Arc<EtcdMetaStore>,
+    store: Arc<MetaStoreHandle>,
     snapshot: GatewayMetaSnapshot,
 ) -> anyhow::Result<()> {
     loop {

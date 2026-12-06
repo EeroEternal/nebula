@@ -10,7 +10,7 @@ use nebula_common::{
     ModelRequestStatus, PlacementPlan,
 };
 use nebula_meta::LeaderGate;
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use nebula_scheduler::metrics::SharedMetrics;
 use nebula_scheduler::scale::select_replicas_to_remove;
@@ -72,7 +72,7 @@ const SCALE_DOWN_COOLDOWN_MS: u64 = 300_000; // 5 minutes
 ///   1. Check endpoint health — remove stale assignments whose endpoints timed out.
 ///   2. Check replica count — if fewer healthy replicas than desired, try to add new ones.
 pub async fn reconcile_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     default_port: u16,
     metrics: Arc<SharedMetrics>,
     leader: LeaderGate,
@@ -99,7 +99,7 @@ pub async fn reconcile_loop(
 }
 
 async fn reconcile_once(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     default_port: u16,
     metrics: &SharedMetrics,
     leader: &LeaderGate,
@@ -438,7 +438,7 @@ fn next_unused_replica_id(
 /// Add replacement replicas for deployment-managed plans.
 /// Re-uses existing plan assignments' extra_args/engine_type/docker_image as template.
 async fn add_replacement_replicas_from_plan(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     plan: &PlacementPlan,
     dep: Option<&ModelDeployment>,
     deficit: u32,
@@ -682,7 +682,7 @@ async fn add_replacement_replicas_from_plan(
 
 /// P0-2: load EndpointStats from etcd `/stats/`, grouped by model_uid.
 async fn fetch_stats_from_etcd(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
 ) -> anyhow::Result<HashMap<String, Vec<EndpointStats>>> {
     let mut stats_by_model: HashMap<String, Vec<EndpointStats>> = HashMap::new();
     let kvs = store.list_prefix("/stats/").await?;

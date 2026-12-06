@@ -12,7 +12,7 @@ use nebula_common::{
     AlertType, DiskAlert, DownloadPhase, DownloadProgress, ModelCacheEntry, ModelSource,
     NodeDiskStatus,
 };
-use nebula_meta::{EtcdMetaStore, MetaStore};
+use nebula_meta::{MetaStore, MetaStoreHandle};
 
 use crate::util::{now_ms, put_node_ephemeral};
 
@@ -52,7 +52,7 @@ struct ModelPrefetchRequest {
 /// Background loop that periodically scans the local model directory and
 /// reports cache entries + disk status to etcd (node-ephemeral lease).
 pub async fn model_cache_scan_loop(
-    store: EtcdMetaStore,
+    store: MetaStoreHandle,
     node_id: String,
     model_dir: String,
     ttl_ms: u64,
@@ -68,7 +68,7 @@ pub async fn model_cache_scan_loop(
 
 /// Scan the model directory for cached models and report to etcd.
 async fn scan_and_report(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_dir: &str,
     ttl_ms: u64,
@@ -145,7 +145,7 @@ async fn scan_and_report(
     Ok(())
 }
 
-async fn process_prefetch_requests(store: &EtcdMetaStore, node_id: &str, model_dir: &str) {
+async fn process_prefetch_requests(store: &MetaStoreHandle, node_id: &str, model_dir: &str) {
     let prefix = format!("/model_prefetch_requests/{node_id}/");
     let requests = match store.list_prefix(&prefix).await {
         Ok(v) => v,
@@ -195,7 +195,7 @@ async fn process_prefetch_requests(store: &EtcdMetaStore, node_id: &str, model_d
     }
 }
 
-async fn process_gc_requests(store: &EtcdMetaStore, node_id: &str, model_dir: &str) {
+async fn process_gc_requests(store: &MetaStoreHandle, node_id: &str, model_dir: &str) {
     let prefix = format!("/model_gc_requests/{node_id}/");
     let requests = match store.list_prefix(&prefix).await {
         Ok(v) => v,
@@ -247,7 +247,7 @@ async fn process_gc_requests(store: &EtcdMetaStore, node_id: &str, model_dir: &s
 }
 
 async fn purge_model_cache_files(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_dir: &str,
     model_name: &str,
@@ -320,7 +320,7 @@ async fn purge_model_cache_files(
 /// Scan HuggingFace Hub cache: {model_dir}/.cache/huggingface/hub/models--{org}--{name}/
 #[allow(clippy::too_many_arguments)]
 async fn scan_hf_cache(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     base: &Path,
     ts: u64,
@@ -375,7 +375,7 @@ async fn scan_hf_cache(
 /// Scan ModelScope cache: {model_dir}/.cache/modelscope/hub/{org}/{name}/
 #[allow(clippy::too_many_arguments)]
 async fn scan_modelscope_cache(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     base: &Path,
     ts: u64,
@@ -436,7 +436,7 @@ async fn scan_modelscope_cache(
 /// Scan direct paths: {model_dir}/{name}/ (top-level directories that look like models)
 #[allow(clippy::too_many_arguments)]
 async fn scan_direct_paths(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     base: &Path,
     ts: u64,
@@ -504,7 +504,7 @@ fn cache_etcd_key(node_id: &str, model_name: &str) -> String {
 /// Write a ModelCacheEntry to etcd (node-ephemeral lease).
 #[allow(clippy::too_many_arguments)]
 async fn write_cache_entry(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     key: &str,
     node_id: &str,
     model_name: &str,
@@ -537,7 +537,7 @@ async fn write_cache_entry(
 }
 
 /// Clean stale cache entries from etcd that no longer exist on disk.
-async fn clean_stale_entries(store: &EtcdMetaStore, node_id: &str, found_keys: &HashSet<String>) {
+async fn clean_stale_entries(store: &MetaStoreHandle, node_id: &str, found_keys: &HashSet<String>) {
     let prefix = format!("/model_cache/{}/", node_id);
     let existing = match store.list_prefix(&prefix).await {
         Ok(kvs) => kvs,
@@ -628,7 +628,7 @@ fn has_safetensors(path: &Path) -> bool {
 /// Report disk status to etcd and emit alerts if thresholds are exceeded.
 #[allow(clippy::too_many_arguments)]
 async fn report_disk_status(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_dir: &str,
     model_cache_bytes: u64,
@@ -706,7 +706,7 @@ async fn report_disk_status(
 /// Emit a disk alert to etcd (node-ephemeral lease).
 #[allow(clippy::too_many_arguments)]
 async fn emit_disk_alert(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_dir: &str,
     alert_type: AlertType,
@@ -816,7 +816,7 @@ fn parse_df_output(output: &str) -> Option<(u64, u64, u64)> {
 /// Returns the path to the model files on success.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_model_if_needed(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_uid: &str,
     model_name: &str,
@@ -1009,7 +1009,7 @@ fn augmented_path() -> String {
 
 /// Download a model from HuggingFace Hub.
 async fn download_hf_model(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_uid: &str,
     model_name: &str,
@@ -1174,7 +1174,7 @@ async fn download_hf_model(
 
 /// Download a model from ModelScope.
 async fn download_modelscope_model(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     node_id: &str,
     model_uid: &str,
     model_name: &str,
@@ -1336,7 +1336,7 @@ async fn download_modelscope_model(
 /// Write download progress to etcd with TTL.
 #[allow(clippy::too_many_arguments)]
 async fn write_download_progress(
-    store: &EtcdMetaStore,
+    store: &MetaStoreHandle,
     key: &str,
     model_uid: &str,
     replica_id: u32,
