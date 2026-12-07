@@ -6,6 +6,21 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-07
+
+### Added
+- **Native Rust Tiered KV Cache Manager (`crates/kv` & `nebula serve kv`, #108).**
+  - Replaced external LMCache (`lmcache_server` / `lmcache_controller` / `LMCacheConnectorV1`) with native Rust `TieredKvStore` (L1 Host DRAM + L2 local NVMe/disk chunk storage, LRU eviction with active pin protection, L1→L2 spill & L2→L1 promotion, explicit `/unpin`, and per-tenant byte quotas).
+  - Added cross-replica zero-copy `Bytes` prefix deduplication for `(model_uid, chunk_hash)`, shared chunk reads (`GET /v1/kv/shared/:model_uid/:chunk_hash`), unified `PrefixIndex` / `sha256_cbor` block hashing, Axum HTTP server (`nebula serve kv`), and async `NebulaKvClient`.
+  - Enabled `kv_sharing` on `DeploymentTopology::Replicated` for `zstep`, `vllm`, and `sglang`, injecting unified `NEBULA_KV_*` env vars and `NEBULA_KV_HASH_SEED` across `node` and `k8s-controller`.
+- **`zstep v1.3+` & `Evolith` Export / Shadow-Shape Contract Alignment (#107).**
+  - Added `SpeculativeMethod::Dfly2`, `ModelConfig.max_prefill_chunk` (`--max-prefill-chunk`), and allowlisted `ModelConfig.extra_env` (`ZSTEP_*`, `FLASHINFER_*`, `PRIMS_*`, `ASCEND_*`, `HCCL_*`) projected end-to-end across `scheduler`, `node`, and `k8s-controller` (with NVIDIA `--gpus` / `CUDA_VISIBLE_DEVICES` omitted when `ZSTEP_BACKEND` targets `sail` or `ascend`).
+  - Raised `zstep` `tensor_parallel_size` upper bound to `16`, allowed `qwen4_moe` / `hy4_flash` tokenizer modes, added `zstep-ascend-npu` / `zstep-thead-ppu-sail` compat rules, and parsed `zstep:kv_ledger_pages{state="quarantined"|"draining"}`.
+  - Upgraded `nebula plan -f` and `nebula apply -f` to natively consume Evolith's `nebula-deployment.json` bundle, and added opt-in zero-PII `ShadowShapeRecorder` (`NEBULA_SHADOW_SHAPE_LOG_PATH`) + `nebula observe shadow-shapes`.
+
+### Removed
+- **External LMCache dependencies (`#108`).** Removed `crates/control/src/lmcache.rs`, `scripts/check_lmcache_compat.sh`, `LMCacheConnectorV1`, and `NEBULA_APPROVED_PD_IMAGES` `vllm`-only restrictions.
+
 ## [2.0.0] - 2026-12-06
 
 ### Breaking Changes
