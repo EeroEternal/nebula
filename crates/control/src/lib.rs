@@ -5,7 +5,7 @@ pub mod governance;
 pub mod health;
 pub mod idempotency;
 pub mod inventory;
-pub mod lmcache;
+pub mod kv;
 pub mod models;
 pub mod operation;
 pub mod pool;
@@ -15,8 +15,7 @@ pub mod store;
 pub use compat::{list_compat_rules, validate_deploy_compat};
 pub use deploy::{
     callback_url_from_scale, callback_url_from_start, load_model, scale_model, start_model,
-    stop_model, validate_callback_url, validate_pd_split_deployment_images, ScaleDeploymentRequest,
-    StartDeploymentRequest,
+    stop_model, validate_callback_url, ScaleDeploymentRequest, StartDeploymentRequest,
 };
 pub use error::ServiceError;
 pub use governance::{filter_canaries_by_model, get_canary, get_slo, list_canaries, list_slos};
@@ -29,7 +28,7 @@ pub use inventory::{
     list_nodes, list_replicas, DrainNodeResponse, DrainReplicaRequest, DrainReplicaResponse,
     NodeInventory, ReplicaView,
 };
-pub use lmcache::{LmcacheController, DEFAULT_KV_LOCATION};
+pub use kv::{KvManagerClient, DEFAULT_KV_TIER};
 pub use models::{create_model, get_model, list_models, CreateModelRequest};
 pub use operation::{
     create_async_operation, create_operation, get_operation, Operation, OperationKind,

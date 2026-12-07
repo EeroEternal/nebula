@@ -531,19 +531,6 @@ async fn add_replacement_replicas_from_plan(
             raw_image_ref.map(str::to_string)
         };
 
-        if is_pd_split {
-            let approved = common::approved_pd_images_from_env();
-            if let Err(reason) = common::validate_pd_split_image(rep_image.as_deref(), &approved) {
-                warn!(
-                    model_uid=%plan.model_uid,
-                    replica_id=new_replica_id,
-                    reason=%reason,
-                    "replacement replica image rejected by pd_split allowlist; skipping"
-                );
-                break;
-            }
-        }
-
         // Reuse the stale replica's node/GPU only when that node still has a fresh heartbeat
         // (and satisfies CUDA requirement for pd_split); otherwise re-select a healthy node.
         if let Some(s) = stale {
@@ -828,7 +815,7 @@ mod assignment_tests {
             pool_id: None,
             role,
             kv_sharing: Some(KvSharingSpec {
-                remote_url: "lm://store:6800".into(),
+                remote_url: "http://store:9000".into(),
                 serde: "naive".into(),
                 ..Default::default()
             }),
@@ -916,7 +903,7 @@ mod assignment_tests {
     #[test]
     fn replacement_role_and_kv_preserves_pd_split_metadata_and_fills_lowest_slot() {
         let kv = KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             ..Default::default()
         };

@@ -38,7 +38,7 @@ Hard limit **80 lines**, machine-checked by [`scripts/check_agents_budget.sh`](s
 8. **Local CI only**: Never add or revive GitHub Actions test workflows. Push gate is `./scripts/ci.sh`.
 9. **Plugin/middleware** for custom data-plane logic. Never hardcode tenant branches into the core pipeline.
 10. **Docs layout**: `manual/` `versions/` `dev/` `arch/`; sole index `docs/README.md`; short names; `manual/` has no roadmap checkboxes.
-11. **Zone C / S2**: Orchestrate above engine black-boxes; never touch engine internals or pass KV bytes. Align KV via deploy-time constraints and shared `NEBULA_KV_HASH_SEED`.
+11. **Native Rust KV Cache (`crates/kv`)**: `nebula serve kv` owns L1 DRAM / L2 NVMe KV chunk storage, cross-replica prefix dedup (`zstep`/`vllm`/`sglang`), lookup/pin/unpin/clear, and shared `NEBULA_KV_HASH_SEED`; no LMCache dependency.
 12. **HA first**: Design for active-active; local state must be rebuildable; leases/quotas require shared ownership, TTL, epoch/fencing, and idempotent transitions.
 
 ## Skills Index

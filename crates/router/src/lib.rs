@@ -11,8 +11,7 @@ use dashmap::DashMap;
 pub mod args;
 pub mod first_byte;
 mod handlers;
-pub mod kv_events;
-pub mod kv_hash;
+pub use kv::{kv_events, kv_hash};
 pub mod latency_predictor;
 mod metrics;
 mod pd_split;
@@ -131,7 +130,7 @@ pub struct Router {
     /// re-prefill. Consumed on use; expiry is a leak guard, not the policy.
     session_prefix_ids: DashMap<SessionKey, (Vec<u32>, u64)>,
     tool_pause_pin_tokens_cap: usize,
-    /// `lmcache_controller` base URL for `POST /pin`; `None` disables Tool-Pause pinning.
+    /// Nebula KV manager base URL for `POST /v1/kv/pin`; `None` disables Tool-Pause pinning.
     tool_pause_pin_base: Option<String>,
     tool_pause_pin_ok_total: AtomicU64,
     tool_pause_pin_failed_total: AtomicU64,
@@ -325,7 +324,7 @@ impl Router {
         if tool_pause_pin_base.is_some() {
             tracing::info!(
                 cap_tokens = tool_pause_pin_tokens_cap,
-                "Tool-Pause KV pinning enabled (lmcache_controller /pin lease)"
+                "Tool-Pause KV pinning enabled (Nebula KV manager /v1/kv/pin lease)"
             );
         }
         Arc::new(Self {

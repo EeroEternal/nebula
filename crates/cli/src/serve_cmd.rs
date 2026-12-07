@@ -79,6 +79,30 @@ pub enum ServeCommand {
     },
     /// Run the built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
     Mcp,
+    /// Run the native Rust Nebula KV Cache Manager (L1 DRAM + L2 NVMe storage, prefix dedup, lookup/pin/unpin/clear)
+    Kv {
+        /// Listen address for the HTTP/binary KV Cache API
+        #[arg(long, env = "NEBULA_KV_LISTEN", default_value = "0.0.0.0:9000")]
+        listen: SocketAddr,
+        /// L1 Host DRAM capacity in MiB (0 disables L1)
+        #[arg(long, env = "NEBULA_KV_L1_MAX_MB", default_value_t = 5120)]
+        l1_max_mb: u64,
+        /// Optional L2 local NVMe/disk directory
+        #[arg(long, env = "NEBULA_KV_L2_DISK_DIR")]
+        l2_disk_dir: Option<PathBuf>,
+        /// L2 disk capacity in MiB (used when --l2-disk-dir is set)
+        #[arg(long, env = "NEBULA_KV_L2_MAX_MB", default_value_t = 0)]
+        l2_max_mb: u64,
+        /// Default pin lease TTL in seconds
+        #[arg(long, env = "NEBULA_KV_PIN_TIMEOUT_SEC", default_value_t = 300)]
+        pin_timeout_sec: u64,
+        /// Optional per-tenant KV byte quota in MiB
+        #[arg(long, env = "NEBULA_KV_TENANT_MAX_MB")]
+        tenant_max_mb: Option<u64>,
+        /// Optional ZMQ SUB endpoint for engine KV events (vLLM / SGLang / zstep)
+        #[arg(long, env = "NEBULA_KV_EVENTS_BIND")]
+        zmq_bind: Option<String>,
+    },
 }
 
 fn resolve_sibling_binary(name: &str) -> PathBuf {
@@ -132,6 +156,34 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
         ServeCommand::Mcp => Err(CliError::general(
             "MCP server must be dispatched via main CLI context",
         )),
+        ServeCommand::Kv {
+            listen,
+            l1_max_mb,
+            l2_disk_dir,
+            l2_max_mb,
+            pin_timeout_sec,
+            tenant_max_mb,
+            zmq_bind,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .try_init()
+                .ok();
+            let config = kv::KvStoreConfig {
+                l1_max_bytes: l1_max_mb.saturating_mul(1024 * 1024),
+                l2_disk_dir,
+                l2_max_bytes: l2_max_mb.saturating_mul(1024 * 1024),
+                default_pin_timeout_sec: pin_timeout_sec,
+                per_tenant_max_bytes: tenant_max_mb.map(|m| m.saturating_mul(1024 * 1024)),
+                chunk_tokens: common::KV_CHUNK_TOKENS,
+            };
+            kv::serve(listen, config, zmq_bind)
+                .await
+                .map_err(|e| CliError::general(format!("kv manager exited with error: {e}")))
+        }
         ServeCommand::Meta {
             listen,
             data_dir,

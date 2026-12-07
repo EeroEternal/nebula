@@ -398,11 +398,6 @@ pub async fn build_plan_from_deployment(
         );
         let concrete_image = resolve_concrete_image(store, image_ref).await?;
         let is_pd_split = deployment.topology == Some(common::DeploymentTopology::PdSplit);
-        if is_pd_split {
-            let approved = common::approved_pd_images_from_env();
-            common::validate_pd_split_image(concrete_image.as_deref(), &approved)
-                .map_err(|e| anyhow::anyhow!(e))?;
-        }
 
         let (node_id, gpu_indices) = select_node_and_gpus_for_deployment(
             store,

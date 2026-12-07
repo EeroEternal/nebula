@@ -679,9 +679,9 @@ pub fn is_allowed_engine_env_key(engine_type: &str, key: &str) -> bool {
                 || key.starts_with("ASCEND_")
                 || key.starts_with("HCCL_")
         }
-        "vllm" => key.starts_with("VLLM_") || key.starts_with("LMCACHE_"),
-        "sglang" => key.starts_with("SGLANG_") || key.starts_with("LMCACHE_"),
-        "tokenspeed" => key.starts_with("TOKENSPEED_") || key.starts_with("LMCACHE_"),
+        "vllm" => key.starts_with("VLLM_") || key.starts_with("NEBULA_KV_"),
+        "sglang" => key.starts_with("SGLANG_") || key.starts_with("NEBULA_KV_"),
+        "tokenspeed" => key.starts_with("TOKENSPEED_") || key.starts_with("NEBULA_KV_"),
         _ => false,
     }
 }

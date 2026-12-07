@@ -589,10 +589,10 @@ pub fn render_router_metrics(router: &router::Router) -> String {
     let (pd_lookups, pd_warm) = router.pd_lookup_stats();
     let _ = writeln!(
         body,
-        "# HELP nebula_router_pd_lookup_total LMCache controller /lookup queries for pd_split warm detection.\n\
+        "# HELP nebula_router_pd_lookup_total Nebula KV manager /v1/kv/lookup queries for pd_split warm detection.\n\
          # TYPE nebula_router_pd_lookup_total counter\n\
          nebula_router_pd_lookup_total {pd_lookups}\n\
-         # HELP nebula_router_pd_lookup_warm_total LMCache controller /lookup hits that routed to decode.\n\
+         # HELP nebula_router_pd_lookup_warm_total Nebula KV manager /v1/kv/lookup hits that routed to decode.\n\
          # TYPE nebula_router_pd_lookup_warm_total counter\n\
          nebula_router_pd_lookup_warm_total {pd_warm}"
     );
@@ -613,7 +613,7 @@ pub fn render_router_metrics(router: &router::Router) -> String {
     let (pin_ok, pin_failed, pin_skipped, pin_tokens) = router.tool_pause_pin_stats();
     let _ = writeln!(
         body,
-        "# HELP nebula_router_tool_pause_pin_total Tool-Pause L1 pins issued to lmcache_controller /pin (result=ok|failed|skipped).\n\
+        "# HELP nebula_router_tool_pause_pin_total Tool-Pause L1 pins issued to Nebula KV manager /v1/kv/pin (result=ok|failed|skipped).\n\
          # TYPE nebula_router_tool_pause_pin_total counter\n\
          nebula_router_tool_pause_pin_total{{result=\"ok\"}} {pin_ok}\n\
          nebula_router_tool_pause_pin_total{{result=\"failed\"}} {pin_failed}\n\
