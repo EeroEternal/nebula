@@ -7,25 +7,19 @@ use common::ReplicaRole;
 
 use crate::{now_ms, session_key, Router, TOOL_PAUSE_MAX_ENTRIES, TOOL_PAUSE_PIN_MAX_ENTRIES};
 
-/// `lmcache_controller` request timeout for a pin. Pins are best-effort background work.
+/// Nebula KV manager request timeout for a pin. Pins are best-effort background work.
 const TOOL_PAUSE_PIN_TIMEOUT_MS: u64 = 5_000;
 
-/// Chunk-aligned pin prefix length.
-///
-/// LMCache keys, pins and reports KV in `chunk_size` (256) token objects, so a shorter
-/// prefix has nothing to address: `pin` of a 200-token list pins zero chunks. Measured on
-/// the rig: a 1493-token list pins 1280 (`docs/dev/kv-governance.md` §4.3).
+/// Chunk-aligned pin prefix length (`common::KV_CHUNK_TOKENS`, default 256).
 pub(crate) fn pin_prefix_len(available: usize, cap: usize) -> usize {
     let n = available.min(cap);
-    n / common::LMCACHE_CHUNK_TOKENS * common::LMCACHE_CHUNK_TOKENS
+    n / common::KV_CHUNK_TOKENS * common::KV_CHUNK_TOKENS
 }
 
-/// `lmcache_controller` base URL for `POST /pin`, or `None` to disable Tool-Pause pinning.
+/// Nebula KV manager base URL for `POST /v1/kv/pin`, or `None` to disable Tool-Pause pinning.
 ///
-/// Resolution order keeps one knob per deployment shape: an explicit
-/// `NEBULA_LMCACHE_CONTROLLER_BASE_URL` (the same variable the BFF uses), else the pd_split
-/// `/lookup` URL the router already has with its path stripped. `NEBULA_TOOL_PAUSE_PIN=0`
-/// turns it off without unsetting either.
+/// Resolution order: `NEBULA_KV_MANAGER_URL`, else `NEBULA_PD_SPLIT_LOOKUP_URL` with its
+/// `/lookup` or `/v1/kv/lookup` suffix stripped. `NEBULA_TOOL_PAUSE_PIN=0` disables it.
 pub(crate) fn tool_pause_pin_base_from_env() -> Option<String> {
     let disabled = std::env::var("NEBULA_TOOL_PAUSE_PIN")
         .map(|v| {
@@ -40,11 +34,14 @@ pub(crate) fn tool_pause_pin_base_from_env() -> Option<String> {
     }
     let normalize = |raw: &str| {
         let base = raw.trim().trim_end_matches('/');
-        let base = base.strip_suffix("/lookup").unwrap_or(base);
+        let base = base
+            .strip_suffix("/v1/kv/lookup")
+            .or_else(|| base.strip_suffix("/lookup"))
+            .unwrap_or(base);
         let base = base.trim_end_matches('/');
         (!base.is_empty()).then(|| base.to_string())
     };
-    std::env::var("NEBULA_LMCACHE_CONTROLLER_BASE_URL")
+    std::env::var("NEBULA_KV_MANAGER_URL")
         .ok()
         .and_then(|v| normalize(&v))
         .or_else(|| {
@@ -92,7 +89,7 @@ impl Router {
             return;
         }
         let n = pin_prefix_len(ids.len(), self.tool_pause_pin_tokens_cap);
-        if n < common::LMCACHE_CHUNK_TOKENS {
+        if n < common::KV_CHUNK_TOKENS {
             return;
         }
         let now = now_ms();
@@ -135,13 +132,11 @@ impl Router {
             return None;
         }
         let n = pin_prefix_len(ids.len(), self.tool_pause_pin_tokens_cap);
-        if n < common::LMCACHE_CHUNK_TOKENS {
+        if n < common::KV_CHUNK_TOKENS {
             return None;
         }
-        // `/pin` is addressed per replica: the instance id is the string the engine
-        // registered with, never the cluster-wide `NEBULA_PD_SPLIT_INSTANCE_ID` fallback.
         Some((
-            common::lmcache_instance_id(model_uid, replica_id),
+            common::kv_instance_id(model_uid, replica_id),
             ids[..n].to_vec(),
         ))
     }
@@ -185,11 +180,11 @@ impl Router {
             return;
         };
         let router = Arc::clone(self);
-        let url = format!("{base}/pin");
+        let url = format!("{base}/v1/kv/pin");
         handle.spawn(async move {
             let body = serde_json::json!({
                 "instance_id": instance,
-                "location": common::LMCACHE_DEFAULT_KV_LOCATION,
+                "location": common::DEFAULT_KV_TIER,
                 "tokens": tokens,
             });
             let response = router
@@ -223,7 +218,7 @@ impl Router {
                     tracing::warn!(
                         status = %status,
                         detail = %detail.chars().take(200).collect::<String>(),
-                        "tool-pause KV pin rejected by lmcache_controller"
+                        "tool-pause KV pin rejected by Nebula KV manager"
                     );
                 }
                 Err(e) => {

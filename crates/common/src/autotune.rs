@@ -92,7 +92,7 @@ impl TuningParameters {
                 kv.pin_timeout_sec = Some(ttl);
             }
             None if self.local_cpu_size_gb.is_some() || self.pin_timeout_sec.is_some() => {
-                return Err("KV tuning requires an existing LMCache deployment".into());
+                return Err("KV tuning requires an existing Nebula KV sharing deployment".into());
             }
             None => {}
         }
@@ -200,7 +200,7 @@ mod tests {
         let (spec, mut dep) = fixture();
         dep.kv_sharing = Some(
             serde_json::from_value(serde_json::json!({
-                "remote_url":"lm://127.0.0.1:6800", "local_cpu_size_gb":5, "pin_budget_gb":4
+                "remote_url":"http://127.0.0.1:9000", "local_cpu_size_gb":5, "pin_budget_gb":4
             }))
             .unwrap(),
         );
@@ -209,7 +209,7 @@ mod tests {
         assert!(params.apply(&spec, &dep).is_err());
         params.local_cpu_size_gb = Some(8);
         let tuned = params.apply(&spec, &dep).unwrap().kv_sharing.unwrap();
-        assert_eq!(tuned.remote_url, "lm://127.0.0.1:6800");
+        assert_eq!(tuned.remote_url, "http://127.0.0.1:9000");
         assert_eq!(tuned.pin_budget_gb, Some(4));
         assert_eq!(tuned.local_cpu_size_gb, Some(8));
     }

@@ -5,7 +5,7 @@ use common::{
 use meta::MetaStore;
 use serde::Deserialize;
 
-use crate::compat::{resolve_concrete_image_ref, resolve_replica_platform, validate_deploy_compat};
+use crate::compat::{resolve_replica_platform, validate_deploy_compat};
 use crate::error::ServiceError;
 use crate::store::{
     get_model_deployment, get_model_spec, infer_model_source, is_valid_model_uid, now_ms,
@@ -336,11 +336,6 @@ pub async fn start_model(
     )
     .map_err(ServiceError::BadRequest)?;
 
-    // Gate-passed artifact allowlist (review #4). Enforced on every replica's
-    // resolved concrete runtime image so replica_specs[i].image_id cannot
-    // bypass the top-level allowlist check.
-    validate_pd_split_deployment_images(store, &deployment, spec.docker_image.as_deref()).await?;
-
     let mut deployment = deployment;
     deployment.compat_rule_ids = validate_compat_for_replica_specs(
         store,
@@ -355,29 +350,6 @@ pub async fn start_model(
 
     put_model_deployment(store, model_uid, &deployment).await?;
     Ok(deployment)
-}
-
-/// Validate that every replica of a `pd_split` deployment resolves to a
-/// concrete runtime image on `NEBULA_APPROVED_PD_IMAGES`. Reused by deployment
-/// admission (`start_model`) and by canary creation/promotion/rollback so
-/// image mutations cannot bypass the allowlist.
-pub async fn validate_pd_split_deployment_images(
-    store: &dyn MetaStore,
-    deployment: &ModelDeployment,
-    spec_docker_image: Option<&str>,
-) -> Result<(), ServiceError> {
-    if deployment.topology != Some(common::DeploymentTopology::PdSplit) {
-        return Ok(());
-    }
-    let approved = common::approved_pd_images_from_env();
-    let replica_count = deployment.replicas.max(1) as usize;
-    for idx in 0..replica_count {
-        let raw_image = common::effective_replica_image(deployment, spec_docker_image, idx);
-        let concrete_image = resolve_concrete_image_ref(store, raw_image).await?;
-        common::validate_pd_split_image(concrete_image.as_deref(), &approved)
-            .map_err(ServiceError::BadRequest)?;
-    }
-    Ok(())
 }
 
 pub async fn stop_model(
@@ -514,7 +486,7 @@ mod pd_split_tests {
             callback_url: None,
             topology,
             kv_sharing: kv.then(|| KvSharingSpec {
-                remote_url: "lm://store:6800".into(),
+                remote_url: "http://store:9000".into(),
                 serde: "naive".into(),
                 ..Default::default()
             }),
@@ -525,12 +497,6 @@ mod pd_split_tests {
     /// persisting it and letting the controller create unusable pods.
     #[tokio::test]
     async fn start_model_rejects_invalid_pd_split() {
-        // Gate-passed artifact allowlist (review #4) — the valid case needs
-        // the spec's image on it.
-        std::env::set_var(
-            "NEBULA_APPROVED_PD_IMAGES",
-            "nebula/vllm:0.23.0-lmcache0.5.5",
-        );
         let store = MemoryMetaStore::new();
         for uid in ["m1", "m2"] {
             store
@@ -577,7 +543,7 @@ mod pd_split_tests {
                 assert_eq!(dep.topology, Some(DeploymentTopology::PdSplit));
                 assert_eq!(
                     dep.kv_sharing.as_ref().unwrap().remote_url,
-                    "lm://store:6800"
+                    "http://store:9000"
                 );
             }
             Err(ServiceError::BadRequest(m)) => {
@@ -588,34 +554,6 @@ mod pd_split_tests {
             }
             Err(e) => panic!("unexpected error: {e:?}"),
         }
-
-        // An image off the allowlist is rejected even when structurally valid.
-        std::env::set_var("NEBULA_APPROVED_PD_IMAGES", "other/img:1");
-        let err = start_model(
-            &store,
-            "m1",
-            req(Some(DeploymentTopology::PdSplit), true, true),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&err, ServiceError::BadRequest(m) if m.contains("approved list")),
-            "{err:?}"
-        );
-        std::env::set_var(
-            "NEBULA_APPROVED_PD_IMAGES",
-            "nebula/vllm:0.23.0-lmcache0.5.5",
-        );
-
-        // Per-replica image override in replica_specs cannot bypass allowlist.
-        let mut r_override = req(Some(DeploymentTopology::PdSplit), true, true);
-        r_override.replica_specs.as_mut().unwrap()[1].image_id =
-            Some("unapproved/vllm:rogue".into());
-        let err = start_model(&store, "m1", r_override).await.unwrap_err();
-        assert!(
-            matches!(&err, ServiceError::BadRequest(m) if m.contains("approved list")),
-            "per-replica image override bypassed allowlist: {err:?}"
-        );
 
         // Spec-level TP>1 is rejected for pd_split.
         let mut spec_tp2 = spec_for("m3");

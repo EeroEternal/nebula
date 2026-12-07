@@ -486,29 +486,15 @@ async fn ensure_replica_running(
     // config changed; keep waiting while Pending (it is still starting).
     let need_create = !matches!(phase.as_str(), "Running" | "Pending") || config_changed;
 
-    // Enforce NEBULA_APPROVED_PD_IMAGES on the execution plane before deleting
-    // an existing pod for config adoption or creating a new pod, so an
-    // out-of-band image mutation cannot roll out an unapproved pd_split image.
-    if (config_changed || need_create)
-        && (dep.topology == Some(common::DeploymentTopology::PdSplit)
-            || role != common::ReplicaRole::Mixed)
-    {
-        let approved = common::approved_pd_images_from_env();
-        common::validate_pd_split_image(resolved_image.as_deref(), &approved)
-            .map_err(|e| anyhow::anyhow!(e))?;
-    }
-
-    // Readiness gate: `lmcache_controller` must accept connections before the engine
-    // starts, otherwise LMCache registers the worker but never reports its KV keys and
-    // `/lookup` answers cold for that engine's lifetime (sticky until restart).
-    // Skipping this tick lets the controller come up instead of baking in the bad state.
-    if let Ok(ctrl) = std::env::var("NEBULA_LMCACHE_CONTROLLER_URL") {
-        let wait_ms: u64 = std::env::var("NEBULA_LMCACHE_CONTROLLER_WAIT_MS")
+    // Readiness gate: wait for Nebula KV Cache Manager (`nebula serve kv`)
+    // when `kv_sharing` is configured on this deployment.
+    if let Some(ref kv) = dep.kv_sharing {
+        let wait_ms: u64 = std::env::var("NEBULA_KV_MANAGER_WAIT_MS")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(30_000);
-        if let Err(e) = common::wait_for_lmcache_controller(
-            Some(ctrl.as_str()),
+        if let Err(e) = common::wait_for_kv_manager(
+            Some(kv.remote_url.as_str()),
             std::time::Duration::from_millis(wait_ms),
         )
         .await
@@ -517,7 +503,7 @@ async fn ensure_replica_running(
                 model_uid = %model_uid,
                 replica_id,
                 error = %e,
-                "skipping pod creation until lmcache_controller is ready"
+                "skipping pod creation until Nebula KV manager is ready"
             );
             return Ok(());
         }
@@ -834,36 +820,16 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
             Some(std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string()));
     }
 
-    // pd_split (pool.md §pd_split v1.1): role-based LMCache injection via the
-    // shared helpers — identical to the node plane (one source of truth).
+    // Shared KV injection via Nebula's native Rust KV Cache Manager (`crates/kv`)
+    // — identical to the node plane (one source of truth across vllm/sglang/zstep).
     let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
     if let Some(kv) = kv_sharing {
-        if let Some(cfg) = common::kv_transfer_config(role) {
-            if let Some(arr) = args.as_array_mut() {
-                arr.push(json!("--kv-transfer-config"));
-                arr.push(json!(cfg));
-                arr.push(json!("--prefix-caching-hash-algo"));
-                arr.push(json!("sha256_cbor"));
-            }
+        if let Some(arr) = args.as_array_mut() {
+            arr.push(json!("--prefix-caching-hash-algo"));
+            arr.push(json!("sha256_cbor"));
         }
         kv_envs = common::kv_sharing_env(role, kv);
-        // Controller registration: makes the shared store's contents queryable
-        // (POST /lookup) — the pd_split warm signal source.
-        if let Ok(ctrl) = std::env::var("NEBULA_LMCACHE_CONTROLLER_URL") {
-            let ctrl_reply = std::env::var("NEBULA_LMCACHE_CONTROLLER_REPLY_URL")
-                .unwrap_or_else(|_| ctrl.clone());
-            let worker_port: u16 = std::env::var("NEBULA_LMCACHE_WORKER_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8001);
-            let instance_id = common::lmcache_instance_id(model_uid, replica_id);
-            kv_envs.extend(common::lmcache_controller_env(
-                &ctrl,
-                &ctrl_reply,
-                worker_port,
-                &instance_id,
-            ));
-        }
+        kv_envs.extend(common::nebula_kv_instance_env(model_uid, replica_id));
     }
 
     let mut container = json!({
@@ -991,7 +957,7 @@ mod tests {
     #[test]
     fn config_fingerprint_tracks_launch_config() {
         let kv = KvSharingSpec {
-            remote_url: "lm://a:1".into(),
+            remote_url: "http://a:9000".into(),
             serde: "naive".into(),
             ..Default::default()
         };
@@ -1036,7 +1002,7 @@ mod tests {
         );
         // store address change
         let kv2 = KvSharingSpec {
-            remote_url: "lm://b:2".into(),
+            remote_url: "http://b:9000".into(),
             serde: "naive".into(),
             ..Default::default()
         };

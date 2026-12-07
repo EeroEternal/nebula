@@ -17,13 +17,10 @@ set -euo pipefail
 BIN_DIR="${BIN_DIR:-$HOME/nebula-src/target/release}"
 LOG_DIR="${LOG_DIR:-$HOME/nebula-stack-logs}"
 ETCD_CONTAINER="${ETCD_CONTAINER:-nebula-etcd}"
-# pd_split shared-KV components (optional; only needed for topology=pd_split)
-LMCACHE_IMAGE="${LMCACHE_IMAGE:-}"            # e.g. nebula/vllm:0.23.0-lmcache0.5.5
-export NEBULA_APPROVED_PD_IMAGES="${NEBULA_APPROVED_PD_IMAGES-${LMCACHE_IMAGE}}"
-LMCACHE_SERVER_CONTAINER="${LMCACHE_SERVER_CONTAINER:-nebula-lmcache}"
-LMCACHE_CTRL_CONTAINER="${LMCACHE_CTRL_CONTAINER:-nebula-lmcache-ctrl}"
-LMCACHE_REMOTE_PORT="${LMCACHE_REMOTE_PORT:-6800}"
-LMCACHE_CTRL_PORT="${LMCACHE_CTRL_PORT:-9000}"
+# Native Rust Nebula KV Cache Manager (optional; used for shared-KV prefix dedup & pd_split)
+NEBULA_KV_ENABLED="${NEBULA_KV_ENABLED:-0}"
+NEBULA_KV_PORT="${NEBULA_KV_PORT:-9000}"
+export NEBULA_KV_MANAGER_URL="${NEBULA_KV_MANAGER_URL:-http://127.0.0.1:${NEBULA_KV_PORT}}"
 KV_HASH_SEED="${NEBULA_KV_HASH_SEED:-42}"
 ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:12379}"   # host -> etcd (docker -p 12379:2379)
 ETCDCTL_ENDPOINT="${ETCDCTL_ENDPOINT:-127.0.0.1:2379}"     # inside the etcd container
@@ -103,9 +100,8 @@ start_procs() {
 cmd_status() {
   echo "--- etcd container ---"
   docker ps -a --filter "name=^/${ETCD_CONTAINER}$" --format '{{.Names}}  {{.Status}}' 2>/dev/null || true
-  echo "--- lmcache (pd_split) ---"
-  docker ps -a --filter "name=^/${LMCACHE_SERVER_CONTAINER}$" --filter "name=^/${LMCACHE_CTRL_CONTAINER}$" \
-    --format '{{.Names}}  {{.Status}}' 2>/dev/null || true
+  echo "--- nebula-kv ---"
+  pgrep -af "nebula serve kv" || echo "(not running)"
   echo "--- control plane ---"
   pgrep -af "$BIN_DIR/nebula-" || echo "(none)"
   echo "--- pods ($K8S_NAMESPACE) ---"
@@ -122,60 +118,36 @@ cmd_status() {
   fi
 }
 
-# pd_split shared-KV components. Neither is required for replicated
-# deployments: skip silently unless LMCACHE_IMAGE is set.
-ensure_lmcache_up() {
-  if [ -z "$LMCACHE_IMAGE" ]; then
-    log "LMCACHE_IMAGE unset — skipping lmcache_server / lmcache_controller (replicated topologies only)"
+# Native Rust Nebula KV Cache Manager (`nebula serve kv`).
+# Enabled when NEBULA_KV_ENABLED=1.
+ensure_kv_up() {
+  if [ "$NEBULA_KV_ENABLED" != "1" ]; then
+    log "NEBULA_KV_ENABLED!=1 — skipping nebula serve kv"
     return 0
   fi
-  for spec in "$LMCACHE_SERVER_CONTAINER:lmcache_server:$LMCACHE_REMOTE_PORT" \
-              "$LMCACHE_CTRL_CONTAINER:lmcache_controller:$LMCACHE_CTRL_PORT"; do
-    name="${spec%%:*}"; rest="${spec#*:}"; cmd="${rest%%:*}"; port="${rest##*:}"
-    if docker ps --format '{{.Names}}' | grep -qx "$name"; then
-      log "$name already running"
-      continue
-    fi
-    log "starting $name ($cmd, port $port)"
-    docker rm -f "$name" >/dev/null 2>&1 || true
-    if [ "$cmd" = "lmcache_server" ]; then
-      docker run -d --name "$name" --network host -e PYTHONHASHSEED="$KV_HASH_SEED" \
-        --entrypoint lmcache_server "$LMCACHE_IMAGE" 0.0.0.0 "$port" cpu >/dev/null
-    else
-      # The controller must share the engines' hash seed (block-hash domain).
-      docker run -d --name "$name" --network host -e PYTHONHASHSEED="$KV_HASH_SEED" \
-        --entrypoint lmcache_controller "$LMCACHE_IMAGE" \
-        --host 0.0.0.0 --port "$port" --monitor-port "$((port + 1))" >/dev/null
-    fi
-  done
-
-  # Deployment ordering constraint (pool.md §pd_split): engines crash-loop if
-  # lmcache_controller is unreachable at boot, and restart if lmcache_server is
-  # not yet listening. Wait for both to report ready before starting controller.
-  local i srv_ok=0 ctrl_ok=0
+  if pgrep -f "nebula serve kv" >/dev/null 2>&1; then
+    log "nebula serve kv already running"
+    return 0
+  fi
+  mkdir -p "$LOG_DIR"
+  log "starting nebula serve kv on :$NEBULA_KV_PORT"
+  nohup "$BIN_DIR/nebula" serve kv --listen "0.0.0.0:${NEBULA_KV_PORT}" \
+    >"$LOG_DIR/nebula-kv.log" 2>&1 &
+  local i
   for i in $(seq 1 30); do
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$LMCACHE_SERVER_CONTAINER" && \
-       (docker logs "$LMCACHE_SERVER_CONTAINER" 2>&1 | grep -q "Server started" || \
-        bash -c "</dev/tcp/127.0.0.1/$LMCACHE_REMOTE_PORT" >/dev/null 2>&1); then
-      srv_ok=1
-    fi
-    if curl -sf --max-time 2 -X POST "http://127.0.0.1:${LMCACHE_CTRL_PORT}/lookup" \
-         -H 'Content-Type: application/json' -d '{"tokens":[1]}' >/dev/null 2>&1; then
-      ctrl_ok=1
-    fi
-    if [ "$srv_ok" = "1" ] && [ "$ctrl_ok" = "1" ]; then
-      log "lmcache_server (:$LMCACHE_REMOTE_PORT) and lmcache_controller (:$LMCACHE_CTRL_PORT) ready"
+    if curl -sf --max-time 2 "http://127.0.0.1:${NEBULA_KV_PORT}/healthz" >/dev/null 2>&1; then
+      log "nebula serve kv (:$NEBULA_KV_PORT) ready"
       return 0
     fi
     sleep 1
   done
-  log "ERROR: lmcache components did not become ready within 30s (srv_ok=$srv_ok ctrl_ok=$ctrl_ok)"
+  log "ERROR: nebula serve kv did not become ready within 30s"
   return 1
 }
 
 cmd_start() {
   ensure_etcd_up
-  ensure_lmcache_up
+  ensure_kv_up
   start_procs
   local existing=""
   existing="$(etcdctl_ get "/deployments/$MODEL_UID" --print-value-only 2>/dev/null || true)"
@@ -191,7 +163,7 @@ cmd_start() {
 
 # Rolling control-plane binary restart: restarts each binary one at a time,
 # waiting for the old process to release its listening port before starting the
-# new binary, while keeping etcd, /deployments/$MODEL_UID, lmcache containers,
+# new binary, while keeping etcd, /deployments/$MODEL_UID, nebula-kv,
 # and running engine Pods untouched.
 cmd_restart_control_plane() {
   ensure_etcd_up
@@ -237,13 +209,11 @@ cmd_stop() {
     kubectl delete pod -n "$K8S_NAMESPACE" "$MODEL_POD" --ignore-not-found --wait=false >/dev/null 2>&1 || true
     kubectl delete pod -n "$K8S_NAMESPACE" -l "nebula.model_uid=$MODEL_UID" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   fi
-  # 2b) stop pd_split shared-KV components (KV is a cache; loss is expected)
-  for name in "$LMCACHE_CTRL_CONTAINER" "$LMCACHE_SERVER_CONTAINER"; do
-    if docker ps --format '{{.Names}}' | grep -qx "$name"; then
-      log "stopping $name"
-      docker rm -f "$name" >/dev/null 2>&1 || true
-    fi
-  done
+  # 2b) stop nebula serve kv if running
+  if pgrep -f "nebula serve kv" >/dev/null 2>&1; then
+    log "stopping nebula serve kv"
+    pkill -f "nebula serve kv" || true
+  fi
 
   # 3) stop the control plane
   local p

@@ -303,52 +303,31 @@ impl Engine for VllmEngine {
                 .map(|_| std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string()))
         });
 
-        // pd_split (pool.md §pd_split v1.1): role-based LMCache injection.
+        // Shared KV orchestration via Nebula's native Rust KV Cache Manager (`crates/kv`).
         // Same helpers as the k8s-controller — one source of truth. The seed
         // must match the router's (NEBULA_KV_HASH_SEED) even when kv-events
-        // is not configured, so the two sides share one block-hash domain.
+        // is not configured, so all replicas share one block-hash domain.
         let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
         if let Some(kv) = ctx.kv_sharing.as_ref() {
-            if let Some(cfg) = common::kv_transfer_config(ctx.role) {
-                vllm_args.push("--kv-transfer-config".into());
-                vllm_args.push(cfg);
-                vllm_args.push("--prefix-caching-hash-algo".into());
-                vllm_args.push("sha256_cbor".into());
-            }
+            vllm_args.push("--prefix-caching-hash-algo".into());
+            vllm_args.push("sha256_cbor".into());
+
+            let wait_ms: u64 = std::env::var("NEBULA_KV_MANAGER_WAIT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60_000);
+            common::wait_for_kv_manager(
+                Some(kv.remote_url.as_str()),
+                std::time::Duration::from_millis(wait_ms),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+
             kv_envs = common::kv_sharing_env(ctx.role, kv);
-            // Controller registration: makes the shared store's contents queryable
-            // (POST /lookup) — the pd_split warm signal source.
-            // Readiness gate: an engine that starts before lmcache_controller registers
-            // but never reports KV keys, and that is sticky for the engine's lifetime
-            // (pd_split silently degrades to a single Prefill replica). Better to fail the
-            // launch and let the scheduler retry.
-            if let Ok(ctrl) = std::env::var("NEBULA_LMCACHE_CONTROLLER_URL") {
-                let wait_ms: u64 = std::env::var("NEBULA_LMCACHE_CONTROLLER_WAIT_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(60_000);
-                common::wait_for_lmcache_controller(
-                    Some(ctrl.as_str()),
-                    std::time::Duration::from_millis(wait_ms),
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-            }
-            if let Ok(ctrl) = std::env::var("NEBULA_LMCACHE_CONTROLLER_URL") {
-                let ctrl_reply = std::env::var("NEBULA_LMCACHE_CONTROLLER_REPLY_URL")
-                    .unwrap_or_else(|_| ctrl.clone());
-                let worker_port: u16 = std::env::var("NEBULA_LMCACHE_WORKER_PORT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(8001);
-                let instance_id = common::lmcache_instance_id(&ctx.model_uid, ctx.replica_id);
-                kv_envs.extend(common::lmcache_controller_env(
-                    &ctrl,
-                    &ctrl_reply,
-                    worker_port,
-                    &instance_id,
-                ));
-            }
+            kv_envs.extend(common::nebula_kv_instance_env(
+                &ctx.model_uid,
+                ctx.replica_id,
+            ));
         }
 
         let mut cmd;

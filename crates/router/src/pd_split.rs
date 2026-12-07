@@ -55,29 +55,34 @@ pub(crate) fn warm_cache_key(model_uid: &str, token_ids: &[u32]) -> (String, [u8
 }
 
 impl Router {
-    /// Ask the LMCache controller whether the shared store holds this
+    /// Ask the Nebula KV manager whether the shared store holds this
     /// prompt's prefix ("warm" signal for pd_split stage routing).
     ///
-    /// `NEBULA_PD_SPLIT_LOOKUP_URL` points at `lmcache_controller`'s
-    /// `/lookup` (e.g. http://127.0.0.1:9000/lookup). Short prompts below
-    /// `NEBULA_PD_BYPASS_TOKENS` (default 256, aligned with LMCache's 256-token
-    /// chunk size) short-circuit immediately without an HTTP round-trip.
-    /// Results are cached per (model, sha256(token_ids)) for a short TTL and
-    /// bounded by `PD_WARM_CACHE_MAX_ENTRIES`; any error degrades to "cold" so
-    /// routing never blocks on the controller.
+    /// Uses `NEBULA_PD_SPLIT_LOOKUP_URL` if set, otherwise `{NEBULA_KV_MANAGER_URL}/v1/kv/lookup`.
+    /// Short prompts below `NEBULA_PD_BYPASS_TOKENS` (default 256) short-circuit immediately.
     pub async fn controller_warm(&self, model_uid: &str, token_ids: &[u32]) -> bool {
         self.controller_warm_tokens(model_uid, token_ids).await > 0
     }
 
-    /// Ask the LMCache controller how many prefix tokens of `token_ids` are
+    /// Ask the Nebula KV manager how many prefix tokens of `token_ids` are
     /// cached for `model_uid`'s instances (`{model_uid}-*`).
     pub async fn controller_warm_tokens(&self, model_uid: &str, token_ids: &[u32]) -> u64 {
         let bypass_tokens = self.pd_bypass_tokens;
         if token_ids.is_empty() || (bypass_tokens > 0 && token_ids.len() < bypass_tokens) {
             return 0;
         }
-        let Ok(url) = std::env::var("NEBULA_PD_SPLIT_LOOKUP_URL") else {
-            return 0;
+        let url = match std::env::var("NEBULA_PD_SPLIT_LOOKUP_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+        {
+            Some(u) => u,
+            None => match std::env::var("NEBULA_KV_MANAGER_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+            {
+                Some(base) => format!("{}/v1/kv/lookup", base.trim().trim_end_matches('/')),
+                None => return 0,
+            },
         };
         // TokenSpeed `scheduler.md` §1 (`prefix_replay_tokens >= 1`): at least the
         // final prompt token must always be recomputed to produce logits for the
@@ -97,12 +102,9 @@ impl Router {
             }
         }
         let fallback_inst = std::env::var("NEBULA_PD_SPLIT_INSTANCE_ID").ok();
-        let instance_id = fallback_inst
-            .clone()
-            .unwrap_or_else(|| "lmcache_default_instance".to_string());
         let body = serde_json::json!({
+            "model_uid": model_uid,
             "tokens": token_ids,
-            "instance_id": instance_id,
         });
         let matched = match self
             .http_client
@@ -115,7 +117,7 @@ impl Router {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<serde_json::Value>().await {
                     Ok(v) => {
-                        lookup_matched_tokens_for_router(&v, model_uid, Some(instance_id.as_str()))
+                        lookup_matched_tokens_for_router(&v, model_uid, fallback_inst.as_deref())
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "pd_split lookup response unparseable; treating as cold");
@@ -154,7 +156,7 @@ impl Router {
                 tracing::warn!(
                     model_uid = %model_uid,
                     lookups,
-                    "every LMCache controller lookup has been cold; pd_split is running as a single-Prefill pool (check that lmcache_controller was ready before the engines started)"
+                    "every Nebula KV manager lookup has been cold; pd_split is running as a single-Prefill pool (check that `nebula serve kv` is running and engines are connected)"
                 );
             }
             self.note_stage_stats_missing("warm_signal_cold");

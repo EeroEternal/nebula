@@ -353,7 +353,7 @@ mod tests {
         // does not exist.
         let mut d = dep("m1", 2);
         d.kv_sharing = Some(crate::model_deployment::KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(64),
             ..Default::default()
@@ -386,7 +386,7 @@ mod tests {
         let mut d = dep("m1", 2);
         d.topology = Some(DeploymentTopology::PdSplit);
         d.kv_sharing = Some(crate::model_deployment::KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             ..Default::default()
@@ -434,7 +434,7 @@ mod tests {
         let mut d = dep("m1", 1);
         d.topology = Some(DeploymentTopology::PdSplit);
         d.kv_sharing = Some(crate::model_deployment::KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             pin_budget_gb: Some(6),
@@ -462,7 +462,7 @@ mod tests {
         // A reserve that leaves most of the tier alone is not an alarm: pins are a normal
         // part of pd_split, only a squeezed working set is worth surfacing.
         d.kv_sharing = Some(crate::model_deployment::KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             pin_budget_gb: Some(1),

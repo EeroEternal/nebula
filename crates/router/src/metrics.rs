@@ -402,7 +402,7 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
     );
     let (pd_lookup, pd_lookup_warm) = st.router.pd_lookup_stats();
     body.push_str(
-        "# HELP nebula_router_pd_lookup_total pd_split LMCache controller warm lookups.\n\
+        "# HELP nebula_router_pd_lookup_total pd_split Nebula KV manager warm lookups.\n\
          # TYPE nebula_router_pd_lookup_total counter\n",
     );
     body.push_str(&format!("nebula_router_pd_lookup_total {pd_lookup}\n"));
@@ -455,7 +455,7 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
     ));
     let (pin_ok, pin_failed, pin_skipped, pin_tokens) = st.router.tool_pause_pin_stats();
     body.push_str(&format!(
-        "# HELP nebula_router_tool_pause_pin_total Tool-Pause L1 pins issued to lmcache_controller /pin (result=ok|failed|skipped).\n\
+        "# HELP nebula_router_tool_pause_pin_total Tool-Pause L1 pins issued to Nebula KV manager /v1/kv/pin (result=ok|failed|skipped).\n\
          # TYPE nebula_router_tool_pause_pin_total counter\n\
          nebula_router_tool_pause_pin_total{{result=\"ok\"}} {pin_ok}\n\
          nebula_router_tool_pause_pin_total{{result=\"failed\"}} {pin_failed}\n\

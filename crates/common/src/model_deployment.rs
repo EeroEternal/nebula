@@ -33,23 +33,21 @@ pub enum DeploymentTopology {
     PdSplit,
 }
 
-/// Shared-KV orchestration params for pd_split (pool.md §pd_split v1.1).
-/// All values are the rig-verified defaults from engines.md §7.4.
+/// Shared-KV orchestration params for replicated prefix sharing (e.g. multi-replica
+/// `zstep`/`vllm`/`sglang`) and `pd_split` topologies, backed by Nebula's native
+/// Rust KV Cache Manager (`crates/kv`, `nebula serve kv`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KvSharingSpec {
-    /// lm:// address of the lmcache_server (TCP, hardware-neutral).
+    /// HTTP(S) base URL of the Nebula KV Cache Manager (`http://host:9000`).
     pub remote_url: String,
-    /// v1 fixed "naive" (other values rejected until verified).
+    /// Wire encoding format (default `"naive"`).
     #[serde(default = "default_kv_serde")]
     pub serde: String,
 
-    /// **L1 tier**: host DRAM offload size in GB.
+    /// **L1 tier**: host DRAM cache size in GB.
     ///
-    /// `None` keeps the engine default (LMCache 0.5.5: 5 GB per replica). It used to be
-    /// hardcoded at 5 GB for every `pd_split` replica with nothing declaring or reporting
-    /// it, so a node running N replicas silently reserved N x 5 GB of host memory
-    /// (Batch 6.1 / `docs/dev/kv-governance.md`). Set it to make the reservation
-    /// explicit and visible in the capacity snapshot.
+    /// `None` keeps the default (5 GB). Explicit `Some(0)` disables L1 DRAM
+    /// (requires an L2 NVMe tier).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_cpu_size_gb: Option<u32>,
 
@@ -57,48 +55,32 @@ pub struct KvSharingSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_disk_path: Option<String>,
 
-    /// L2 tier size in GB (LMCache requires a size alongside the path).
+    /// L2 tier size in GB (required when `local_disk_path` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_disk_size_gb: Option<u32>,
 
-    /// Lease TTL in seconds for `lmcache_controller` `POST /pin` (Tool-Pause spine pins).
+    /// Lease TTL in seconds for Nebula KV Manager `POST /v1/kv/pin` (Tool-Pause spine pins).
     ///
-    /// `None` keeps LMCache's own default ([`DEFAULT_PIN_TIMEOUT_SEC`], 300 s). LMCache has
-    /// **no unpin API**: a pin is released only by this timeout (checked every
-    /// `pin_check_interval_sec`, 30 s) or by an engine restart, so the TTL *is* the pin
-    /// policy. Declaring it keeps the lease explicit instead of inherited, and raising it is
-    /// the only way to protect a pause longer than the default (measured: a pin survives
-    /// L1 LRU pressure until the lease expires; `docs/dev/kv-governance.md` §4.3).
+    /// `None` uses [`DEFAULT_PIN_TIMEOUT_SEC`] (300 s). Pins can also be released early
+    /// via `POST /v1/kv/unpin`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_timeout_sec: Option<u32>,
 
-    /// Host DRAM that must stay **pinnable for Tool-Pause spines, inside** the declared L1
-    /// tier (not additional memory).
-    ///
-    /// Pinned objects cannot be evicted, so they are taken out of the tier's working set:
-    /// the effective cache is `local_cpu_size_gb - pin_budget_gb`. One pinned session costs
-    /// `pin_tokens x KV bytes/token`, and KV bytes/token is model-specific
-    /// (`2 x layers x kv_heads x head_dim x dtype_bytes / TP`; 112 KiB/token for a 0.6B fp16
-    /// model, several hundred KiB for a 70B one), which is why this is declared per
-    /// deployment instead of derived from a global constant. Unset = no reserve declared,
-    /// and the capacity snapshot stays silent about pin pressure.
+    /// Host DRAM reserved for Tool-Pause pinned prefixes, inside the declared L1 tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_budget_gb: Option<u32>,
 }
 
-/// LMCache's default `pin_timeout_sec`. The PinMonitor force-unpins past it.
+/// Default `pin_timeout_sec` for Nebula KV pin leases.
 pub const DEFAULT_PIN_TIMEOUT_SEC: u32 = 300;
-/// Accepted `pin_timeout_sec` range: below the 30 s PinMonitor check interval a pin would
-/// be released faster than it can be observed, above 1800 s it outlives any agent pause.
+/// Accepted `pin_timeout_sec` range (30 s ..= 1800 s).
 pub const PIN_TIMEOUT_SEC_RANGE: std::ops::RangeInclusive<u32> = 30..=1800;
 
-/// LMCache chunk size that KV objects are keyed and pinned by (0.5.5 default; the upgrade
-/// gate asserts it stays 256). A prefix shorter than one chunk has no addressable KV
-/// object, so it can never be pinned.
-pub const LMCACHE_CHUNK_TOKENS: usize = 256;
+/// Canonical KV chunk alignment in tokens used for prefix hashing, lookup, and pinning.
+pub const KV_CHUNK_TOKENS: usize = 256;
 
-/// L1 tier `location` name used by `POST /pin` and `POST /clear`.
-pub const LMCACHE_DEFAULT_KV_LOCATION: &str = "LocalCPUBackend";
+/// Default L1 tier name used by `POST /v1/kv/pin` and `POST /v1/kv/clear`.
+pub const DEFAULT_KV_TIER: &str = "L1Dram";
 
 fn default_kv_serde() -> String {
     "naive".to_string()
@@ -227,62 +209,74 @@ pub fn validate_replica_specs(replicas: u32, specs: &[ReplicaPlacementSpec]) -> 
     Ok(())
 }
 
-/// LMCache environment variables for a pd_split replica role.
+/// Nebula KV Cache Manager environment variables for a replica (works across
+/// `vllm`, `sglang`, and `zstep` for both `Mixed` replicated prefix sharing/dedup
+/// and `Prefill`/`Decode` `pd_split` roles).
 ///
-/// Single source of truth for BOTH execution planes (k8s-controller pod env
-/// and node engine launch env) — engines.md §7.4 rig-verified values.
-/// `Mixed` returns empty (replicated deployments unchanged).
+/// Single source of truth for BOTH execution planes (`k8s-controller` pod env
+/// and `node` engine launch env).
 pub fn kv_sharing_env(role: ReplicaRole, kv: &KvSharingSpec) -> Vec<(&'static str, String)> {
-    // L1 (host DRAM): declared size wins; undeclared keeps the historical 5 GB so
-    // existing deployments do not change behaviour when they upgrade.
-    // Explicit `Some(0)` disables host DRAM L1 (NVMe-backed L2-only offload).
-    let mut env = vec![("LMCACHE_USE_EXPERIMENTAL", "True".to_string())];
+    let mut env = vec![
+        ("NEBULA_KV_MANAGER_URL", kv.remote_url.clone()),
+        ("NEBULA_KV_SERDE", kv.serde.clone()),
+        ("NEBULA_KV_CHUNK_TOKENS", KV_CHUNK_TOKENS.to_string()),
+    ];
     match kv.local_cpu_size_gb {
         Some(0) => {
-            env.push(("LMCACHE_LOCAL_CPU", "False".to_string()));
+            env.push(("NEBULA_KV_L1_ENABLED", "false".to_string()));
         }
         other => {
             let local_cpu_size = other.unwrap_or(5);
-            env.push(("LMCACHE_LOCAL_CPU", "True".to_string()));
-            env.push(("LMCACHE_MAX_LOCAL_CPU_SIZE", local_cpu_size.to_string()));
+            env.push(("NEBULA_KV_L1_ENABLED", "true".to_string()));
+            env.push(("NEBULA_KV_L1_MAX_GB", local_cpu_size.to_string()));
         }
     }
-    env.push(("LMCACHE_REMOTE_URL", kv.remote_url.clone()));
-    env.push(("LMCACHE_REMOTE_SERDE", kv.serde.clone()));
-    // Pin lease TTL for Tool-Pause spine pins (no unpin API exists; the TTL is the policy).
     if let Some(sec) = kv.pin_timeout_sec {
-        env.push(("LMCACHE_PIN_TIMEOUT_SEC", sec.to_string()));
+        env.push(("NEBULA_KV_PIN_TIMEOUT_SEC", sec.to_string()));
     }
-    // L2 (local NVMe): off unless a path is declared.
     if let Some(path) = kv
         .local_disk_path
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        env.push(("LMCACHE_LOCAL_DISK", path.to_string()));
+        env.push(("NEBULA_KV_L2_DISK_PATH", path.to_string()));
         env.push((
-            "LMCACHE_MAX_LOCAL_DISK_SIZE",
+            "NEBULA_KV_L2_MAX_GB",
             kv.local_disk_size_gb.unwrap_or(0).to_string(),
         ));
     }
     match role {
-        ReplicaRole::Prefill => env.push(("LMCACHE_SAVE_UNFULL_CHUNK", "True".to_string())),
-        ReplicaRole::Decode => {
-            env.push(("LMCACHE_RETRIEVE_LOCATIONS", "RemoteBackend".to_string()))
+        ReplicaRole::Prefill => {
+            env.push(("NEBULA_KV_ROLE", "prefill".to_string()));
+            env.push(("NEBULA_KV_SHARE_MODE", "pd_split".to_string()));
         }
-        ReplicaRole::Mixed => return Vec::new(),
+        ReplicaRole::Decode => {
+            env.push(("NEBULA_KV_ROLE", "decode".to_string()));
+            env.push(("NEBULA_KV_SHARE_MODE", "pd_split".to_string()));
+        }
+        ReplicaRole::Mixed => {
+            env.push(("NEBULA_KV_ROLE", "mixed".to_string()));
+            env.push(("NEBULA_KV_SHARE_MODE", "shared".to_string()));
+        }
     }
     env
 }
 
-/// The LMCache instance id a replica registers with (`{model_uid}-{replica_id}`).
-///
-/// Both execution planes inject this into `LMCACHE_LMCACHE_INSTANCE_ID`, and the control
-/// plane must address the *same* string when it calls `POST /pin` / `POST /clear` - one
-/// helper so the two sides cannot drift (a mismatch made every pin/clear miss its worker).
-pub fn lmcache_instance_id(model_uid: &str, replica_id: u32) -> String {
+/// The Nebula KV instance id a replica registers with (`{model_uid}-{replica_id}`).
+pub fn kv_instance_id(model_uid: &str, replica_id: u32) -> String {
     format!("{model_uid}-{replica_id}")
+}
+
+/// Per-replica identity env vars injected alongside [`kv_sharing_env`].
+pub fn nebula_kv_instance_env(model_uid: &str, replica_id: u32) -> Vec<(&'static str, String)> {
+    vec![
+        ("NEBULA_KV_MODEL_UID", model_uid.to_string()),
+        (
+            "NEBULA_KV_INSTANCE_ID",
+            kv_instance_id(model_uid, replica_id),
+        ),
+    ]
 }
 
 /// Deepest `["<Backend>", n]` entry belonging to `model_uid`'s instances in a
@@ -336,37 +330,7 @@ pub fn max_matched_tokens(v: &serde_json::Value) -> Option<u64> {
     scan(v)
 }
 
-/// LMCache controller registration env for a pd_split replica.
-///
-/// The controller (`lmcache_controller`, ports 9000/9001) answers the
-/// authoritative "is this prefix in the shared store" question via
-/// `POST /lookup {"tokens": [...]}` — the warm signal for pd_split stage
-/// routing (LMCache disables vLLM's kv-events once its connector is active,
-/// so the P1c event index cannot serve that role; rig finding 2026-10-12).
-///
-/// `controller_url` is the monitor endpoint the engine reports to
-/// (host:9001); `instance_id` must be unique per replica.
-pub fn lmcache_controller_env(
-    pull_url: &str,
-    reply_url: &str,
-    worker_port: u16,
-    instance_id: &str,
-) -> Vec<(&'static str, String)> {
-    // LMCache validates all four when enable_controller=True
-    // (config.py::_validate_config); a missing reply URL crash-loops the
-    // engine at startup (rig, 2026-10-13).
-    vec![
-        ("LMCACHE_ENABLE_CONTROLLER", "True".to_string()),
-        ("LMCACHE_CONTROLLER_PULL_URL", pull_url.to_string()),
-        ("LMCACHE_CONTROLLER_REPLY_URL", reply_url.to_string()),
-        ("LMCACHE_LMCACHE_WORKER_PORTS", worker_port.to_string()),
-        ("LMCACHE_LMCACHE_INSTANCE_ID", instance_id.to_string()),
-    ]
-}
-
-/// Extract `host:port` from a controller URL (`http://h:9000`, `h:9001/`, `h:9000`).
-///
-/// The readiness gate below needs a socket address; the env var is documented as a URL.
+/// Extract `host:port` from a Nebula KV Manager URL (`http://h:9000`, `h:9000/`, `h:9000`).
 pub fn controller_addr(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let without_scheme = trimmed
@@ -380,24 +344,17 @@ pub fn controller_addr(raw: &str) -> Option<String> {
     Some(host_port.to_string())
 }
 
-/// Wait until `lmcache_controller` accepts a TCP connection, or `timeout` elapses.
-///
-/// Bring-up order matters and the failure is **sticky**: an engine that starts before the
-/// controller registers but never reports its KV keys, so `/lookup` answers cold for that
-/// engine's lifetime (measured, see `docs/dev/benefit-verification.md`
-/// §"暖信号启动顺序"). Waiting here turns that silent degradation into a retryable
-/// launch failure.
-///
-/// Returns `Ok(())` immediately when no controller URL is configured.
-pub async fn wait_for_lmcache_controller(
-    controller_url: Option<&str>,
+/// Wait until the Nebula KV Manager (`nebula serve kv`) accepts a TCP connection,
+/// or `timeout` elapses. Returns `Ok(())` immediately when `manager_url` is `None`.
+pub async fn wait_for_kv_manager(
+    manager_url: Option<&str>,
     timeout: std::time::Duration,
 ) -> Result<(), String> {
-    let Some(url) = controller_url.map(str::trim).filter(|u| !u.is_empty()) else {
+    let Some(url) = manager_url.map(str::trim).filter(|u| !u.is_empty()) else {
         return Ok(());
     };
     let Some(addr) = controller_addr(url) else {
-        return Err(format!("unparseable NEBULA_LMCACHE_CONTROLLER_URL: {url}"));
+        return Err(format!("unparseable NEBULA_KV_MANAGER_URL: {url}"));
     };
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -406,84 +363,12 @@ pub async fn wait_for_lmcache_controller(
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "lmcache_controller not reachable at {addr} after {}s; starting an engine now would register but never report KV keys (pd_split would silently run as single-Prefill)",
+                "nebula kv manager not reachable at {addr} after {}s",
                 timeout.as_secs()
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-}
-
-/// `--kv-transfer-config` JSON for a pd_split replica role.
-///
-/// prefill → `kv_producer` (prefills and stores to the shared KV);
-/// decode → `kv_both` (retrieves, self-prefills on miss — correctness
-/// fallback verified on the rig). `Mixed` returns None.
-pub fn kv_transfer_config(role: ReplicaRole) -> Option<String> {
-    let (kv_role, rpc_port) = match role {
-        ReplicaRole::Prefill => ("kv_producer", "producer1"),
-        ReplicaRole::Decode => ("kv_both", "consumer1"),
-        ReplicaRole::Mixed => return None,
-    };
-    Some(
-        serde_json::json!({
-            "kv_connector": "LMCacheConnectorV1",
-            "kv_role": kv_role,
-            "kv_connector_extra_config": {
-                "discard_partial_chunks": false,
-                "lmcache_rpc_port": rpc_port,
-            }
-        })
-        .to_string(),
-    )
-}
-
-/// Approved pd_split engine images (review #4: a deployment must reference an
-/// artifact that actually passed the LMCache gate — the gate's pip-install
-/// environment is not the shipped image, and `:latest`-style floating tags
-/// drift silently).
-///
-/// `NEBULA_APPROVED_PD_IMAGES` lists the gate-passed refs (comma-separated,
-/// e.g. `nebula/vllm:0.23.0-lmcache0.5.5` or a digest-pinned
-/// `registry/img@sha256:...`). pd_split is rejected unless the deployment's
-/// image is on the list, so unverified combinations stay out.
-pub fn validate_pd_split_image(
-    docker_image: Option<&str>,
-    approved: &[String],
-) -> Result<(), String> {
-    let Some(image) = docker_image else {
-        return Err(
-            "pd_split requires an explicit engine image (spec.docker_image) from the \
-             gate-passed allowlist"
-                .to_string(),
-        );
-    };
-    if approved.is_empty() {
-        return Err(
-            "pd_split is disabled: NEBULA_APPROVED_PD_IMAGES is empty (run \
-             scripts/check_lmcache_compat.sh --full on the artifact, then list it)"
-                .to_string(),
-        );
-    }
-    if !approved.iter().any(|a| a == image) {
-        return Err(format!(
-            "pd_split image '{image}' is not on the approved list (NEBULA_APPROVED_PD_IMAGES: {})",
-            approved.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-/// Read the comma-separated `NEBULA_APPROVED_PD_IMAGES` allowlist from the process environment.
-pub fn approved_pd_images_from_env() -> Vec<String> {
-    std::env::var("NEBULA_APPROVED_PD_IMAGES")
-        .map(|v| {
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Merge two ModelConfig values. `overrides` fields win when present.
@@ -598,19 +483,83 @@ pub fn hardware_family_of_platform(platform: &str) -> String {
         .to_string()
 }
 
-/// Shared validation for pd_split deployments (pool.md §pd_split v1.1).
-/// Called from BFF create/update AND CLI deploy — not BFF-only (assessment #4).
+/// Validate a [`KvSharingSpec`] (used for both `Replicated` shared-prefix
+/// deployments such as multi-replica `zstep` and `PdSplit` deployments).
+pub fn validate_kv_sharing_spec(kv: &KvSharingSpec) -> Result<(), String> {
+    let url = kv.remote_url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(format!(
+            "kv_sharing.remote_url must start with http:// or https:// (pointing to `nebula serve kv`, got '{}')",
+            kv.remote_url
+        ));
+    }
+    if kv.serde != "naive" {
+        return Err(format!(
+            "kv_sharing.serde must be 'naive' (got '{}')",
+            kv.serde
+        ));
+    }
+    let has_disk_tier = kv
+        .local_disk_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty())
+        && kv.local_disk_size_gb.unwrap_or(0) > 0;
+    if let Some(gb) = kv.local_cpu_size_gb {
+        if gb == 0 && !has_disk_tier {
+            return Err(
+                "kv_sharing.local_cpu_size_gb must be > 0 unless an L2 NVMe tier (local_disk_path + local_disk_size_gb > 0) is declared"
+                    .into(),
+            );
+        }
+    }
+    if let Some(sec) = kv.pin_timeout_sec {
+        if !PIN_TIMEOUT_SEC_RANGE.contains(&sec) {
+            return Err(format!(
+                "kv_sharing.pin_timeout_sec must be within {}..={} (got {sec})",
+                PIN_TIMEOUT_SEC_RANGE.start(),
+                PIN_TIMEOUT_SEC_RANGE.end()
+            ));
+        }
+    }
+    if let Some(pin_gb) = kv.pin_budget_gb {
+        let tier_gb = kv.local_cpu_size_gb.unwrap_or(5);
+        if pin_gb == 0 {
+            return Err(
+                "kv_sharing.pin_budget_gb must be > 0 (unset it to disable the reserve)".into(),
+            );
+        }
+        if pin_gb >= tier_gb {
+            return Err(format!(
+                "kv_sharing.pin_budget_gb ({pin_gb} GB) must be smaller than the L1 tier ({tier_gb} GB): pins are unevictable, so the remainder is the whole cache working set"
+            ));
+        }
+    }
+    if let Some(path) = kv.local_disk_path.as_deref() {
+        if path.trim().is_empty() {
+            return Err("kv_sharing.local_disk_path is empty".into());
+        }
+        match kv.local_disk_size_gb {
+            Some(0) | None => {
+                return Err("kv_sharing.local_disk_path requires local_disk_size_gb > 0".into())
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Shared validation for deployments with `kv_sharing` or `pd_split` topology.
 ///
 /// Rules:
-/// 1. pd_split requires kv_sharing with a valid remote_url (lm://…)
-/// 2. pd_split requires every replica_spec to have a non-mixed role,
-///    with at least 1 prefill and 1 decode
-/// 3. pd_split requires engine_type=vllm (LMCacheConnector)
-/// 4. replicated + explicit roles = reject (prevent misunderstanding)
-/// 5. pd_split serde must be "naive" (only verified value)
-/// 6. pd_split v1 forbids autoscaling (min_replicas / max_replicas != replicas)
-/// 7. v1 conservative KV-compat scope: TP=1 per replica, uniform kv_cache_dtype,
-///    uniform block_size=16, and uniform CUDA hardware family across replicas
+/// 1. `replicated` deployments reject explicit prefill/decode roles, but MAY
+///    declare `kv_sharing` to enable cross-replica KV prefix sharing/dedup
+///    (supported for `vllm`, `sglang`, and `zstep`).
+/// 2. `pd_split` requires `kv_sharing` (pointing to `nebula serve kv`),
+///    explicit non-mixed roles (at least 1 prefill + 1 decode), and a supported
+///    engine (`vllm`, `sglang`, or `zstep`).
+/// 3. `pd_split` v1 forbids autoscaling (`min_replicas` / `max_replicas` != `replicas`).
+/// 4. `pd_split` enforces uniform KV compatibility across replicas.
 #[cfg(test)]
 pub fn validate_pd_split(
     deployment: &ModelDeployment,
@@ -631,7 +580,6 @@ pub fn validate_pd_split_with_context(
 
     match topology {
         DeploymentTopology::Replicated => {
-            // Rule 4: replicated + explicit roles or kv_sharing = reject
             if let Some(specs) = deployment.replica_specs.as_ref() {
                 if specs.iter().any(|s| s.role.is_some()) {
                     return Err(
@@ -639,23 +587,19 @@ pub fn validate_pd_split_with_context(
                     );
                 }
             }
-            if deployment.kv_sharing.is_some() {
-                return Err(
-                    "kv_sharing is only valid with topology=pd_split; remove kv_sharing or set topology=pd_split".into(),
-                );
+            if let Some(ref kv) = deployment.kv_sharing {
+                validate_kv_sharing_spec(kv)?;
             }
             Ok(())
         }
         DeploymentTopology::PdSplit => {
-            // Rule 3: engine must be vllm
             let engine = engine_type.unwrap_or("vllm");
-            if engine != "vllm" {
+            if !matches!(engine, "vllm" | "sglang" | "zstep") {
                 return Err(format!(
-                    "pd_split requires engine_type=vllm (LMCacheConnector); got '{engine}'"
+                    "pd_split requires engine_type in [vllm, sglang, zstep]; got '{engine}'"
                 ));
             }
 
-            // Rule 6: autoscaling is forbidden in pd_split v1
             if let Some(min) = deployment.min_replicas {
                 if min != deployment.replicas {
                     return Err(format!(
@@ -673,26 +617,12 @@ pub fn validate_pd_split_with_context(
                 }
             }
 
-            // Rule 1: kv_sharing required
             let kv = deployment
                 .kv_sharing
                 .as_ref()
                 .ok_or_else(|| "pd_split requires kv_sharing (remote_url + serde)".to_string())?;
-            if !kv.remote_url.starts_with("lm://") {
-                return Err(format!(
-                    "kv_sharing.remote_url must start with lm:// (got '{}')",
-                    kv.remote_url
-                ));
-            }
-            // Rule 5: serde must be naive (only verified value)
-            if kv.serde != "naive" {
-                return Err(format!(
-                    "kv_sharing.serde must be 'naive' (only verified value; got '{}')",
-                    kv.serde
-                ));
-            }
+            validate_kv_sharing_spec(kv)?;
 
-            // Rule 2: roles required and complete
             let specs = deployment.replica_specs.as_ref().ok_or_else(|| {
                 "pd_split requires replica_specs with explicit roles (at least 1 prefill and 1 decode)"
                     .to_string()
@@ -718,61 +648,6 @@ pub fn validate_pd_split_with_context(
                         return Err(format!(
                             "pd_split replica_specs[{idx}] must have role=prefill or decode (not mixed)"
                         ));
-                    }
-                }
-
-                // Rule: declared tier quotas must be sane. A disk tier without a size is
-                // silently 0 GB in LMCache, i.e. declared but disabled.
-                // `local_cpu_size_gb == Some(0)` is only allowed when an explicit L2 NVMe
-                // tier (`local_disk_path` + `local_disk_size_gb > 0`) is configured
-                // (L1 DRAM-bypass / NVMe-backed KV cache).
-                let has_disk_tier = kv
-                    .local_disk_path
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|p| !p.is_empty())
-                    && kv.local_disk_size_gb.unwrap_or(0) > 0;
-                if let Some(gb) = kv.local_cpu_size_gb {
-                    if gb == 0 && !has_disk_tier {
-                        return Err(
-                            "kv_sharing.local_cpu_size_gb must be > 0 unless an L2 NVMe tier (local_disk_path + local_disk_size_gb > 0) is declared"
-                                .into(),
-                        );
-                    }
-                }
-                if let Some(sec) = kv.pin_timeout_sec {
-                    if !PIN_TIMEOUT_SEC_RANGE.contains(&sec) {
-                        return Err(format!(
-                            "kv_sharing.pin_timeout_sec must be within {}..={} (LMCache PinMonitor checks every 30s; >1800s outlives any agent pause); got {sec}",
-                            PIN_TIMEOUT_SEC_RANGE.start(),
-                            PIN_TIMEOUT_SEC_RANGE.end()
-                        ));
-                    }
-                }
-                // Pins are inside the tier and unevictable, so a reserve >= the tier leaves
-                // no working set at all (guaranteed thrash, not just a tight cache).
-                if let Some(pin_gb) = kv.pin_budget_gb {
-                    let tier_gb = kv.local_cpu_size_gb.unwrap_or(5);
-                    if pin_gb == 0 {
-                        return Err("kv_sharing.pin_budget_gb must be > 0 (unset it to disable the reserve)".into());
-                    }
-                    if pin_gb >= tier_gb {
-                        return Err(format!(
-                            "kv_sharing.pin_budget_gb ({pin_gb} GB) must be smaller than the L1 tier ({tier_gb} GB): pins are unevictable, so the remainder is the whole cache working set"
-                        ));
-                    }
-                }
-                if let Some(path) = kv.local_disk_path.as_deref() {
-                    if path.trim().is_empty() {
-                        return Err("kv_sharing.local_disk_path is empty".into());
-                    }
-                    match kv.local_disk_size_gb {
-                        Some(0) | None => {
-                            return Err(
-                                "kv_sharing.local_disk_path requires local_disk_size_gb > 0".into(),
-                            )
-                        }
-                        Some(_) => {}
                     }
                 }
 
@@ -895,7 +770,7 @@ mod tests {
             compat_rule_ids: vec![],
             topology: Some(DeploymentTopology::PdSplit),
             kv_sharing: Some(KvSharingSpec {
-                remote_url: "lm://host:6800".into(),
+                remote_url: "http://host:9000".into(),
                 serde: "naive".into(),
                 ..Default::default()
             }),
@@ -905,90 +780,71 @@ mod tests {
     }
 
     #[test]
-    fn kv_sharing_env_matches_rig_verified_values() {
+    fn kv_sharing_env_emits_nebula_kv_vars_for_all_roles() {
         let kv = KvSharingSpec {
-            remote_url: "lm://h:6800".into(),
+            remote_url: "http://h:9000".into(),
             serde: "naive".into(),
             ..Default::default()
         };
-        let prefill = kv_sharing_env(ReplicaRole::Prefill, &kv);
         let get = |env: &Vec<(&str, String)>, k: &str| {
             env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
         };
+
+        let prefill = kv_sharing_env(ReplicaRole::Prefill, &kv);
         assert_eq!(
-            get(&prefill, "LMCACHE_REMOTE_URL"),
-            Some("lm://h:6800".into())
+            get(&prefill, "NEBULA_KV_MANAGER_URL"),
+            Some("http://h:9000".into())
         );
+        assert_eq!(get(&prefill, "NEBULA_KV_ROLE"), Some("prefill".into()));
         assert_eq!(
-            get(&prefill, "LMCACHE_SAVE_UNFULL_CHUNK"),
-            Some("True".into())
+            get(&prefill, "NEBULA_KV_SHARE_MODE"),
+            Some("pd_split".into())
         );
-        assert_eq!(get(&prefill, "LMCACHE_RETRIEVE_LOCATIONS"), None);
 
         let decode = kv_sharing_env(ReplicaRole::Decode, &kv);
+        assert_eq!(get(&decode, "NEBULA_KV_ROLE"), Some("decode".into()));
         assert_eq!(
-            get(&decode, "LMCACHE_RETRIEVE_LOCATIONS"),
-            Some("RemoteBackend".into())
+            get(&decode, "NEBULA_KV_SHARE_MODE"),
+            Some("pd_split".into())
         );
-        assert_eq!(get(&decode, "LMCACHE_SAVE_UNFULL_CHUNK"), None);
 
-        // Mixed → no injection (replicated deployments unchanged)
-        assert!(kv_sharing_env(ReplicaRole::Mixed, &kv).is_empty());
+        // Mixed (replicated prefix sharing/dedup for zstep/vllm/sglang)
+        let mixed = kv_sharing_env(ReplicaRole::Mixed, &kv);
+        assert_eq!(get(&mixed, "NEBULA_KV_ROLE"), Some("mixed".into()));
+        assert_eq!(get(&mixed, "NEBULA_KV_SHARE_MODE"), Some("shared".into()));
     }
 
     #[test]
     fn kv_sharing_env_declares_pin_lease_only_when_set() {
         let mut kv = KvSharingSpec {
-            remote_url: "lm://h:6800".into(),
+            remote_url: "http://h:9000".into(),
             ..Default::default()
         };
         let env = kv_sharing_env(ReplicaRole::Decode, &kv);
         assert!(
-            !env.iter().any(|(k, _)| *k == "LMCACHE_PIN_TIMEOUT_SEC"),
-            "undeclared pin TTL must keep the engine default"
+            !env.iter().any(|(k, _)| *k == "NEBULA_KV_PIN_TIMEOUT_SEC"),
+            "undeclared pin TTL must keep the default"
         );
         kv.pin_timeout_sec = Some(600);
         let env = kv_sharing_env(ReplicaRole::Prefill, &kv);
         let ttl = env
             .iter()
-            .find(|(k, _)| *k == "LMCACHE_PIN_TIMEOUT_SEC")
+            .find(|(k, _)| *k == "NEBULA_KV_PIN_TIMEOUT_SEC")
             .map(|(_, v)| v.as_str());
         assert_eq!(ttl, Some("600"));
-        // The env name is `LMCACHE_` + config key upper-cased (lmcache/v1/config_base.py).
         assert_eq!(DEFAULT_PIN_TIMEOUT_SEC, 300);
     }
 
     #[test]
-    fn controller_env_matches_lmcache_config_keys() {
-        let env = lmcache_controller_env("host:8300", "host:8400", 8001, "m-0");
+    fn instance_env_matches_nebula_kv_keys() {
+        let env = nebula_kv_instance_env("zstep-qwen", 2);
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
-        assert_eq!(get("LMCACHE_ENABLE_CONTROLLER"), Some("True".into()));
-        assert_eq!(get("LMCACHE_CONTROLLER_PULL_URL"), Some("host:8300".into()));
-        assert_eq!(
-            get("LMCACHE_CONTROLLER_REPLY_URL"),
-            Some("host:8400".into())
-        );
-        assert_eq!(get("LMCACHE_LMCACHE_WORKER_PORTS"), Some("8001".into()));
-        assert_eq!(get("LMCACHE_LMCACHE_INSTANCE_ID"), Some("m-0".into()));
-    }
-
-    #[test]
-    fn kv_transfer_config_roles() {
-        let pf = kv_transfer_config(ReplicaRole::Prefill).unwrap();
-        assert!(pf.contains("\"kv_role\":\"kv_producer\""), "{pf}");
-        assert!(pf.contains("LMCacheConnectorV1"));
-        let dec = kv_transfer_config(ReplicaRole::Decode).unwrap();
-        assert!(dec.contains("\"kv_role\":\"kv_both\""), "{dec}");
-        assert!(kv_transfer_config(ReplicaRole::Mixed).is_none());
-        // valid JSON
-        serde_json::from_str::<serde_json::Value>(&pf).expect("valid json");
-        serde_json::from_str::<serde_json::Value>(&dec).expect("valid json");
+        assert_eq!(get("NEBULA_KV_MODEL_UID"), Some("zstep-qwen".into()));
+        assert_eq!(get("NEBULA_KV_INSTANCE_ID"), Some("zstep-qwen-2".into()));
     }
 
     /// Wire format is the documented contract (pool.md): lowercase
-    /// `prefill`/`decode`/`mixed` and `pd_split` — the rig controller
-    /// rejected the deployment when this mismatched (serde default is
-    /// PascalCase), silently creating no pods.
+    /// `prefill`/`decode`/`mixed` and `pd_split`.
     #[test]
     fn role_and_topology_wire_format_is_snake_case() {
         assert_eq!(
@@ -1011,7 +867,7 @@ mod tests {
             r#"{"model_uid":"m","desired_state":"running","replicas":2,
                 "replica_specs":[{"role":"prefill"},{"role":"decode"}],
                 "topology":"pd_split",
-                "kv_sharing":{"remote_url":"lm://h:1"}}"#,
+                "kv_sharing":{"remote_url":"http://h:9000"}}"#,
         )
         .unwrap();
         assert_eq!(d.topology, Some(DeploymentTopology::PdSplit));
@@ -1022,20 +878,11 @@ mod tests {
     }
 
     #[test]
-    fn approved_image_gate() {
-        let approved = vec!["nebula/vllm:0.23.0-lmcache0.5.5".to_string()];
-        assert!(
-            validate_pd_split_image(Some("nebula/vllm:0.23.0-lmcache0.5.5"), &approved).is_ok()
-        );
-        assert!(validate_pd_split_image(Some("vllm/vllm-openai:latest"), &approved).is_err());
-        assert!(validate_pd_split_image(None, &approved).is_err());
-        // Empty allowlist = pd_split disabled entirely.
-        assert!(validate_pd_split_image(Some("nebula/vllm:0.23.0-lmcache0.5.5"), &[]).is_err());
-    }
-
-    #[test]
-    fn pd_split_valid() {
+    fn pd_split_valid_for_vllm_sglang_and_zstep() {
         assert!(validate_pd_split(&pd_dep(), Some("vllm")).is_ok());
+        assert!(validate_pd_split(&pd_dep(), Some("sglang")).is_ok());
+        assert!(validate_pd_split(&pd_dep(), Some("zstep")).is_ok());
+        assert!(validate_pd_split(&pd_dep(), Some("unknown-engine")).is_err());
     }
 
     #[test]
@@ -1043,11 +890,6 @@ mod tests {
         let mut d = pd_dep();
         d.kv_sharing = None;
         assert!(validate_pd_split(&d, Some("vllm")).is_err());
-    }
-
-    #[test]
-    fn pd_split_rejects_sglang() {
-        assert!(validate_pd_split(&pd_dep(), Some("sglang")).is_err());
     }
 
     #[test]
@@ -1090,17 +932,14 @@ mod tests {
     }
 
     #[test]
-    fn replicated_rejects_kv_sharing_without_pd_split_topology() {
+    fn replicated_allows_kv_sharing_for_zstep_prefix_dedup() {
         let d = ModelDeployment {
             topology: Some(DeploymentTopology::Replicated),
             replica_specs: None,
             ..pd_dep()
         };
-        let err = validate_pd_split(&d, Some("vllm")).unwrap_err();
-        assert!(
-            err.contains("kv_sharing is only valid with topology=pd_split"),
-            "{err}"
-        );
+        assert!(validate_pd_split(&d, Some("zstep")).is_ok());
+        assert!(validate_pd_split(&d, Some("vllm")).is_ok());
     }
 
     #[test]
@@ -1251,28 +1090,24 @@ mod tests {
             Some("127.0.0.1:9001")
         );
         assert_eq!(
-            controller_addr(" http://lmcache-ctrl.ns:9000 ").as_deref(),
-            Some("lmcache-ctrl.ns:9000")
+            controller_addr(" http://nebula-kv.ns:9000 ").as_deref(),
+            Some("nebula-kv.ns:9000")
         );
         assert_eq!(controller_addr("   "), None);
     }
 
     #[tokio::test]
-    async fn controller_gate_fails_fast_when_nothing_listens() {
-        // No controller configured -> no wait, launch proceeds.
+    async fn kv_manager_gate_fails_fast_when_nothing_listens() {
         assert!(
-            wait_for_lmcache_controller(None, std::time::Duration::from_millis(10))
+            wait_for_kv_manager(None, std::time::Duration::from_millis(10))
                 .await
                 .is_ok()
         );
 
-        // Nothing listening on this port -> the gate must fail (so the scheduler retries
-        // instead of starting an engine that would never report its KV keys).
         let started = std::time::Instant::now();
-        let err =
-            wait_for_lmcache_controller(Some("127.0.0.1:9"), std::time::Duration::from_millis(300))
-                .await
-                .expect_err("must not succeed without a listener");
+        let err = wait_for_kv_manager(Some("127.0.0.1:9"), std::time::Duration::from_millis(300))
+            .await
+            .expect_err("must not succeed without a listener");
         assert!(err.contains("not reachable"), "{err}");
         assert!(
             started.elapsed() >= std::time::Duration::from_millis(300),
@@ -1281,14 +1116,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn controller_gate_passes_once_something_listens() {
+    async fn kv_manager_gate_passes_once_something_listens() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        // Accept in the background so the connect succeeds.
         tokio::spawn(async move {
             let _ = listener.accept().await;
         });
-        assert!(wait_for_lmcache_controller(
+        assert!(wait_for_kv_manager(
             Some(&format!("http://{addr}")),
             std::time::Duration::from_secs(2)
         )
@@ -1297,21 +1131,20 @@ mod tests {
     }
 
     #[test]
-    fn kv_tier_declaration_maps_to_lmcache_env_and_defaults_stay_unchanged() {
-        // Undeclared: byte-for-byte the historical behaviour (L1 on, 5 GB, no L2).
+    fn kv_tier_declaration_maps_to_nebula_kv_env() {
         let kv = KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             ..Default::default()
         };
         let env = kv_sharing_env(ReplicaRole::Prefill, &kv);
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
-        assert_eq!(get("LMCACHE_MAX_LOCAL_CPU_SIZE").as_deref(), Some("5"));
-        assert!(!env.iter().any(|(n, _)| *n == "LMCACHE_LOCAL_DISK"));
+        assert_eq!(get("NEBULA_KV_L1_MAX_GB").as_deref(), Some("5"));
+        assert!(!env.iter().any(|(n, _)| *n == "NEBULA_KV_L2_DISK_PATH"));
 
         // Declared L1 + L2.
         let kv = KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(24),
             local_disk_path: Some("/nvme/kv".into()),
@@ -1321,24 +1154,17 @@ mod tests {
         };
         let env = kv_sharing_env(ReplicaRole::Decode, &kv);
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
-        assert_eq!(get("LMCACHE_MAX_LOCAL_CPU_SIZE").as_deref(), Some("24"));
-        assert_eq!(get("LMCACHE_LOCAL_DISK").as_deref(), Some("/nvme/kv"));
-        assert_eq!(get("LMCACHE_MAX_LOCAL_DISK_SIZE").as_deref(), Some("512"));
-        // role-specific keys still present
-        assert_eq!(
-            get("LMCACHE_RETRIEVE_LOCATIONS").as_deref(),
-            Some("RemoteBackend")
-        );
+        assert_eq!(get("NEBULA_KV_L1_MAX_GB").as_deref(), Some("24"));
+        assert_eq!(get("NEBULA_KV_L2_DISK_PATH").as_deref(), Some("/nvme/kv"));
+        assert_eq!(get("NEBULA_KV_L2_MAX_GB").as_deref(), Some("512"));
+        assert_eq!(get("NEBULA_KV_ROLE").as_deref(), Some("decode"));
     }
 
-    /// Pins live inside the tier and cannot be evicted, so a reserve that swallows the
-    /// tier is not a tight cache - it is a guaranteed-thrash configuration. Reject it at
-    /// write time instead of discovering it as an unexplained hit-rate collapse.
     #[test]
     fn pin_budget_must_fit_inside_the_declared_tier() {
         let mut d = pd_dep();
         d.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             pin_budget_gb: Some(0),
@@ -1350,7 +1176,7 @@ mod tests {
 
         let mut full = pd_dep();
         full.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             pin_budget_gb: Some(8),
@@ -1360,10 +1186,9 @@ mod tests {
             .unwrap_err()
             .contains("must be smaller than the L1 tier"));
 
-        // Undeclared tier keeps the historical 5 GB, so the reserve is bounded by that.
         let mut implicit = pd_dep();
         implicit.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             pin_budget_gb: Some(5),
             ..Default::default()
@@ -1374,7 +1199,7 @@ mod tests {
 
         let mut ok = pd_dep();
         ok.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             pin_budget_gb: Some(2),
@@ -1387,7 +1212,7 @@ mod tests {
     fn kv_tier_declaration_is_validated() {
         let mut d = pd_dep();
         d.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(0),
             ..Default::default()
@@ -1398,7 +1223,7 @@ mod tests {
 
         let mut d2 = pd_dep();
         d2.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_disk_path: Some("/nvme/kv".into()),
             local_disk_size_gb: None,
@@ -1410,7 +1235,7 @@ mod tests {
 
         let mut ok = pd_dep();
         ok.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(8),
             local_disk_path: Some("/nvme/kv".into()),
@@ -1420,11 +1245,9 @@ mod tests {
         });
         assert!(validate_pd_split(&ok, Some("vllm")).is_ok());
 
-        // L1 DRAM-bypass (NVMe-only): local_cpu_size_gb=0 is valid when L2 NVMe is declared,
-        // emits LMCACHE_LOCAL_CPU=False, and omits LMCACHE_MAX_LOCAL_CPU_SIZE.
         let mut nvme_only = pd_dep();
         nvme_only.kv_sharing = Some(KvSharingSpec {
-            remote_url: "lm://store:6800".into(),
+            remote_url: "http://store:9000".into(),
             serde: "naive".into(),
             local_cpu_size_gb: Some(0),
             local_disk_path: Some("/nvme/kv".into()),
@@ -1436,14 +1259,14 @@ mod tests {
         let env = kv_sharing_env(ReplicaRole::Prefill, nvme_only.kv_sharing.as_ref().unwrap());
         assert!(env
             .iter()
-            .any(|(k, v)| *k == "LMCACHE_LOCAL_CPU" && v == "False"));
-        assert!(!env.iter().any(|(k, _)| *k == "LMCACHE_MAX_LOCAL_CPU_SIZE"));
+            .any(|(k, v)| *k == "NEBULA_KV_L1_ENABLED" && v == "false"));
+        assert!(!env.iter().any(|(k, _)| *k == "NEBULA_KV_L1_MAX_GB"));
         assert!(env
             .iter()
-            .any(|(k, v)| *k == "LMCACHE_LOCAL_DISK" && v == "/nvme/kv"));
+            .any(|(k, v)| *k == "NEBULA_KV_L2_DISK_PATH" && v == "/nvme/kv"));
         assert!(env
             .iter()
-            .any(|(k, v)| *k == "LMCACHE_MAX_LOCAL_DISK_SIZE" && v == "128"));
+            .any(|(k, v)| *k == "NEBULA_KV_L2_MAX_GB" && v == "128"));
     }
 
     #[test]

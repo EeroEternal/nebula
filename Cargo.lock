@@ -518,6 +518,7 @@ dependencies = [
  "common",
  "futures-util",
  "gateway",
+ "kv",
  "meta",
  "reqwest",
  "router",
@@ -629,6 +630,7 @@ dependencies = [
  "axum",
  "common",
  "hex",
+ "kv",
  "meta",
  "reqwest",
  "serde",
@@ -1724,6 +1726,27 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "kv"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "common",
+ "dashmap",
+ "http",
+ "reqwest",
+ "rmpv",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "zeromq",
 ]
 
 [[package]]
@@ -3011,6 +3034,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "http",
+ "kv",
  "meta",
  "minijinja",
  "reqwest",

@@ -222,7 +222,34 @@ impl Engine for ZstepEngine {
         let kv_hash_seed = std::env::var("NEBULA_KV_EVENTS_ENDPOINT")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .map(|_| std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string()));
+            .map(|_| std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string()))
+            .or_else(|| {
+                ctx.kv_sharing.as_ref().map(|_| {
+                    std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string())
+                })
+            });
+
+        // Shared KV prefix cache & deduplication via Nebula's Rust KV Cache Manager (`crates/kv`).
+        // Enables replicated (`Mixed`) and `pd_split` zstep replicas to share warm prompt prefixes.
+        let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
+        if let Some(kv) = ctx.kv_sharing.as_ref() {
+            let wait_ms: u64 = std::env::var("NEBULA_KV_MANAGER_WAIT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(60_000);
+            common::wait_for_kv_manager(
+                Some(kv.remote_url.as_str()),
+                std::time::Duration::from_millis(wait_ms),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!(e))?;
+            kv_envs = common::kv_sharing_env(ctx.role, kv);
+            kv_envs.extend(common::nebula_kv_instance_env(
+                &ctx.model_uid,
+                ctx.replica_id,
+            ));
+        }
+
         let policy_envs = filter_zstep_extra_env(ctx.extra_env.as_ref());
         let use_cuda = is_cuda_zstep_backend(ctx.extra_env.as_ref());
 
@@ -280,6 +307,9 @@ impl Engine for ZstepEngine {
             if let Some(ref seed) = kv_hash_seed {
                 cmd.arg("-e").arg(format!("NEBULA_KV_HASH_SEED={seed}"));
             }
+            for (k, v) in &kv_envs {
+                cmd.arg("-e").arg(format!("{k}={v}"));
+            }
             for (k, v) in &policy_envs {
                 cmd.arg("-e").arg(format!("{k}={v}"));
             }
@@ -322,6 +352,9 @@ impl Engine for ZstepEngine {
             }
             if let Some(ref seed) = kv_hash_seed {
                 cmd.env("NEBULA_KV_HASH_SEED", seed);
+            }
+            for (k, v) in &kv_envs {
+                cmd.env(k, v);
             }
             for (k, v) in &policy_envs {
                 cmd.env(k, v);
