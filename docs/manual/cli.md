@@ -12,6 +12,7 @@ Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平
 | `--gateway-url` | `NEBULA_GATEWAY_URL` | `http://127.0.0.1:8081` | Gateway HTTP 入口 |
 | `--router-url` | `NEBULA_ROUTER_URL` | `http://127.0.0.1:8080` | Router HTTP 入口 |
 | `--scheduler-url` | `NEBULA_SCHEDULER_URL` | `http://127.0.0.1:8082` | Scheduler HTTP 入口 |
+| `--kv-url` | `NEBULA_KV_MANAGER_URL` | `http://127.0.0.1:9000` | 原生 Rust Nebula KV Cache Manager HTTP 入口 |
 | `--token` | `NEBULA_GATEWAY_TOKEN` | 无 | `Authorization: Bearer` 令牌 |
 | `--request-timeout` | `NEBULA_REQUEST_TIMEOUT_SECS` | `15` | HTTP 请求超时（秒） |
 | `-o, --output <table\|json>` / `--json` | — | `table` | 全局输出格式（`--json` 时 `stdout` 仅输出纯 JSON） |
@@ -24,8 +25,9 @@ Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平
 # 一键零依赖单二进制全栈（进程内运行 WAL MetaStore + Scheduler + Gateway 含内嵌 Router，无需外部二进制）
 nebula up --data-dir /tmp/nebula-meta --auth-disabled
 
-# 按角色进程内启动（meta / scheduler / router / gateway 均已内嵌进 nebula 单二进制；node 仍为独立 GPU 代理）
+# 按角色进程内启动（meta / kv / scheduler / router / gateway 均已内嵌进 nebula 单二进制；node 仍为独立 GPU 代理）
 nebula serve meta --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
+nebula serve kv --listen 0.0.0.0:9000 --l1-max-mb 5120 --l2-disk-dir /nvme/nebula-kv --l2-max-mb 65536
 nebula serve scheduler --listen-addr 0.0.0.0:8082
 nebula serve router --listen-addr 0.0.0.0:8080
 nebula serve gateway --listen-addr 0.0.0.0:8081
@@ -69,6 +71,13 @@ nebula observe traces --limit 20 --json
 
 # 内置流式并发压测（TTFT / TPOT / E2E p50/p95/p99 与 tok/s）
 nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --json
+
+# 原生 Rust KV Cache 管理（stats / lookup / pin / unpin / clear）
+nebula kv stats --json
+nebula kv lookup qwen-7b --tokens 1,2,3 --json
+nebula kv pin qwen-7b-0 --tokens 1,2,3 --tier L1Dram --ttl-sec 300 --json
+nebula kv unpin qwen-7b-0 --tokens 1,2,3 --json
+nebula kv clear qwen-7b-0 --tier L1Dram --json
 
 # 实时终端仪表盘（支持 --once --json）
 nebula top --interval 2

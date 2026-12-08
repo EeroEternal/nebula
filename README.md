@@ -69,9 +69,12 @@ All 10 crates live under `crates/` with zero PostgreSQL and zero Web UI dependen
 
 ## Documentation & Agent Skills
 
+- **Features Overview (v2.1)**: [`docs/manual/features.md`](docs/manual/features.md)
+- **User Cases & Walkthroughs**: [`docs/manual/use-cases.md`](docs/manual/use-cases.md)
 - **CLI Manual**: [`docs/manual/cli.md`](docs/manual/cli.md)
 - **Observability & Troubleshooting**: [`docs/manual/observability.md`](docs/manual/observability.md)
 - **Pluggable MetaStore & Raft HA**: [`docs/dev/metad.md`](docs/dev/metad.md)
+- **Nebula KV Connector Spec (`zstep`/multi-engine)**: [`docs/dev/nebula-kv-connector.md`](docs/dev/nebula-kv-connector.md)
 - **Deployment Guide**: [`docs/manual/deployment.md`](docs/manual/deployment.md)
 - **Full Documentation Index**: [`docs/README.md`](docs/README.md)
 - **AI Agent Skills**: `.agents/skills/{deploy-nebula-cluster,operate-nebula,diagnose-nebula,tune-nebula-kv,recover-nebula-control-plane}/SKILL.md`
