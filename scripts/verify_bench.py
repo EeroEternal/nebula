@@ -28,7 +28,7 @@ from typing import Any
 
 VOCAB = (
     "capacity planning gpu kv cache transfer disaggregated prefill decode "
-    "lmcache remote tcp router affinity block hash replica scheduling "
+    "nebula-kv remote http router affinity block hash replica scheduling "
     "throughput latency benchmark slo admission queue fairness token stream "
 ).split()
 

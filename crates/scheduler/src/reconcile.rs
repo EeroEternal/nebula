@@ -811,7 +811,7 @@ mod assignment_tests {
             extra_args: None,
             extra_env: None,
             engine_type: Some("vllm".into()),
-            docker_image: Some("nebula/vllm:0.23.0-lmcache0.5.5".into()),
+            docker_image: Some("nebula/vllm:0.23.0".into()),
             pool_id: None,
             role,
             kv_sharing: Some(KvSharingSpec {

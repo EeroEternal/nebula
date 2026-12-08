@@ -31,14 +31,14 @@ Nebula 是**单二进制 + etcd 权威 + 快速起栈**；Dynamo / llm-d 都要�
 | 吃 **vLLM KV events** | ✅ P1c 已落地（[`kv_events.rs`](../../crates/nebula-router/src/kv_events.rs)） | 消费 ZMQ `BlockStored` 实时构建块链索引 |
 | **跨副本前缀亲和** | ✅ P1c 已落地（[`kv_hash.rs`](../../crates/nebula-router/src/kv_hash.rs) + `chat_template`） | **唯一能真超过单实例直连的系统级手段**（冷启动拒绝 12%→0%，暖态 goodput +23%） |
 | **全局 KV 索引 `nebula-indexd`** | ✅ Batch 2 已落地（[`indexd.rs`](../../crates/nebula-router/src/bin/indexd.rs)） | 原始帧转发 + 周期快照扇出；Router 热路径 100% 查本地内存 |
-| **`pd_split` 共享 KV 角色化路由** | ✅ Batch 3 v1 已落地（[`pool.md`](../arch/pool.md) §pd_split） | LMCache `lm://` 共享 KV + controller `/lookup`；暖态 TTFT p99 −21% |
+| **`pd_split` 共享 KV 角色化路由** | ✅ Batch 3 v1 已落地（[`pool.md`](../arch/pool.md) §pd_split） | Nebula KV `lm://` 共享 KV + controller `/lookup`；暖态 TTFT p99 −21% |
 | 选路升级 **多 Owner 联合代价打分 + 短请求旁路** | ✅ Batch 5 已合入（[`strategy.rs`](../../crates/nebula-router/src/strategy.rs) / [`lib.rs`](../../crates/nebula-router/src/lib.rs)） | `SavedPrefill - QueueWait` + `<256 tokens` 短请求旁路 + `Tool-Pause` 租约保护 |
 
 ### 主线 3（拉大）：深化企业治理与 KV 资源化管理（Tiered Resource Governance）
 
-Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企业治理，商业 Tensormesh Platform 强绑 K8s；**多租户 / SLO / 成本 / 审计 / Canary + 企业级 KV 资源治理** 是 Nebula 对手相对弱或绑定重的核心差异化能力。
+Dynamo / llm-d 偏底层算力基础设施，纯开源 Nebula KV / Mooncake 缺企业治理，商业 Tensormesh Platform 强绑 K8s；**多租户 / SLO / 成本 / 审计 / Canary + 企业级 KV 资源治理** 是 Nebula 对手相对弱或绑定重的核心差异化能力。
 
-- **把 KV Cache 纳入 L2/L3/L4 企业治理**（详见 [`kv-governance.md`](kv-governance.md)）：声明式 L0/L1/L2 分层配额、租户级 `cache_salt` 安全隔离、基于 `lmcache_controller` 的主动预热与 `/pin`、以及 `Saved Prefill Tokens` 成本归因；
+- **把 KV Cache 纳入 L2/L3/L4 企业治理**（详见 [`kv-governance.md`](kv-governance.md)）：声明式 L0/L1/L2 分层配额、租户级 `cache_salt` 安全隔离、基于 `nebula serve kv` 的主动预热与 `/pin`、以及 `Saved Prefill Tokens` 成本归因；
 - 补：**SLO 闭环自动扩缩**（现只到建议）、**成本与选型联动**、**Batch / async API**（对手都有）。
 
 ## 3. 优先级（结合真机数据）
@@ -58,7 +58,7 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
 | 不做 | 原因 |
 |------|------|
 | 引擎内核 / 前端（Zone A/B、S1） | `vllm-rs` 已做，且上游免费维护（§4） |
-| 自造 KV 传输实现 / Rust 重写 LMCache（S3） | KV 字节永远旁路 Nebula；LMCache 是引擎进程内 KV 面 |
+| 自造 KV 传输实现 / Rust 重写 Nebula KV（S3） | KV 字节永远旁路 Nebula；Nebula KV 是引擎进程内 KV 面 |
 | fork vLLM 插件碰内核 | Zone A/B：耦合 + 随模型升级变（§11） |
 | 单请求跨节点实时接力的严格 PD（v1） | 涉及流式切换、首 token 归属、取消传播等脆弱强耦合；先用共享 KV 角色化路由拿到尾延迟收益 |
 | ZMQ 调参 / CPU 绑核 | 实测无收益（§3/§6） |
@@ -94,7 +94,7 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
    - **做法**：独立二进制 [`nebula-indexd`](../../crates/nebula-router/src/bin/indexd.rs) 作为引擎 KV 事件的唯一稳定汇聚点，维护权威索引并通过“原始帧增量转发 + 周期快照（`!reset` / `!snapshot`）”扇出给多个 Router / 嵌入式 Gateway。
    - **收益**：Router 热路径 100% 查本地内存（零外部 RPC），重启可在单个快照周期内自愈，indexd 挂掉只退化为本地存量，不阻塞推理。
 3. **`pd_split` v1：基于共享 KV 的角色化放置与路由（见 [`../arch/pool.md` §pd_split](../arch/pool.md#pd_split-拓扑与角色化放置p2c-pd-设计稿-v112026-10-12经独立评审-rework-修订)、[`engines.md` §7](engines.md#7-pd-分离传输选型与引擎版本钉死batch-3-第一步2026-10-11)）**
-   - **做法**：不绑 NVIDIA 专属的 NIXL / `p2p_nccl`，选型硬件无关的 **LMCache（`lm://` 纯 TCP 共享 KV 存储 + `lmcache_controller`）**。副本按角色划分为 `prefill`（`kv_producer`，负责算冷前缀并写入共享存储）和 `decode`（`kv_both`，命中暖前缀直接从共享存储 Retrieve）。Router 通过查询 controller `/lookup` 判断冷暖（[`Router::controller_warm`](../../crates/nebula-router/src/lib.rs#L707)）：**冷流量进 Prefill 池生产 KV，暖流量进 Decode 池消费 KV**。
+   - **做法**：不绑 NVIDIA 专属的 NIXL / `p2p_nccl`，选型硬件无关的 **Nebula KV（`lm://` 纯 TCP 共享 KV 存储 + `nebula serve kv`）**。副本按角色划分为 `prefill`（`kv_producer`，负责算冷前缀并写入共享存储）和 `decode`（`kv_both`，命中暖前缀直接从共享存储 Retrieve）。Router 通过查询 controller `/lookup` 判断冷暖（[`Router::controller_warm`](../../crates/nebula-router/src/lib.rs#L707)）：**冷流量进 Prefill 池生产 KV，暖流量进 Decode 池消费 KV**。
    - **收益**：消除了重度冷 Prefill 对稳态请求尾延迟的阻塞，暖态下客户端 **TTFT p99 降低 21%、e2e p99 降低 18%**。
 
 ---
@@ -120,21 +120,21 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
 - **MapReduce / Spark 演进教训**：早期 Map 与 Reduce 点对点直传，一旦上下游耦合或节点抖动，整个流水线就会卡死；后来演进出 **External Shuffle Service / 远端中间层**，Producer 只管写、Consumer 按确定性 Key 去拉。
 - **Nebula 的落地**：
   - **明确拒绝在 v1 做“单请求跨节点接力”的严格 PD 分离**（即同一个请求在 A 算完立刻 handoff 给 B 续接——那需要处理流式切换、首 token 归属、取消传播等高脆弱状态，见 [`../arch/pool.md`:L97-L99](../arch/pool.md#L97-L99)）。
-  - **改用 `lmcache_server` 充当共享 KV 中间层**：Prefill 副本（Mapper）作为 `kv_producer` 把算好的 KV block 按确定性 hash key 写入共享存储；后续请求到来时，Decode 副本（Reducer）直接按相同的 deterministic hash（统一 `PYTHONHASHSEED` + `sha256_cbor`）从共享层取回 KV。上下游在单次请求的生命周期上**完全解耦**。
+  - **改用 `nebula serve kv` 充当共享 KV 中间层**：Prefill 副本（Mapper）作为 `kv_producer` 把算好的 KV block 按确定性 hash key 写入共享存储；后续请求到来时，Decode 副本（Reducer）直接按相同的 deterministic hash（统一 `PYTHONHASHSEED` + `sha256_cbor`）从共享层取回 KV。上下游在单次请求的生命周期上**完全解耦**。
 
 ### 9.4 中间数据丢失 = 重算（Recompute on Failure），用幂等换高可用
 
 - **MapReduce 核心哲学**：为什么 MapReduce 能跑在廉价机器上？因为中间数据不是事务数据库——**中间结果丢了、节点挂了，重算（Recompute）即可，绝不牺牲正确性与可用性**。
-- **Nebula 的落地**：KV Cache 本质上是纯函数的确定性中间产物（给定 token 序列，重算一遍结果完全一样）。我们在 [`../arch/pool.md` §故障注入](../arch/pool.md#lmcache_server-与故障注入-2026-10-13-实测评审-2-关闭) 中实测验证了这一设计：
-  - **杀掉 `lmcache_server`**、**`iptables DROP` 制造网络黑洞**、甚至 **长请求传输中途杀掉存储**：全部 **0 拒绝（HTTP 200）**。
+- **Nebula 的落地**：KV Cache 本质上是纯函数的确定性中间产物（给定 token 序列，重算一遍结果完全一样）。我们在 [`../arch/pool.md` §故障注入](../arch/pool.md#nebula serve kv-与故障注入-2026-10-13-实测评审-2-关闭) 中实测验证了这一设计：
+  - **杀掉 `nebula serve kv`**、**`iptables DROP` 制造网络黑洞**、甚至 **长请求传输中途杀掉存储**：全部 **0 拒绝（HTTP 200）**。
   - Decode 副本拉不到远端 KV 时，直接回退本地自 Prefill（Recompute）；Router 连不上索引或 controller `/lookup` 超时（200ms）时，直接降级按冷请求路由。**任何缓存/中间层故障只降级性能（退化回普通重算），绝不挂起或报错**。
 
 ### 9.5 单一位置协调者（Master Location Directory）与数据面旁路
 
 - **MapReduce 教训**：Master 只维护中间块在哪里的目录（Location Directory），真正的大块数据流直接在 Worker 和存储间走，绝不经过 Master 转发。
 - **Nebula 的落地**：
-  - KV 字节流只走引擎与 `lmcache_server` 之间的 `lm://` 通道，**永远不经过 Nebula Gateway/Router**（见 [`engines.md`:L93](engines.md#L93)）。
-  - Nebula 只通过 [`nebula-indexd`](../../crates/nebula-router/src/bin/indexd.rs) 或 `lmcache_controller` 的 `/lookup` 询问一句“这个 token 前缀的 KV 块现在在不在池子里？”，拿到 `warm / cold` 信号后做路由决策，保持控制面与路由层的极度轻量。
+  - KV 字节流只走引擎与 `nebula serve kv` 之间的 `lm://` 通道，**永远不经过 Nebula Gateway/Router**（见 [`engines.md`:L93](engines.md#L93)）。
+  - Nebula 只通过 [`nebula-indexd`](../../crates/nebula-router/src/bin/indexd.rs) 或 `nebula serve kv` 的 `/lookup` 询问一句“这个 token 前缀的 KV 块现在在不在池子里？”，拿到 `warm / cold` 信号后做路由决策，保持控制面与路由层的极度轻量。
 
 ---
 
@@ -149,7 +149,7 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
 2. **准入与兼容硬约束（替代运行时的 `if-else` 适配）**
    不在数据面代码里写平台或版本分支（见 [`../arch/control-plane-adapters.md` §4.3](../arch/control-plane-adapters.md#43-热路径只认这三件事)），而是用部署期硬约束把不满足前提的组合直接拒绝在门外：
    - 拓扑与兼容约束：[`validate_pd_split`](../../crates/nebula-common/src/model_deployment.rs#L407) 强制校验 `engine_type == "vllm"`、`kv_sharing` 必填（`lm://` + `serde == "naive"`）、全部副本显式指定非 `Mixed` 角色且满足 `>= 1 Prefill + >= 1 Decode`；按副本池平台兼容矩阵（[`validate_compat_for_replica_specs`](../../crates/nebula-control/src/deploy.rs#L103)）与 [`../arch/pool.md` §兼容性矩阵](../arch/pool.md#L202) 约束 v1 适用边界（同硬件族、同 `kv_cache_dtype`、`TP=1`）；
-   - 产物约束：镜像 Digest 必须先过 `scripts/check_lmcache_compat.sh` 真机正数传输门禁，再写入 `NEBULA_APPROVED_PD_IMAGES` 白名单（[`validate_pd_split_image`](../../crates/nebula-common/src/model_deployment.rs#L258)，见 [`../arch/pool.md` §部署产物绑定](../arch/pool.md#部署产物绑定评审-4-修正)）。
+   - 产物约束：镜像 Digest 必须先过 `scripts/ci.sh` 真机正数传输门禁，再写入 `NEBULA_APPROVED_PD_IMAGES` 白名单（[`validate_pd_split_image`](../../crates/nebula-common/src/model_deployment.rs#L258)，见 [`../arch/pool.md` §部署产物绑定](../arch/pool.md#部署产物绑定评审-4-修正)）。
    **把复杂度全部收敛为启动前的“静态校验约束”，让运行时的热路径极度简单。**
 3. **“只发 Hint + 随时可重算”的弱耦合契约（替代分布式事务）**
    所有跨组件信号（ZMQ KV 事件、`nebula-indexd` 快照、controller `/lookup`）**只做路由偏置（Hint），不做正确性依赖**。哪怕中间存储被杀、网络黑洞、索引清空，Decode 副本无非是 Miss 后自己做一次本地 Prefill（Recompute），**把分布式强耦合的“可用性风险”降级成了单纯的“延迟退化”**。
@@ -170,7 +170,7 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
 
 - **S1（引擎内 Stage 重构）—— 不做**：引擎进程内部的 Prefill/Decode 线程拆分、Chunked Prefill、Kernel 级流水线，属 vLLM 上游在 Zone B 的职责，Nebula 不插手。
 - **S2（跨副本 Stage 角色化编排）—— Nebula 核心做**：在控制面通过 `HardwarePool` 与 `ReplicaRole`（`prefill` / `decode`）把副本分池，用声明式 `Placement` 约束谁生产 KV、谁消费 KV，并在 Router 侧按 `warm / cold` 信号做阶段分流。
-- **S3（共享/分层 KV 中间存储）—— 借力标准组件，不自造传输**：用硬件无关的 `lmcache_server` 充当 External Shuffle Store，Nebula 只管下发连接配置（`remote_url: lm://...`）和读取块位置目录（`/lookup`），**KV 字节流永远旁路 Nebula**。
+- **S3（共享/分层 KV 中间存储）—— 借力标准组件，不自造传输**：用硬件无关的 `nebula serve kv` 充当 External Shuffle Store，Nebula 只管下发连接配置（`remote_url: lm://...`）和读取块位置目录（`/lookup`），**KV 字节流永远旁路 Nebula**。
 
 > **一句话收敛结论**：Nebula 死守 **Zone C（引擎黑盒之上）**，在 **S2（跨副本角色与路由）** 发力：不造引擎内核（S1）、不搬 KV 字节（S3）、不做单请求跨进程硬绑交接；而是用**“部署期硬约束 + 统一哈希不变量 + 可重算的共享中间层”**，以零强耦合的方式拿到跨副本 KV 复用与 PD 隔离的收益。
 
@@ -178,7 +178,7 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
 
 ## 11. 2026 LLM Serving 技术趋势参照与 Nebula 落点映射
 
-> 参照基线：外部开源推理编排框架（[ai-dynamo/dynamo](https://github.com/ai-dynamo/dynamo) `v1.4.2`、[llm-d/llm-d](https://github.com/llm-d/llm-d) `v0.9.0`、[vllm-project/aibrix](https://github.com/vllm-project/aibrix)、[kvcache-ai/Mooncake](https://github.com/kvcache-ai/Mooncake)、[sgl-project/sglang](https://github.com/sgl-project/sglang)、[LMCache/LMCache](https://github.com/LMCache/LMCache)）与内部测试台（DGX Spark / 8×5090）实测笔记。
+> 参照基线：外部开源推理编排框架（[ai-dynamo/dynamo](https://github.com/ai-dynamo/dynamo) `v1.4.2`、[llm-d/llm-d](https://github.com/llm-d/llm-d) `v0.9.0`、[vllm-project/aibrix](https://github.com/vllm-project/aibrix)、[kvcache-ai/Mooncake](https://github.com/kvcache-ai/Mooncake)、[sgl-project/sglang](https://github.com/sgl-project/sglang)、[Nebula KV/Nebula KV](https://github.com/Nebula KV/Nebula KV)）与内部测试台（DGX Spark / 8×5090）实测笔记。
 > 目的：用 **Zone A/B/C** 与 **Stage S1/S2/S3** 标尺，将最新技术趋势拆解为 **（1）战略印证、（2）Zone C / S2 数据面可直接吸收的高 ROI 改进、（3）L2/L3/L4 控制面物理规则、（4）Zone A/B 仅靠镜像与兼容矩阵纳管的边界清单**。
 
 ### 11.1 战略印证：分布式 Serving 的“趋同演化”与 Agent 负载启示
@@ -190,7 +190,7 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
    |---|---|---|
    | **1. 网关与选路解耦**（Envoy `ext_proc` + GAIE `InferencePool` / EPP） | L7 网关对显存状态失明；选路需感知 Token/KV | ✅ 已具备：Gateway/嵌入式 Router 消费规范化 `/endpoints/` 与 `/stats/`（见 [`../arch/control-plane-adapters.md`](../arch/control-plane-adapters.md)） |
    | **2. 固定块哈希 + 异步事件流前缀索引**（16/64-token Block Hash + ZMQ/gRPC 事件 + 本地无锁树/表） | 集中式查表网络延迟爆炸；Round-Robin 破坏 Prefix Cache 局部性 | ✅ 已落地：[`kv_hash.rs`](../../crates/nebula-router/src/kv_hash.rs)（16-token `sha256_cbor`）+ [`kv_events.rs`](../../crates/nebula-router/src/kv_events.rs)（ZMQ `BlockStored`）+ [`indexd.rs`](../../crates/nebula-router/src/bin/indexd.rs) |
-   | **3. 跨机 KV 传输接口归一**（`vLLM KVConnector` + NIXL / LMCache / Mooncake Store） | 跨机 HBM/DRAM/远端池缺乏统一异步原语 | ✅ 已落地：选用硬件中立的 `LMCacheConnectorV1` + `lmcache_server`（`lm://` 纯 TCP），不绑 NVIDIA 专属 NIXL（见 [`engines.md` §7](engines.md#7-pd-分离传输选型与引擎版本钉死batch-3-第一步2026-10-11)） |
+   | **3. 跨机 KV 传输接口归一**（`vLLM KVConnector` + NIXL / Nebula KV / Mooncake Store） | 跨机 HBM/DRAM/远端池缺乏统一异步原语 | ✅ 已落地：选用硬件中立的 `Nebula KV` + `nebula serve kv`（`lm://` 纯 TCP），不绑 NVIDIA 专属 NIXL（见 [`engines.md` §7](engines.md#7-pd-分离传输选型与引擎版本钉死batch-3-第一步2026-10-11)） |
    | **4. PD 角色分池与短请求旁路**（Prefill 池小 TP 算力密集 vs Decode 池带宽密集 + Threshold Gating） | 长 Prefill 阻塞 Decode TPOT；短请求跨机传输得不偿失 | ✅ `pd_split` v1 角色路由已落地（[`../arch/pool.md`](../arch/pool.md)）；短请求旁路与多 owner 联合打分代码与单测已合入（⏳ 待真机 A/B 验收，见 §11.2） |
    | **5. SLO 驱动的二元曲面规划**（看 `ISL/OSL + TTFT/TPOT` 而非 GPU `SM_UTIL`） | Decode 受限于显存带宽，带宽 100% 满载时 `SM_UTIL` 仅 ~25%，传统 HPA 失效 | ✅ 代码与单测已合入（⏳ 待真机 A/B 验收）：[`slo.rs`](../../crates/nebula-common/src/slo.rs) + [`router_metrics.rs`](../../crates/nebula-control/src/router_metrics.rs) + [`capacity.rs`](../../crates/nebula-common/src/capacity.rs) 按 TTFT vs TPOT/KV 水位输出 `scale_prefill_pool` / `scale_decode_pool`（见 §11.3） |
    | **6. 分级 KV 池与网关侧主动削峰**（Tiered KVBM + 基于 KV 饱和度的 QoS Load Shedding） | KV 触顶触发引擎内 Recompute 导致吞吐雪崩 | ✅ 已落地：Gateway 有界公平队列（[`queue.rs`](../../crates/nebula-common/src/queue.rs)）+ Router `KV_CACHE_OVERLOAD_THRESHOLD`（[`lib.rs`](../../crates/nebula-router/src/lib.rs)） |
@@ -211,12 +211,12 @@ Dynamo / llm-d 偏底层算力基础设施，纯开源 LMCache / Mooncake 缺企
 - **技术原理与行业参照（[llm-d](https://github.com/llm-d/llm-d) / [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo)）**：
   并非所有冷请求都值得走 PD 分离或远端 KV 检索。当一个请求的未命中 Prompt 长度很短（`Uncached_Prompt_Length < Threshold`）且 Decode 节点算力有富余时，走远端 lookup/传输的固定开销（或把短请求全部挤到 Prefill 池排队）反而得不偿失；此时应直接旁路到 Decode 节点做原地 **Chunked Prefill + Decode**。
 - **Nebula 现状痛点**：
-  1. 在 [`engines.md` §7.4](engines.md#74-cuda-侧-lmcache-tcp-pd-实测2026-10-1185090) 中我们已实测发现：LMCache 默认 `chunk_size=256`，**< 256 tokens 的短 Prompt 根本不会触发远端 chunk 命中**；
+  1. 在 [`engines.md` §7.4](engines.md#74-cuda-侧-nebula-kv-tcp-pd-实测2026-10-1185090) 中我们已实测发现：Nebula KV 默认 `chunk_size=256`，**< 256 tokens 的短 Prompt 根本不会触发远端 chunk 命中**；
   2. 在 [`../arch/pool.md` §收益 A/B](../arch/pool.md#收益-ab-2026-07-13客户端口径评估建议-3) 中，1:1 的 `pd_split` 在冷启动场景比 `replicated` 慢（3.15 vs 3.72 rps），正是因为所有 `warm == false` 的请求被一刀切塞进单个 `Prefill` 副本串行排队。
 - **对应代码触点与改造方案**：
   - **触点**：[`crates/nebula-router/src/lib.rs`](../../crates/nebula-router/src/lib.rs)（`Router::controller_warm` 与 `Router::route_internal` 的 `pd_split` 分支）。
-  - **设计**：引入阈值配置 `NEBULA_PD_BYPASS_TOKENS`（默认 `256`，对齐 LMCache chunk 大小）：
-    1. 当请求分词长度 `token_ids.len() < NEBULA_PD_BYPASS_TOKENS` 时，`controller_warm` 直接短路返回，**省掉一次对 `lmcache_controller:9000/lookup` 的 HTTP POST**；
+  - **设计**：引入阈值配置 `NEBULA_PD_BYPASS_TOKENS`（默认 `256`，对齐 Nebula KV chunk 大小）：
+    1. 当请求分词长度 `token_ids.len() < NEBULA_PD_BYPASS_TOKENS` 时，`controller_warm` 直接短路返回，**省掉一次对 `nebula serve kv:9000/lookup` 的 HTTP POST**；
     2. 在 `route_internal` 中，若属于短请求且 `Decode` 池候选副本具有新鲜 `/stats/` 且排队深度满足 `pending_requests == 0 || pending_requests <= min_prefill_pending`（空闲或队列不深于最闲 Prefill 副本），则过滤至满足条件的 Decode 候选直接原地完成，避免单点打爆 `Prefill` 池。
     3. 暴露计数器 `nebula_router_pd_short_bypass_total` 保持可观测。
 

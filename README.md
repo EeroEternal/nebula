@@ -44,7 +44,8 @@ All 10 crates live under `crates/` with zero PostgreSQL and zero Web UI dependen
 | `crates/cli` (`nebula`) | Single-binary unified CLI (`nebula up`, `nebula serve meta\|scheduler\|router\|gateway\|mcp\|node`, `plan`, `apply`, `observe`, `top`, `benchmark`, `context`, `completions`) |
 | `crates/meta` (`metad`) | Pluggable `MetaStore`: in-memory, CRC32 WAL+Snapshot, 3-node OpenRaft HA with ephemeral telemetry fast-path (`/stats/`, `/download_progress/`), Prefix Router, Watch Fan-out Cache Proxy, and optional etcd compatibility |
 | `crates/common` | Shared domain types: placement, endpoints, pools, KV governance, SLOs, admission, quota sharding, auth, telemetry |
-| `crates/control` | Shared control-plane services (models, deployments, operations, pools, LMCache controller, SLO/canary evaluation) |
+| `crates/control` | Shared control-plane services (models, deployments, operations, pools, Nebula KV client, SLO/canary evaluation) |
+| `crates/kv` | Native Rust KV Cache Manager (`nebula serve kv`: L1 DRAM / L2 NVMe storage, cross-replica prefix dedup, lookup/pin/unpin/clear) |
 | `crates/gateway` | OpenAI (`/v1/*`) & Anthropic (`/v1/messages`) data plane + `/platform/v1/*` control API + MetaStore-backed API keys & webhooks + optional embedded router |
 | `crates/router` | KV-prefix & session-affinity routing, `pd_split`, Tool-Pause L1 pinning, circuit breaker, P2C + cold-start ramp |
 | `crates/scheduler` | Leader-elected `/deployments/` → `/placements/` reconciler with CAS fencing and pool/platform filtering |

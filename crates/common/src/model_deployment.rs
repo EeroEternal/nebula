@@ -279,13 +279,13 @@ pub fn nebula_kv_instance_env(model_uid: &str, replica_id: u32) -> Vec<(&'static
     ]
 }
 
-/// Deepest `["<Backend>", n]` entry belonging to `model_uid`'s instances in a
-/// `lmcache_controller` `/lookup` response.
+/// Deepest `["<Tier>", n]` entry belonging to `model_uid`'s instances in a
+/// Nebula KV manager `/v1/kv/lookup` response.
 ///
-/// Instances registered via [`lmcache_instance_id`] are named `{model_uid}-{replica_id}`,
+/// Instances registered via [`kv_instance_id`] are named `{model_uid}-{replica_id}`,
 /// so filtering by `{model_uid}-` (or exact `model_uid`) prevents a shared
-/// `LMCacheController` from reporting another model's cached prefix as a hit for
-/// `model_uid`. Shared by both `nebula-control` and `nebula-router`.
+/// KV manager from reporting another model's cached prefix as a hit for
+/// `model_uid`. Shared by both `control` and `router`.
 pub fn max_matched_tokens_for_model(v: &serde_json::Value, model_uid: &str) -> u64 {
     let prefix = format!("{model_uid}-");
     fn scan(value: &serde_json::Value, model_uid: &str, prefix: &str) -> Option<u64> {

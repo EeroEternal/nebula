@@ -39,7 +39,7 @@ const KV_CACHE_OVERLOAD_THRESHOLD: f64 = 0.95;
 
 /// Default prompt-token threshold below which `pd_split` skips controller
 /// `/lookup` and routes directly to an unsaturated Decode replica (Batch 5.1,
-/// aligned with LMCache's 256-token chunk boundary).
+/// aligned with Nebula KV's 256-token chunk boundary).
 pub const DEFAULT_PD_BYPASS_TOKENS: usize = 256;
 
 /// Default `NEBULA_PD_PREFILL_SPILLOVER_PENDING` (0 = disabled by default so
@@ -214,7 +214,7 @@ pub struct Router {
     /// pd_split controller warm-lookup cache: (model, sha256(token_ids)) → (matched_tokens, ts).
     pd_warm_cache: DashMap<(String, [u8; 32]), (u64, u64)>,
     /// pd_split remote matched token depth keyed by (model_uid, first_block_hash) → (matched_tokens, ts),
-    /// used to credit `saved_prefill_tokens` when `LMCacheConnectorV1` disables local ZMQ kv-events.
+    /// used to credit `saved_prefill_tokens` when remote KV lookup reports a warm prefix.
     pd_warm_tokens_by_prefix: DashMap<(String, [u8; 32]), (u64, u64)>,
     pd_lookup_total: AtomicU64,
     /// Set once when the cold-streak alarm has been logged for this process.
@@ -1912,8 +1912,8 @@ impl Router {
         // chain is built on for this model), and only the selected replica's matched depth
         // counts - a deeper owner that we did not route to saved nothing. When `pd_split`
         // routes a controller-warm request to a Decode replica that retrieves from remote
-        // `lm://` (where `LMCacheConnectorV1` disables local ZMQ `kv-events`), credit the
-        // matched token count reported by `lmcache_controller` `/lookup`.
+        // remote Nebula KV store (when local ZMQ `kv-events` are absent), credit the
+        // matched token count reported by Nebula KV manager `/v1/kv/lookup`.
         let local_matched_blocks = scoped_prefix_matches
             .as_ref()
             .and_then(|m| m.get(&selected.replica_id).copied())
@@ -2576,7 +2576,7 @@ mod plan_version_tests {
         assert_eq!(max_matched_tokens(&nested), Some(569));
         let flat: serde_json::Value = serde_json::json!({
             "event_id": "x",
-            "lmcache_default_instance": ["LocalCPUBackend", 512]
+            "default_kv_instance": ["L1Dram", 512]
         });
         assert_eq!(max_matched_tokens(&flat), Some(512));
         // No match → 0 / absent → None
@@ -2587,24 +2587,24 @@ mod plan_version_tests {
         // Multiple instances → the deepest match wins
         let multi: serde_json::Value = serde_json::json!({
             "event_id": "x",
-            "layout_info": { "a": ["LocalCPUBackend", 256], "b": ["LocalCPUBackend", 569] }
+            "layout_info": { "a": ["L1Dram", 256], "b": ["L1Dram", 569] }
         });
         assert_eq!(max_matched_tokens(&multi), Some(569));
 
         // Router lookup filters by model prefix (`{model_uid}-*`) so a second
-        // model sharing the same LMCacheController cannot trigger a false warm hit.
+        // model sharing the same Nebula KV manager cannot trigger a false warm hit.
         let shared_ctrl: serde_json::Value = serde_json::json!({
             "event_id": "LookupShared",
             "layout_info": {
-                "qwen25-7b-0": ["LocalCPUBackend", 512],
-                "llama3-8b-0": ["LocalCPUBackend", 2048]
+                "qwen25-7b-0": ["L1Dram", 512],
+                "llama3-8b-0": ["L1Dram", 2048]
             }
         });
         assert_eq!(
             lookup_matched_tokens_for_router(
                 &shared_ctrl,
                 "qwen25-7b",
-                Some("lmcache_default_instance")
+                Some("default_kv_instance")
             ),
             512
         );
@@ -2612,15 +2612,15 @@ mod plan_version_tests {
             lookup_matched_tokens_for_router(
                 &shared_ctrl,
                 "mistral-7b",
-                Some("lmcache_default_instance")
+                Some("default_kv_instance")
             ),
             0,
-            "unrelated model on shared controller must not inherit another model's warm tokens"
+            "unrelated model on shared KV manager must not inherit another model's warm tokens"
         );
         assert_eq!(
-            lookup_matched_tokens_for_router(&flat, "qwen25-7b", Some("lmcache_default_instance")),
+            lookup_matched_tokens_for_router(&flat, "qwen25-7b", Some("default_kv_instance")),
             512,
-            "single-instance legacy key lmcache_default_instance still resolves when configured"
+            "single-instance fallback key resolves when configured"
         );
     }
 
@@ -2770,7 +2770,7 @@ mod plan_version_tests {
         // earlier turn and r0 later stored H again). Under both LeastPending and
         // PrefixAffinity, a warm request for H must prefer Decode r2 (Tier-1
         // Node-local GPU hit, skipping TCP KV shuffle) over Decode r1 (which
-        // would have to pull KV over TCP from LMCacheServer), without counting
+        // would have to pull KV over HTTP from Nebula KV store), without counting
         // an owner_unavailable fallback.
         for strategy in [
             Box::new(strategy::LeastPending) as Box<dyn RoutingStrategy>,
@@ -3568,7 +3568,7 @@ mod tool_call_scanner_tests {
 
     #[test]
     fn tool_pause_pin_prefix_is_chunk_aligned_and_per_replica() {
-        // LMCache keys/pins KV in 256-token chunks: a shorter prefix has nothing to pin.
+        // Nebula KV keys/pins KV in 256-token chunks: a shorter prefix has nothing to pin.
         assert_eq!(pin_prefix_len(0, 4096), 0);
         assert_eq!(pin_prefix_len(255, 4096), 0);
         assert_eq!(pin_prefix_len(256, 4096), 256);

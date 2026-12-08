@@ -1,6 +1,6 @@
 //! Nebula native Rust KV Cache Management module (`crates/kv`).
 //!
-//! Replaces external LMCache components with a unified Rust crate providing:
+//! Unified Rust crate providing:
 //! - [`store::TieredKvStore`]: L1 Host DRAM + L2 Local NVMe/Disk tensor storage
 //!   with LRU eviction, pin leases, and per-tenant byte quotas.
 //! - [`manager::NebulaKvManager`]: unified prefix lookup, pin/unpin/clear

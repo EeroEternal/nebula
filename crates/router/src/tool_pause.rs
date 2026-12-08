@@ -144,12 +144,7 @@ impl Router {
     /// Pin the resumed session's spine prefix in L1 on the replica that answered.
     ///
     /// Triggered only by the *server-observed* `tool_calls` signal (never a client hint),
-    /// and only meaningful for LMCache-backed deployments. LMCache has no unpin endpoint:
-    /// `POST /pin` is a lease released by `pin_timeout_sec` (or engine restart), which is
-    /// exactly the pause window. There is deliberately **no** renewal/unpin path —
-    /// re-pinning after a pause cannot recover KV that already expired during it, and the
-    /// lease would leak L1 otherwise (measured: a pin survives L1 LRU pressure until the
-    /// lease expires, an unpinned prefix is evicted; `docs/dev/kv-governance.md` §4.3).
+    /// and issued to Nebula KV manager's `POST /v1/kv/pin` with a bounded TTL lease.
     ///
     /// Spawned off the response path: a controller round-trip must never add latency, and
     /// every outcome (ok / failed / skipped) is counted so silent degradation is visible.

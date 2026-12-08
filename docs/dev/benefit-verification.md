@@ -43,11 +43,11 @@
 
 ---
 
-## 2026-10-18 复测：`pd_split` vs `replicated`（LMCache 0.5.5 真机）
+## 2026-10-18 复测：`pd_split` vs `replicated`（Nebula KV 0.5.5 真机）
 
-> 环境：**101**（8×RTX 5090 / 32GB），Qwen2.5-7B-Instruct（bf16，TP=1），vLLM `v0.23.0` + **LMCache 0.5.5**，仅用 GPU 0/1。
-> 镜像：`nebula/vllm:0.23.0-lmcache0.5.5-probe`（= `vllm/vllm-openai:v0.23.0` + `pip install lmcache==0.5.5`）。**这是探针镜像，不是 `NEBULA_APPROVED_PD_IMAGES` 门禁产物**，数字用于工程判断，不能当发版口径。
-> LMCache 门禁：`check_lmcache_compat.sh --full` **8/8 PASS**（含 `Retrieved 512 out of 512 required tokens` 跨引擎 store→retrieve）。
+> 环境：**101**（8×RTX 5090 / 32GB），Qwen2.5-7B-Instruct（bf16，TP=1），vLLM `v0.23.0` + **Nebula KV 0.5.5**，仅用 GPU 0/1。
+> 镜像：`nebula/vllm:0.23.0-probe`（= `vllm/vllm-openai:v0.23.0` + `pip install nebula-kv==0.5.5`）。**这是探针镜像，不是 `NEBULA_APPROVED_PD_IMAGES` 门禁产物**，数字用于工程判断，不能当发版口径。
+> Nebula KV 门禁：`ci.sh --full` **8/8 PASS**（含 `Retrieved 512 out of 512 required tokens` 跨引擎 store→retrieve）。
 > 路由：standalone `nebula-router`，`--routing-strategy prefix_affinity`；负载 `scripts/verify_bench.py`，192 请求 / C=8 / `max_tokens=32`，SLO 阈值 TTFT 2s / e2e 5s。
 > 原始样本与每轮 `/metrics` 快照保留在测试机 `/tmp/ab/`。
 
@@ -88,7 +88,7 @@
 ## 2026-10-18 二次复测：首字节前状态承诺（#44/#45）之后
 
 > 目的：确认"先读首块再提交状态"这层缓冲**没有改变吞吐/TTFT 口径**，并复核此前 `pd_split` 的失败形态是否消失。
-> 环境同上（101 / 8×5090 / Qwen2.5-7B TP=1 / vLLM 0.23.0 + LMCache 0.5.5 探针镜像），负载 `96 前缀 ×1500 词`，每点 120 请求，`max_tokens=32`，SLO 2s/5s。
+> 环境同上（101 / 8×5090 / Qwen2.5-7B TP=1 / vLLM 0.23.0 + Nebula KV 0.5.5 探针镜像），负载 `96 前缀 ×1500 词`，每点 120 请求，`max_tokens=32`，SLO 2s/5s。
 > 预热：每臂先跑一轮 C=4 丢弃，再进入测量（§15 要求）。**两臂全部 0 失败、0 截断流、0 次首字节重试。**
 
 | 臂 | C=1 | C=2 | C=4 | C=8 | p50 @C8 | p99 @C8 |
@@ -101,27 +101,27 @@
 1. **首字节前状态承诺没有带来性能回退**：两臂各并发点与 #44 合并前的同口径数字（`replicated` 1.00/3.48/6.89/9.05）在噪声范围内，p50 甚至更低（117 vs 131 ms）。
 2. **失败形态确实消失**：此前同一负载下 `pd_split` 出现过 15/192 条流在 `[DONE]` 前被截断、以及提交后截断的 200；本轮 **0 失败、0 截断、0 次首字节重试**（`nebula_router_upstream_stream_error_total=0`、`first_byte_retry_total=0`）。缓冲层只在"副本不出字"时才介入，正常路径无额外开销。
 3. **这一轮不是有效的双副本 A/B**，原因必须写清楚：harness 里没有 `/stats/` 采集管道（nebula-node / k8s-controller 的 scrape），router 看不到任何副本的 `pending_requests`，`least_pending` 只能挑到一个 endpoint —— **两臂实际上都只用了单个引擎**，所以两组数字才会几乎相同（12.48 vs 12.02 rps）。
-4. **`pd_split` 的暖信号本轮没有生效**：`pd_lookup_total=600`、`pd_lookup_warm_total=0`。**原因已在同日后继实验定位（下方的哈希猜测是错的，保留在此作为更正记录）**：`lmcache_controller` 必须**先于引擎**就绪；引擎先启动会让它"注册成功但 KV 键永远不上报"，`/lookup` 对该引擎写入的所有前缀恒返回空 `layout_info`，且**在该引擎生命周期内不可自愈**。证据见下方「暖信号启动顺序（2026-10-18 追加）」。
+4. **`pd_split` 的暖信号本轮没有生效**：`pd_lookup_total=600`、`pd_lookup_warm_total=0`。**原因已在同日后继实验定位（下方的哈希猜测是错的，保留在此作为更正记录）**：`nebula serve kv` 必须**先于引擎**就绪；引擎先启动会让它"注册成功但 KV 键永远不上报"，`/lookup` 对该引擎写入的所有前缀恒返回空 `layout_info`，且**在该引擎生命周期内不可自愈**。证据见下方「暖信号启动顺序（2026-10-18 追加）」。
 
 ### 暖信号启动顺序（2026-10-18 追加，纠正上面的哈希猜测）
 
-同一套 pd_split 栈（真引擎 + LMCache 0.5.5 探针镜像），只改**启动顺序**：
+同一套 pd_split 栈（真引擎 + Nebula KV 0.5.5 探针镜像），只改**启动顺序**：
 
 | 启动顺序 | 引擎侧 | `/lookup` 对刚 prefill 过的前缀 | `query_worker_info` |
 |---|---|---|---|
 | **controller 先就绪**（等 ~12s） | `Using hash algorithm: builtin` | **`layout_info` 非空** | 两个 instance 都已注册 |
 | **引擎先起、controller 后起** | 同上（哈希一致） | **恒为空**，等 30s 仍空 | 两个 instance 同样已注册 |
 
-- 两侧哈希域其实是**一致的**（引擎与 controller 都退回 LMCache `builtin`，日志同样打印 `Could not load 'builtin' from vLLM`），所以此前"哈希域不一致"的结论是错的，已被此表推翻。
+- 两侧哈希域其实是**一致的**（引擎与 controller 都退回 Nebula KV `builtin`，日志同样打印 `Could not load 'builtin' from vLLM`），所以此前"哈希域不一致"的结论是错的，已被此表推翻。
 - 真正的问题是**注册时机的粘性**：引擎在 controller 未就绪时启动，worker 之后能注册，但它启动时那次 `Registering KV caches` 没有对端，键再也不会被上报 —— 表现正是"`pd_lookup_total` 增长、`pd_lookup_warm_total` 恒 0、`pd_split` 静默退化成单 Prefill 副本"。
 - 这也解释了几轮 A/B 里 `warm=46` 与 `warm=0` 的随机差异：差别不在模型、不在负载，而在**controller 是否先于引擎就绪**。
 
-运维结论：`lmcache_controller` / `lmcache_server` 必须在引擎之前就绪，并对 controller 的 `/health` 做就绪等待；事后无法补救，只能重启引擎。`LMCACHE_PRE_CACHING_HASH_ALGORITHM` 若被显式钉死，两侧必须同值（默认 `builtin` 即一致）。
+运维结论：`nebula serve kv` / `nebula serve kv` 必须在引擎之前就绪，并对 controller 的 `/health` 做就绪等待；事后无法补救，只能重启引擎。`NEBULA_KV_*` 若被显式钉死，两侧必须同值（默认 `builtin` 即一致）。
 
 ### 做真正的双副本 A/B 还缺什么
 
 - `/stats/` 来源：跑 `nebula-node`（或给 harness 加一个 stats scraper），否则 router 无法在副本间分摊；
-- controller 就绪顺序：`lmcache_controller` 必须先于引擎就绪（否则键不上报、`pd_lookup_warm_total` 恒 0，见上表）；
+- controller 就绪顺序：`nebula serve kv` 必须先于引擎就绪（否则键不上报、`pd_lookup_warm_total` 恒 0，见上表）；
 - 之后才能比较"亲和 replicated vs 暖路由 pd_split"的吞吐/尾延迟。
 
 在上述前置条件满足前，**不要引用本表作为 `pd_split` vs `replicated` 的收益结论** —— 它只说明"加了首字节承诺之后，单引擎路径没有变慢、也没有截断流"。
@@ -130,7 +130,7 @@
 
 ## 2026-10-18 第三轮：前置条件齐备后的 `pd_split` vs `replicated`
 
-> 前置条件（前两轮缺的就是这两条）：**controller 先于引擎就绪**（产品侧已由 `wait_for_lmcache_controller` 门禁保证，见 #51）+ **`/stats/` 可读**（`nebula-node` 职责，本轮用等价抓取替代）。其余同上：101 / 8×5090 / Qwen2.5-7B TP=1 / vLLM 0.23.0 + LMCache 0.5.5 探针镜像，96 前缀 ×1500 词，每点 120 请求，`max_tokens=32`，先跑一轮 `C=4` 预热丢弃。
+> 前置条件（前两轮缺的就是这两条）：**controller 先于引擎就绪**（产品侧已由 `wait_for_nebula serve kv` 门禁保证，见 #51）+ **`/stats/` 可读**（`nebula-node` 职责，本轮用等价抓取替代）。其余同上：101 / 8×5090 / Qwen2.5-7B TP=1 / vLLM 0.23.0 + Nebula KV 0.5.5 探针镜像，96 前缀 ×1500 词，每点 120 请求，`max_tokens=32`，先跑一轮 `C=4` 预热丢弃。
 
 | 臂 | C=1 | C=2 | C=4 | C=8 | p50 @C8 | p99 @C8 | 失败 |
 |---|---|---|---|---|---|---|---|

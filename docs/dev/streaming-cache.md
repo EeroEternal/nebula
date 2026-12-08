@@ -20,7 +20,7 @@
 
 ## 3. 运维必须知道的三件事（缺一则功能静默退化）
 
-1. **`lmcache_controller` 必须先于引擎就绪。** 引擎先起会"注册成功但永不上报 KV 键"，`/lookup` 对该引擎恒冷，**只能重启引擎恢复**。产品侧已有门禁（`nebula-node` 启动前 / `k8s-controller` 建 Pod 前等 controller 端口），手工验证要等 controller 端口可连再起引擎。信号：`pd_lookup_warm_total` 恒 0 + `stage_stats_missing_total{decision="warm_signal_cold"}`。
+1. **`nebula serve kv` 必须先于引擎就绪。** 引擎先起会"注册成功但永不上报 KV 键"，`/lookup` 对该引擎恒冷，**只能重启引擎恢复**。产品侧已有门禁（`nebula-node` 启动前 / `k8s-controller` 建 Pod 前等 controller 端口），手工验证要等 controller 端口可连再起引擎。信号：`pd_lookup_warm_total` 恒 0 + `stage_stats_missing_total{decision="warm_signal_cold"}`。
 2. **`/stats/` 管道必须通**（`nebula-node` / `k8s-controller` 抓引擎 `/metrics` → `/stats/{model}/{replica}`）。它决定短请求旁路、Prefill 溢流、以及 `least_pending` 在副本间分摊。信号：`stage_stats_missing_total{decision="short_bypass"|"prefill_spillover"}`、`route_stale_stats_dropped_total`。
 3. **KV L1 配额要显式声明。** 未声明时每副本仍按 5 GB 预留宿主机内存（历史行为，保持兼容）。节点上报宿主机内存后，容量快照会给出 `kv_l1_oversubscribed`。
 
@@ -34,19 +34,19 @@
 
 | Batch 6 | 已落地 | 未落地 |
 |---|---|---|
-| 6.1 声明 | `KvSharingSpec.local_cpu_size_gb / local_disk_*` → LMCache env；宿主机内存上报；`kv_l1_oversubscribed` | `replicated` 单池的分级 Offload（`kv_sharing_env(Mixed)` 仍返空） |
+| 6.1 声明 | `KvSharingSpec.local_cpu_size_gb / local_disk_*` → Nebula KV env；宿主机内存上报；`kv_l1_oversubscribed` | `replicated` 单池的分级 Offload（`kv_sharing_env(Mixed)` 仍返空） |
 | 6.2 隔离 | — | 租户 `cache_salt`（需引擎侧 hash 域配合） |
-| 6.3 预热/钉住 | `LmcacheController`（lookup/pin/clear）+ BFF `POST /api/v2/models/{uid}/cache/{lookup,pin,clear,warmup}` | 控制台入口、定时预热、warmup 后自动 pin（缺 token ids） |
+| 6.3 预热/钉住 | `KvManagerClient` + `crates/kv`（lookup/pin/unpin/clear） | 定时预热、warmup 后自动 pin |
 | 6.4 记账 | `nebula_router_saved_prefill_tokens_total`（保守口径：被服务副本实际持有块 × 16） | 租户报表、`$` 折算（缺每模型单价输入） |
-| 6.5 运维/门禁 | — | lmcache 守护自愈、CacheBlend 仅 Dense 的兼容门禁 |
+| 6.5 运维/门禁 | — | nebula-kv 守护自愈、CacheBlend 仅 Dense 的兼容门禁 |
 
 缓存写入器（哪些副本该声明/预热/清理）在 `kv-governance.md` 的「声明·隔离·预热·记账」四段里定义；本页只说**当前是否可用**。
 
 ## 6. 如何复现上面的数字
 
-测试机保留：`nebula/vllm:0.23.0-lmcache0.5.5-probe`（vLLM 0.23.0 + lmcache 0.5.5）、`~/models/Qwen2.5-7B-Instruct`、`~/nebula-tok/qwen/`（router 分词器）、`~/ab3.sh`（A/B：controller 先就绪 + `/stats/` 写入 + C 扫描）、`~/stats_writer.py`（替代 `nebula-node` 的 stats 抓取，**仅 harness 用**）。
+测试机保留：`nebula/vllm:0.23.0-probe`（vLLM 0.23.0 + nebula-kv 0.5.5）、`~/models/Qwen2.5-7B-Instruct`、`~/nebula-tok/qwen/`（router 分词器）、`~/ab3.sh`（A/B：controller 先就绪 + `/stats/` 写入 + C 扫描）、`~/stats_writer.py`（替代 `nebula-node` 的 stats 抓取，**仅 harness 用**）。
 
-顺序：etcd → `lmcache_server` → `lmcache_controller`（等端口）→ 引擎 → stats 写入 → router。任何一步顺序错，`pd_lookup_warm_total` 与 `stage_stats_missing_total` 会立刻告诉你是哪一步。
+顺序：etcd → `nebula serve kv` → `nebula serve kv`（等端口）→ 引擎 → stats 写入 → router。任何一步顺序错，`pd_lookup_warm_total` 与 `stage_stats_missing_total` 会立刻告诉你是哪一步。
 
 ## 7. 门禁
 

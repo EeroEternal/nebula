@@ -288,8 +288,8 @@ curl -s http://127.0.0.1:8081/v1/score \
 | 组件 | 钉死版本 | 升级门禁 |
 |------|----------|----------|
 | nebula 控制面 | workspace 版本（当前 1.10.0） | `./scripts/ci.sh`（本地全量） |
-| vLLM 引擎镜像 | `vllm/vllm-openai:v0.23.0` | `./scripts/check_lmcache_compat.sh`（quick） |
-| lmcache（镜像内 pip 升级） | ≥ 0.5.5（0.4.6 无 NIXL 路径崩溃） | 同上 + `--full`（改 pin/镜像时必跑） |
+| 引擎镜像（vLLM / SGLang / zstep） | 任意受支持引擎版本 | `cargo test -p kv` / `nebula serve kv` |
+| Nebula KV Manager（`crates/kv`） | 内置于 `nebula` 单二进制 | `nebula serve kv --listen 0.0.0.0:9000` |
 | etcd | `quay.io/coreos/etcd:v3.5.17` | `etcdctl endpoint health` |
 | kv-events 线上格式 | v0.23 字节级校准（map-form/int-hash） | 换引擎版本 = 重跑 prefix-affinity §5 校准 |
 
@@ -312,17 +312,17 @@ curl -s http://127.0.0.1:8081/v1/score \
 | `NEBULA_INDEXD_SNAPSHOT_SECS` | indexd | 快照周期（Router 重启自愈） | `60` |
 | `NEBULA_ROUTER_KV_EVENTS_SINK_BIND` | 副本 Router | 收 indexd/对端推送 | `tcp://0.0.0.0:5583` |
 | `NEBULA_ROUTER_KV_EVENTS_PUSH_TO` | 采集 Router | HA 扇出（不用 indexd 时） | 对端 sink 列表 |
-| `NEBULA_APPROVED_PD_IMAGES` | BFF / CLI / Scheduler / k8s-controller | `topology=pd_split` 允许运行的精确镜像字符串白名单（逗号分隔精确匹配，建议仅填入经过门禁的固定版本/digest 镜像而非浮动 tag） | `pd_split` 必填（如 `nebula/vllm:0.23.0-lmcache0.5.5`） |
+| `NEBULA_KV_MANAGER_URL` | Router / Control / Node / K8s | 原生 Rust Nebula KV Manager 基地址（`http://host:9000`），用于 `/v1/kv/{lookup,pin,unpin,clear}` 与共享 chunk 读写 | 启用 `kv_sharing` 时必填 |
 | `NEBULA_PD_BYPASS_TOKENS` | Router | `pd_split` 短请求直通 Decode 池的 prompt token 阈值（需 Decode 副本有新鲜 `/stats/` 且 `pending_requests == 0` 或 `<= min_prefill_pending`） | `256`（设为 `0` 关闭） |
 | `NEBULA_PD_PREFILL_SPILLOVER_PENDING` | Router | `pd_split` 冷请求在 Prefill 池积压达阈值（`min_prefill_pending >= 阈值`）且某 Decode 副本有新鲜 `/stats/` 且 `pending_requests < min_prefill_pending` 时溢出直跑 Decode 的阈值 | `0`（默认关闭；显式设 `>0` 开启） |
 | `NEBULA_TOOL_PAUSE_TTL_MS` | Router | Agentic tool-call 暂停窗口内租户级 `(tenant_id, x-session-id)` 单次续接租约 TTL（毫秒） | `60000` |
 | `NEBULA_TOOL_PAUSE_PIN_TOKENS` | Router | 观测到 `tool_calls` 后 pin 的会话骨骼前缀 token 数（截到 256 整数倍；`0` 关闭，`<256` 无法 pin）。预算 ≈ `0.11 MB L1 / token`（真机实测） | `4096`（≈0.45 GB L1/会话） |
 | `NEBULA_TOOL_PAUSE_PIN` | Router | 设为 `0`/`false` 关闭 Tool-Pause 自动 pin，但保留 controller 配置 | 不设（有 controller 即启用） |
-| `NEBULA_LMCACHE_CONTROLLER_BASE_URL` | Router / BFF | `lmcache_controller` 基地址（`http://host:9000`）；Router 未设时会从 `NEBULA_PD_SPLIT_LOOKUP_URL` 去掉 `/lookup` 推导 | 未设 = 不 pin |
-| `pin_timeout_sec`（`KvSharingSpec` 字段，非环境变量） | 执行面（引擎 env `LMCACHE_PIN_TIMEOUT_SEC`） | pin 租约 TTL：LMCache **没有 unpin**，只能靠它过期（30–1800 s 校验）。小于停顿就保护不住，过大则 L1 被占满 | 未声明 = LMCache 默认 `300` |
+| `NEBULA_KV_MANAGER_URL`（Tool-Pause） | Router | Nebula KV Manager 基地址（`http://host:9000`）；Router 未设时会从 `NEBULA_PD_SPLIT_LOOKUP_URL` 去掉 `/lookup` 推导 | 未设 = 不 pin |
+| `pin_timeout_sec`（`KvSharingSpec` 字段，非环境变量） | 执行面（引擎 env `NEBULA_KV_PIN_TIMEOUT_SEC`） | pin 租约 TTL（30–1800 s 校验），同时支持显式 `POST /v1/kv/unpin` 提前释放 | 未声明 = 默认 `300` |
 | `pin_budget_gb`（`KvSharingSpec` 字段，非环境变量） | 控制面（容量估算） | 每个副本留给 Tool-Pause pin 的额度，**从 `local_cpu_size_gb` 里减**（pin 不可驱逐，占的是工作集）；必须 `< local_cpu_size_gb`；≥ 一半时容量快照输出 `kv_l1_pin_reserve_high` | 未声明 = 不估算 pin 压力 |
 
-**`pd_split` 的启动顺序**：`lmcache_controller` / `lmcache_server` 必须先于引擎就绪 —— 设了 `NEBULA_LMCACHE_CONTROLLER_URL` 时，`nebula-node`（引擎启动前）与 `k8s-controller`（建 Pod 前）会**等 controller 的 TCP 端口可连**，超时（`NEBULA_LMCACHE_CONTROLLER_WAIT_MS`，默认 node 60s / controller 30s）则本次不启动、下一轮重试。引擎先起时 worker 能注册但**不会上报 KV 键**，`/lookup` 恒返回空、`pd_lookup_warm_total` 恒 0，`pd_split` 静默退化为单 Prefill 副本，**且只能靠重启引擎恢复**。路由器在连续 50 次全冷后打一条警告并计入 `stage_stats_missing_total{decision="warm_signal_cold"}`。
+**共享 KV / `pd_split` 的启动顺序**：`nebula serve kv` 必须先于引擎就绪 —— 部署声明 `kv_sharing` 时，`node`（引擎启动前）与 `k8s-controller`（建 Pod 前）会**等 `NEBULA_KV_MANAGER_URL` 的 TCP 端口可连**，超时（`NEBULA_KV_MANAGER_WAIT_MS`，默认 node 60s / controller 30s）则本次不启动、下一轮重试。路由器在连续 50 次全冷后打一条警告并计入 `stage_stats_missing_total{decision="warm_signal_cold"}`。
 
 **先看有没有 stats**：`pd_split` 的短请求旁路、Prefill 溢流、以及 `least_pending` 在副本间分摊，全部依赖 `/stats/{model_uid}/{replica_id}`（由 `nebula-node` 或 `k8s-controller` 抓引擎 `/metrics` 写入）。指标 `nebula_router_stage_stats_missing_total` 非零或 `nebula_route_stale_stats_dropped_total` 持续增长，就说明这套管道没通 —— 此时任何 `pd_split` 的收益数字都不成立。
 
@@ -365,8 +365,8 @@ etcdctl snapshot restore /backup/etcd-xxx.db --data-dir /var/lib/etcd-restore
 3. `./scripts/nebula-stack.sh restart-control-plane`（仅滚动重启 Router / Gateway / BFF / k8s-controller，保留 etcd 中的 `/deployments/{model_uid}` 期望与运行中的引擎 Pod；注意不要使用 `stop`，`stop` 为全栈下线，会删除 deployment 期望与模型 Pod）；
 4. 验证：`probe_stack.sh` + 发一条推理请求 + Router `/metrics` 无 error 计数增长。
 
-**升级（引擎镜像/lmcache）**：
-1. 过 `check_lmcache_compat.sh`（改 pin 必跑 `--full`）；
+**升级（引擎镜像 / Nebula KV）**：
+1. 运行 `./scripts/ci.sh` 验证 `crates/kv` 单测与端到端测试；
 2. 更新 ModelSpec 的 `docker_image` → controller 感知 → pod 重建（声明式，无需手动删 pod）。
 
 **回滚** = 反向重跑上述步骤（版本回退 + 重启）；etcd 数据无需回滚（结构体 serde-default 向后兼容）。引擎回滚后**必须**抽查 `no_signal` 计数（线上格式校准风险点）。
@@ -472,7 +472,7 @@ retry_statuses = [404, 500, 502, 503, 504]   # 故意不含 429，见「关键�
 
 ### 缓存生命周期 API（Batch 6.3）
 
-给运维/Agent 用的 KV 缓存操作面，全部走 BFF。需要 **`NEBULA_LMCACHE_CONTROLLER_BASE_URL`**（controller 的 HTTP API，通常 `http://<host>:9000`；未配置时返回 400 并说明）。注意它与执行面用的 `NEBULA_LMCACHE_CONTROLLER_URL` **不是同一个东西** —— 后者是引擎注册用的 ZMQ monitor 端点（`LMCACHE_CONTROLLER_PULL_URL`），拿它当 HTTP 地址会把 API 调用打到 ZMQ 端口：
+给运维/Agent 用的 KV 缓存操作面，统一通过 **`NEBULA_KV_MANAGER_URL`**（`nebula serve kv` 的 HTTP API，通常 `http://<host>:9000`）：
 
 | 端点 | 权限 | 作用 |
 |------|------|------|
@@ -483,7 +483,7 @@ retry_statuses = [404, 500, 502, 503, 504]   # 故意不含 429，见「关键�
 
 - `tokens` 必须由调用方提供：控制面没有分词器；`warmup` 之所以收 prompt，是因为**只有引擎能产出 KV**，controller 只能 pin 已存在的。
 - `location` 默认 `LocalCPUBackend`（L1 DRAM 层）。
-- `pin` / `clear` 按 **`{model_uid}-{replica_id}`** 逐个实例下发（与引擎注册时 `LMCACHE_LMCACHE_INSTANCE_ID` 同一个 helper `lmcache_instance_id` 生成，两边不会漂）；返回体带 `instances` 与逐实例 `failures`，部分失败不会被报成成功。
+- `pin` / `unpin` / `clear` 按 **`{model_uid}-{replica_id}`** 逐个实例下发（与引擎注册时 `NEBULA_KV_INSTANCE_ID` 同一个 helper `kv_instance_id` 生成，两边不会漂）；返回体带 `instances` 与逐实例 `failures`，部分失败不会被报成成功。
 - `lookup` 的命中数按 `{model_uid}-` 前缀过滤，多模型共用一个 controller 时不会把别的模型的缓存算成本模型的命中。
 - 没有 worker 注册时 `pin`/`clear` 会返回上游 500（`The number of tokens … should be the same across all workers.`），说明 shape 正确但没有可操作对象 —— 先确认引擎已注册（`query_worker_info`）。
 
