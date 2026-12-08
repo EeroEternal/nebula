@@ -47,6 +47,15 @@ pub struct Args {
     )]
     pub observe_url: String,
 
+    /// Nebula KV Cache Manager URL (`nebula serve kv`)
+    #[arg(
+        long,
+        env = "NEBULA_KV_MANAGER_URL",
+        default_value = "http://127.0.0.1:9000",
+        global = true
+    )]
+    pub kv_url: String,
+
     /// MetaStore endpoint(s): `nebula://host:2380`, `etcd://host:2379`, `local:///path`, `memory://`
     #[arg(
         long = "meta-endpoint",
@@ -114,6 +123,11 @@ pub enum Command {
     Serve {
         #[command(subcommand)]
         subcommand: crate::serve_cmd::ServeCommand,
+    },
+    /// Manage the native Rust Nebula KV Cache Manager (`stats`, `lookup`, `pin`, `unpin`, `clear`)
+    Kv {
+        #[command(subcommand)]
+        subcommand: crate::kv_cmd::KvCommand,
     },
     /// Start a zero-dependency local Nebula stack (embedded MetaStore + Scheduler + Gateway w/ embedded Router)
     Up {

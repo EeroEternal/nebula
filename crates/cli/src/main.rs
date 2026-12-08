@@ -6,6 +6,7 @@ mod config;
 mod context_cmd;
 mod error;
 mod gitops_cmd;
+mod kv_cmd;
 mod mcp_cmd;
 mod meta_cmd;
 mod node_cmd;
@@ -110,6 +111,9 @@ async fn run(mut args: Args, output: OutputFormat) -> CliResult {
                 serve_cmd::run_serve_command(other).await?;
             }
         },
+        Command::Kv { subcommand } => {
+            kv_cmd::run_kv_command(&args.kv_url, subcommand, output).await?;
+        }
         Command::Up {
             data_dir,
             meta_port,
