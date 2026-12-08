@@ -466,3 +466,134 @@ async fn cli_evolith_export_bundle_plan_and_shadow_shapes_contract() {
     let _ = std::fs::remove_file(&shapes_path);
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_kv_subcommands_contract() {
+    let mgr = Arc::new(
+        kv::NebulaKvManager::new(kv::KvStoreConfig {
+            l1_max_bytes: 1024 * 1024,
+            chunk_tokens: 16,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    // Seed two chunks for zstep-qwen-0 (32 tokens).
+    let tokens: Vec<u32> = (1..=32).collect();
+    let hashes = kv::token_chunk_hashes(&tokens, 16);
+    for h in &hashes {
+        mgr.put_chunk(
+            "zstep-qwen",
+            "zstep-qwen-0",
+            h,
+            axum::body::Bytes::from(vec![9u8; 256]),
+            Some(16),
+            None,
+        )
+        .unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, kv::build_router(mgr)).await.unwrap();
+    });
+    let kv_url = format!("http://{addr}");
+    let tokens_arg = tokens
+        .iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    // 1. nebula kv stats --json
+    let out_stats = Command::new(nebula_bin())
+        .args(["kv", "stats", "--kv-url", &kv_url, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_stats.status.success(),
+        "kv stats failed: {}",
+        String::from_utf8_lossy(&out_stats.stderr)
+    );
+    let stats_v: serde_json::Value = serde_json::from_slice(&out_stats.stdout).unwrap();
+    assert_eq!(stats_v["l1_chunks"], 2);
+    assert_eq!(stats_v["l1_bytes"], 512);
+
+    // 2. nebula kv lookup --json
+    let out_lookup = Command::new(nebula_bin())
+        .args([
+            "kv",
+            "lookup",
+            "zstep-qwen",
+            "--tokens",
+            &tokens_arg,
+            "--kv-url",
+            &kv_url,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_lookup.status.success());
+    let lookup_v: serde_json::Value = serde_json::from_slice(&out_lookup.stdout).unwrap();
+    assert_eq!(lookup_v["matched_tokens"], 32);
+
+    // 3. nebula kv pin --json
+    let out_pin = Command::new(nebula_bin())
+        .args([
+            "kv",
+            "pin",
+            "zstep-qwen-0",
+            "--tokens",
+            &tokens_arg,
+            "--tier",
+            "L1Dram",
+            "--ttl-sec",
+            "120",
+            "--kv-url",
+            &kv_url,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_pin.status.success());
+    let pin_v: serde_json::Value = serde_json::from_slice(&out_pin.stdout).unwrap();
+    assert_eq!(pin_v["num_tokens"], 32);
+
+    // 4. nebula kv unpin --json
+    let out_unpin = Command::new(nebula_bin())
+        .args([
+            "kv",
+            "unpin",
+            "zstep-qwen-0",
+            "--tokens",
+            &tokens_arg,
+            "--kv-url",
+            &kv_url,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_unpin.status.success());
+    let unpin_v: serde_json::Value = serde_json::from_slice(&out_unpin.stdout).unwrap();
+    assert_eq!(unpin_v["num_tokens"], 32);
+
+    // 5. nebula kv clear --json
+    let out_clear = Command::new(nebula_bin())
+        .args([
+            "kv",
+            "clear",
+            "zstep-qwen-0",
+            "--tier",
+            "L1Dram",
+            "--kv-url",
+            &kv_url,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_clear.status.success());
+    let clear_v: serde_json::Value = serde_json::from_slice(&out_clear.stdout).unwrap();
+    assert_eq!(clear_v["num_tokens"], 32);
+
+    server.abort();
+}
