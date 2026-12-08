@@ -1,7 +1,6 @@
 //! Tiered Rust KV tensor storage engine (L1 Host DRAM + L2 Local NVMe/Disk).
 //!
-//! Replaces external LMCache data-plane storage with a native, engine-agnostic
-//! store enforcing:
+//! Native, engine-agnostic Rust KV tensor storage engine enforcing:
 //! - Hard L1/L2 capacity limits with LRU eviction
 //! - Automatic L1 -> L2 demotion under memory pressure and L2 -> L1 promotion on hit
 //! - Pin lease protection with bounded TTL (pinned chunks are never evicted until expiry)

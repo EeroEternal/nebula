@@ -60,7 +60,7 @@ vLLM / SGLang（及各自的 production-stack router、Model Gateway）是 **Ups
 | **角色模型** | 注册 **model + role**（Prefill / Decode） | Pool 内候选；角色不是独立控制面 | disagg 角色靠 **labels** | `worker_type`：`prefill` \| `decode` \| `regular`；可选 `bootstrap_port` |
 | **鉴权** | **非核心**（发现 + 路由 + KV 事件才是） | **Gateway filters**（与 EPP 分离） | 非引擎核心 | 非引擎核心 |
 | **准入 / 流控** | 非核心 | 与 EPP **分离**（admission / flow-control 另层） | 视部署 | 视部署 |
-| **KV / cache 信号** | KV 事件总线（供 Router） | EPP 打分插件消费 | `kvaware` 需**外部信号**（如 LMCache） | cache 指标 / 前缀亲和 |
+| **KV / cache 信号** | KV 事件总线（供 Router） | EPP 打分插件消费 | `kvaware` 需**外部信号**（如 Nebula KV） | cache 指标 / 前缀亲和 |
 | **KV 传输** | 引擎间（如 NIXL），不经 Frontend 搬块 | 引擎间 | 引擎间 | 引擎间（bootstrap 握手） |
 | **可坐在谁后面** | 可挂 GAIE Endpoint Picker 之后 | 自身即 GAIE 风格 | 可被任意 OpenAI 入口反代 | 可被任意 OpenAI 入口反代 |
 | **对 Nebula 的启示** | 要 **list+watch** 的目录 + `role` + 可选信号；不要叉 Frontend | **Auth ≠ Policy ≠ Score**；EPP 不进热路径 | 引擎=UpstreamEngine；router 逻辑可对标，但信号走扩展口 | `hints.bootstrap_port`；**不**在 Nebula 合并 PD 流 |
@@ -92,7 +92,7 @@ vLLM / SGLang（及各自的 production-stack router、Model Gateway）是 **Ups
 |---|--------|--------|------|
 | 4 | **EndpointSignals** | OPTIONAL | 队列深度、KV/cache 利用率、前缀提示、inflight；供**未来**选路加权。适配器可整段 no-op |
 
-Router 已 watch etcd `/stats/`（`EndpointStats`：`pending_requests`、`kv_cache_usage`、`prefix_cache_hit_rate`）。`EndpointSignals` 是同一语义的**归一入口**，不是第二套权威。默认实现继续读 `/stats/`；Dynamo KV 事件 / LMCache / EPP 指标经适配器写入同一形状，或 no-op。
+Router 已 watch etcd `/stats/`（`EndpointStats`：`pending_requests`、`kv_cache_usage`、`prefix_cache_hit_rate`）。`EndpointSignals` 是同一语义的**归一入口**，不是第二套权威。默认实现继续读 `/stats/`；Dynamo KV 事件 / Nebula KV / EPP 指标经适配器写入同一形状，或 no-op。
 
 ### 4.3 热路径只认这三件事
 
@@ -285,7 +285,7 @@ none: etcd MetaStore ────────┘      （热路径仍只读规�
 [`data-plane-perf-optimization.md`](./data-plane-perf-optimization.md) 要砍掉 Gateway→Router 内跳、做流式 body 透传、并用 pending / KV / prefix 做加权。与本文同时成立：
 
 - 嵌入式 Router 仍只读**规范化** Endpoint 快照，不读 Dynamo 类型或 InferencePool CR。
-- Phase 3 的 KV / prefix 加权只消费 `EndpointSignals`（none 下即今日 `/stats/`），不把 LMCache / KV 事件总线链进 `reqwest` 热路径。
+- Phase 3 的 KV / prefix 加权只消费 `EndpointSignals`（none 下即今日 `/stats/`），不把 Nebula KV / KV 事件总线链进 `reqwest` 热路径。
 - 平台适配器的 list/watch 属于**同步环**（对照今日 `endpoints_sync_loop`），失败时沿用旧快照 + 重连，不得阻塞单请求。
 
 ---

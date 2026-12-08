@@ -1,6 +1,4 @@
-//! Control-plane client for the native Rust Nebula KV Cache Manager (`crates/kv`).
-//!
-//! Replaces the external LMCache controller client with [`KvManagerClient`],
+//! Control-plane client for the native Rust Nebula KV Cache Manager (`crates/kv`),
 //! wrapping [`kv::NebulaKvClient`] and mapping errors into [`ServiceError`].
 
 use kv::{KvTier, NebulaKvClient};

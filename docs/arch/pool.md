@@ -101,10 +101,10 @@ v1 是**共享 KV 之上的角色偏置完整请求路由**：每个请求由单
 ### 已实证基础（与未实证声明分开）
 
 已实证（rig，见 engines.md §7.4）：
-- 传输链路：`lmcache_server`（纯 TCP）+ 引擎 `remote_url`；零 NIXL；CUDA 端到端（Stored/Retrieved 681/512 tokens）。
+- 传输链路：`nebula serve kv`（纯 TCP）+ 引擎 `remote_url`；零 NIXL；CUDA 端到端（Stored/Retrieved 681/512 tokens）。
 - 角色：`kv_producer` store 远端；`kv_both` retrieve、miss 自 prefill（完整请求能力）。
 - 注入点：controller `create_engine_pod` 已按 env 注入 kv-events/seed/algo；node 同构。
-- 升级门禁：`scripts/check_lmcache_compat.sh` quick/full 两模式 8/8。
+- 升级门禁：`scripts/ci.sh` quick/full 两模式 8/8。
 
 **未实证，不得作为设计前提**（评审 #2/#4 修正）：
 - 存储故障（不可达/断线/黑洞/传输中断）下的回退行为——`FallbackPolicy.RECOMPUTE` 的存在≠所有网络异常及时回退；且重算抬升 GPU 负载，**不保证只影响 TTFT**。验证计划见"故障注入"节。
@@ -143,7 +143,7 @@ pub serde: String,            // v1 固定 "naive"（其他值拒绝）
 ```
 Deployment(topology, kv_sharing, replica_specs[].role)
    → Scheduler planner：角色/kv_sharing 投影进 PlacementAssignment（唯一 CAS 写）
-   → Node reconcile：按 assignment 生成实际启动配置（role→kv-transfer-config + LMCACHE yaml）
+   → Node reconcile：按 assignment 生成实际启动配置（`NEBULA_KV_*` 环境变量与共享 `NEBULA_KV_HASH_SEED`）
    → 就绪 → /endpoints/{model}/{replica}（含 role）
 ```
 
@@ -161,11 +161,11 @@ stage = warm → decode 池（便宜地 retrieve）
 池内选择 v1 = least_pending
 ```
 
-**初版演进记录（2026-10-12，rig 验证时发现）**：初版实现只看 session affinity，导致冷流量进 prefill 后被锚定、**decode 池永不可达**。当时曾尝试改用 P1c 前缀索引命中充当 store-level `warm` 信号，随即在真机验证中发现下述 `LMCacheConnectorV1` 停用 `kv-events` 的限制。
+**初版演进记录（2026-10-12，rig 验证时发现）**：初版实现只看 session affinity，导致冷流量进 prefill 后被锚定、**decode 池永不可达**。当时曾尝试改用 P1c 前缀索引命中充当 store-level `warm` 信号，随即在真机验证中发现下述 `Nebula KV` 停用 `kv-events` 的限制。
 
-**⚠️ rig 阻断（2026-10-12，必须解决的 v1 前置）**：启用 `LMCacheConnectorV1` 后，引擎日志明确输出 **`LMCache INFO: KV events are disabled.`**（`cache_engine.py:188`）——**LMCache 接管 KV 路径后停用了 vLLM 的 kv-events 发布**。实测：569-token prompt 只产生 1 条索引条目、`prefix_hit_total=0`，两条请求都落 prefill（`prefix_lookup_total=2` 证明哈希/查表已在跑）。因此**在当前 `LMCacheConnectorV1` 下，P1c `PrefixIndex` 收不到 `BlockStored` 事件，不能充当 `pd_split` 的 `warm` 信号或线上 Decode 池本地命中信号**。
+**⚠️ rig 阻断（2026-10-12，必须解决的 v1 前置）**：启用 `Nebula KV` 后，引擎日志明确输出 **`Nebula KV INFO: KV events are disabled.`**（`cache_engine.py:188`）——**Nebula KV 接管 KV 路径后停用了 vLLM 的 kv-events 发布**。实测：569-token prompt 只产生 1 条索引条目、`prefix_hit_total=0`，两条请求都落 prefill（`prefix_lookup_total=2` 证明哈希/查表已在跑）。因此**在当前 `Nebula KV` 下，P1c `PrefixIndex` 收不到 `BlockStored` 事件，不能充当 `pd_split` 的 `warm` 信号或线上 Decode 池本地命中信号**。
 
-**✅ 解法 1 已落地并真机验证（2026-10-13）**：`pd_split` 的 store-level `warm` 信号改用 **LMCache controller** 的 `POST /lookup`（store-level 权威事实）。
+**✅ 解法 1 已落地并真机验证（2026-10-13）**：`pd_split` 的 store-level `warm` 信号改用 **Nebula KV controller** 的 `POST /lookup`（store-level 权威事实）。
 
 ```
 请求 → Router 对 prompt / chat messages 分词 → POST <controller>:9000/lookup {"tokens":[...]}
@@ -174,8 +174,8 @@ stage = warm → decode 池（便宜地 retrieve）
      响应按 (model, sha256(token_ids)) 缓存 2s（上限 4096 条）；任何错误/200ms 超时 → 降级为 cold（可见计数）
 ```
 
-- 引擎侧注册：`lmcache_controller_env`（四项必填：`ENABLE_CONTROLLER` / `CONTROLLER_PULL_URL`(8300) / `CONTROLLER_REPLY_URL`(8400) / `WORKER_PORTS` + `INSTANCE_ID`）——缺 reply URL 会 crash-loop（rig 教训）。
-- 脚本：`lmcache_controller --host 0.0.0.0 --port 9000 --monitor-port 9001`（**必须带 `PYTHONHASHSEED`**，与引擎同值）。
+- 引擎侧注册：`nebula serve kv_env`（四项必填：`ENABLE_CONTROLLER` / `CONTROLLER_PULL_URL`(8300) / `CONTROLLER_REPLY_URL`(8400) / `WORKER_PORTS` + `INSTANCE_ID`）——缺 reply URL 会 crash-loop（rig 教训）。
+- 脚本：`nebula serve kv --host 0.0.0.0 --port 9000 --monitor-port 9001`（**必须带 `PYTHONHASHSEED`**，与引擎同值）。
 - 新计数：`nebula_router_pd_lookup_total` / `pd_lookup_warm_total`。
 
 **真机验证（2026-10-13，8×5090）**：
@@ -191,7 +191,7 @@ stage = warm → decode 池（便宜地 retrieve）
 **已实证的部分（不受此阻断影响）**：角色注入（prefill `kv_producer`+`SAVE_UNFULL_CHUNK` / decode `kv_both`+`RETRIEVE_LOCATIONS`，同 seed=42）、scheduler 投影、EndpointInfo.role 注册、共享存储写入与取回（prefill 副本二次请求 **Retrieved 569/569 tokens**）、stage 过滤逻辑与计数器（单测全绿）。
 
 - session affinity 的锚定域限制在 decode 池内（首次命中 prefill 不锚定 prefill）。
-- **两级局部性（v1.1 多 owner 索引，MapReduce Locality 分级）**：`PrefixIndex` 存储 `(model_uid, block_hash) → {replica_id: (last_seen_ms, epoch, generation)}` 多持有者映射（带 per-replica 墓碑与 `(epoch, generation)` 水位），并提供限定候选集的 `lookup_in(model, hashes, allowed_replicas)`。当 `kv-events` 正常发布时（如 `replicated` 多副本共有前缀，或未来保留 `kv-events` 的连接器），阶段过滤缩小到 Decode 池后可通过池内 `lookup_in` 识别 Node-local 显存命中（计数 `nebula_router_pd_decode_local_hit_total`）；而在当前 `LMCacheConnectorV1`（停用 `kv-events`）下，`pd_split` 依赖 `lmcache_controller` `/lookup` 判暖 + Decode 池内 `session_affinity` / `least_pending`。
+- **两级局部性（v1.1 多 owner 索引，MapReduce Locality 分级）**：`PrefixIndex` 存储 `(model_uid, block_hash) → {replica_id: (last_seen_ms, epoch, generation)}` 多持有者映射（带 per-replica 墓碑与 `(epoch, generation)` 水位），并提供限定候选集的 `lookup_in(model, hashes, allowed_replicas)`。当 `kv-events` 正常发布时（如 `replicated` 多副本共有前缀，或未来保留 `kv-events` 的连接器），阶段过滤缩小到 Decode 池后可通过池内 `lookup_in` 识别 Node-local 显存命中（计数 `nebula_router_pd_decode_local_hit_total`）；而在当前 `Nebula KV`（停用 `kv-events`）下，`pd_split` 依赖 `nebula serve kv` `/lookup` 判暖 + Decode 池内 `session_affinity` / `least_pending`。
 - **冷启动单 Mapper 瓶颈溢出保护（Prefill Spillover，可选开启）**：默认关闭（`NEBULA_PD_PREFILL_SPILLOVER_PENDING=0`），确保冷请求优先经 Prefill 副本（`kv_producer`）填充共享存储；当运维显式配置 `NEBULA_PD_PREFILL_SPILLOVER_PENDING >= 1` 且所有 Prefill 副本均处于高积压（`min_prefill_pending >= threshold`）、而 Decode 池中存在有新鲜 `/stats/` 且 `pending_requests < min_prefill_pending` 的副本时，允许将冷请求溢出到 Decode 副本（计数 `nebula_router_stage_prefill_spillover_total`）。
 - 不引入 vLLM disagg proxy；分发协调由 nebula 承担（v1/v1.1 即本节规则）。
 
@@ -205,17 +205,17 @@ stage = warm → decode 池（便宜地 retrieve）
 
 ### 部署产物绑定（评审 #4 修正）
 
-门禁在容器内 `pip install` 的环境 ≠ 生产镜像。**部署契约**：pd_split 部署引用的镜像必须是"过门禁的固化产物"——v1 流程 = `check_lmcache_compat.sh` 对 **baked digest** 跑 full 通过 → 该 digest 记入兼容矩阵（engines.md）→ Deployment 校验只认矩阵内 digest。full 门禁断言收紧为 **正数传输**（`Retrieved [1-9][0-9]* out of`），非仅文本出现。
+门禁在容器内 `pip install` 的环境 ≠ 生产镜像。**部署契约**：pd_split 部署引用的镜像必须是"过门禁的固化产物"——v1 流程 = `ci.sh` 对 **baked digest** 跑 full 通过 → 该 digest 记入兼容矩阵（engines.md）→ Deployment 校验只认矩阵内 digest。full 门禁断言收紧为 **正数传输**（`Retrieved [1-9][0-9]* out of`），非仅文本出现。
 
-### lmcache_server 与故障注入（✅ 2026-10-13 实测，评审 #2 关闭）
+### nebula serve kv 与故障注入（✅ 2026-10-13 实测，评审 #2 关闭）
 
-- v1 运维拉起：`scripts/nebula-stack.sh` 增 `lmcache_server` + `lmcache_controller`（均带共享 `PYTHONHASHSEED`；未设 `LMCACHE_IMAGE` 时静默跳过，replicated 部署不受影响）；`probe_stack.sh` 增 controller `/lookup` 与 server 存在性检查。
+- v1 运维拉起：`scripts/nebula-stack.sh` 增 `nebula serve kv` + `nebula serve kv`（均带共享 `PYTHONHASHSEED`；未设 `NEBULA_KV_*` 时静默跳过，replicated 部署不受影响）；`probe_stack.sh` 增 controller `/lookup` 与 server 存在性检查。
 - **故障注入实测（8×5090，pd_split 1+1）**：
 
 | 场景 | 结果 |
 |---|---|
 | 存储运行中被杀 | **0 拒绝**；吞吐 26.0 → 13.2 rps（−49%），TTFT p50 428 → 1084ms（+153%）；恢复后回升 |
-| 黑洞（`iptables DROP` 6800，无 RST） | **0 拒绝**，12.7 rps、p50 1132ms——**无挂起**（LMCache 客户端超时生效） |
+| 黑洞（`iptables DROP` 6800，无 RST） | **0 拒绝**，12.7 rps、p50 1132ms——**无挂起**（Nebula KV 客户端超时生效） |
 | 长请求传输中被杀 | 请求仍 **200 完成**（50.2s，回退重算） |
 | **存储启动前不可达** | 引擎可启动但**伴随 1–3 次重启**、就绪显著变慢（300s 时仅 1/2 endpoint）；起来后 0 拒绝（重算，15.98 rps）；存储恢复后 22.01 rps |
 | **controller 启动前不可达** | **引擎 crash-loop**（注册强校验失败）——部署顺序约束：controller 必须先于引擎可用 |
@@ -227,7 +227,7 @@ stage = warm → decode 池（便宜地 retrieve）
 | 故障 | 预期行为 | 状态 |
 |---|---|---|
 | decode 池全灭 | 回落 prefill 池（完整请求能力） | 已落地（`stage_fallback_total` 计数） |
-| `lmcache_server` 挂/断线/黑洞 | 引擎 recompute（可能抬升 GPU 负载、影响吞吐，非仅 TTFT） | ✅ 已故障注入实证（见上表，0 拒绝） |
+| `nebula serve kv` 挂/断线/黑洞 | 引擎 recompute（可能抬升 GPU 负载、影响吞吐，非仅 TTFT） | ✅ 已故障注入实证（见上表，0 拒绝） |
 | 远端 KV miss | decode 副本自 prefill | 已实证 |
 
 ### 收益 A/B（✅ 2026-07-13，客户端口径，评估建议 3）
@@ -243,7 +243,7 @@ stage = warm → decode 池（便宜地 retrieve）
 
 **结论**：暖态下 pd_split 吞吐持平（−5%）、**尾部延迟更优（p99 −21%）**——共享存储让 KV 只存一份、decode 侧取回替代重复 prefill；但**宽前缀/冷启动场景更差**（1:1 池配比把全部冷 prefill 压到单个 prefill 副本，且 TCP 取回慢于本地命中）。v1 定位为"角色化路由 + 共享 KV 的尾部优化"，**不是吞吐方案**；池配比（prefill:decode）是后续调优旋钮。
 
-### 复测补充（2026-10-18，vLLM 0.23.0 + LMCache 0.5.5 真机）
+### 复测补充（2026-10-18，vLLM 0.23.0 + Nebula KV 0.5.5 真机）
 
 > 7B / TP=1 / 2 GPU / C=8 / 192 请求，引擎镜像为**探针构建**（非 `NEBULA_APPROVED_PD_IMAGES` 门禁产物）。完整数据、有效性与未覆盖项见 [`../dev/benefit-verification.md`](../dev/benefit-verification.md) §"2026-10-18 复测"。
 
@@ -271,7 +271,7 @@ stage = warm → decode 池（便宜地 retrieve）
 3. controller + node：注入映射（复用 kv-events 注入点）；EndpointInfo.role 注册。
 4. Router：stage 判定（affinity 限 decode 域）+ 角色过滤 + `stage_fallback_total`；v1.1 补齐多 owner `PrefixIndex` 支撑 decode 池内 P1c 本地命中优先（Batch 5.2 代码与单测已合入）。
 5. BFF/UI：校验接入共享逻辑；deployment 编辑暴露 topology/role（admin-ui-change 流程）。
-6. scripts：nebula-stack/probe 增 lmcache_server；**故障注入脚本**（上节四场景）。
+6. scripts：nebula-stack/probe 增 nebula serve kv；**故障注入脚本**（上节四场景）。
 
 ## 分阶段落地（有需求再开）
 

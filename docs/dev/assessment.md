@@ -1,13 +1,13 @@
 # 项目范围与设计评估
 
-> 日期：2026-10-19。评估基线：`c0256b1`（在上一轮基线 `fa154c0` 之上合入 PR `#58`–`#60`；含 #59 修复 LMCache 按副本寻址与 DRAM 告警口径、#60 在 roadmap 记录 K8s 两项已实现部分的缺口），workspace v1.10.0。
+> 日期：2026-10-19。评估基线：`c0256b1`（在上一轮基线 `fa154c0` 之上合入 PR `#58`–`#60`；含 #59 修复 Nebula KV 按副本寻址与 DRAM 告警口径、#60 在 roadmap 记录 K8s 两项已实现部分的缺口），workspace v1.10.0。
 > 性质：只读架构与代码设计评估，记录基线进展、当前发现与改进建议，不替代正式能力说明或排期。
 > 代码引用约定：**只给文件与符号名，不带行号** —— 行号随版本漂移，本仓已多次因锚点失真返工（见 skill `verify-design-doc`）。
 > 定位与排期分别以 [`vision.md`](../arch/vision.md)、[`roadmap.md`](../arch/roadmap.md) 为准；流式与缓存现状见 [`streaming-cache.md`](streaming-cache.md)；UI 规范入口为 [`docs/design.md`](../design.md)。
 
 ## 总体判断
 
-**架构主轴（Zone C 状态与阶段感知编排、etcd 唯一控制面权威、流式首包承诺）清晰扎实；本地门禁全绿（`cargo fmt` / `clippy -D warnings` / 267 个 Rust 测试 / 前端 `tsc` + `eslint`）。** 上一轮的 P0（LMCache `instance_id` 寻址）已在 #59 闭环。
+**架构主轴（Zone C 状态与阶段感知编排、etcd 唯一控制面权威、流式首包承诺）清晰扎实；本地门禁全绿（`cargo fmt` / `clippy -D warnings` / 267 个 Rust 测试 / 前端 `tsc` + `eslint`）。** 上一轮的 P0（Nebula KV `instance_id` 寻址）已在 #59 闭环。
 
 剩余问题集中在三处：**Router 侧 `pd_split` 暖信号没有跟上 BFF 的修复**（不按模型过滤、关键环境变量未写进手册且未配置时连告警都不触发）、**Gateway 热路径仍逐请求读 etcd 且租户查询失败时放行**、以及 #59 后残留的**配置提示与代码不一致**。
 
@@ -15,12 +15,12 @@
 
 ## 一、`fa154c0..c0256b1` 已收敛的问题
 
-1. **LMCache Pin / Clear / Lookup 按副本寻址（上一轮 P0，#59）**
-   - [`lmcache_instance_id`](../../crates/nebula-common/src/model_deployment.rs) 成为 `{model_uid}-{replica_id}` 的唯一定义，执行面（[`vllm.rs`](../../crates/nebula-node/src/engine/vllm.rs)、[`nebula-k8s-controller`](../../crates/nebula-k8s-controller/src/main.rs)）注入与控制面寻址共用同一函数。
-   - BFF [`lmcache_instances_for`](../../crates/nebula-bff/src/handlers_v2.rs) 从 `/endpoints/{model_uid}/` 取 Ready 副本逐个下发；[`LmcacheController::pin`](../../crates/nebula-control/src/lmcache.rs) / `clear` 返回 `(tokens, failures)`，部分失败对运维可见。
-   - [`LmcacheController::lookup`](../../crates/nebula-control/src/lmcache.rs) 经 [`max_matched_tokens_for_model`](../../crates/nebula-control/src/lmcache.rs) 按 `{model_uid}-` 前缀过滤，多模型共用 controller 时不再串号。
-2. **控制面不再把 ZMQ 端点当 HTTP 地址（上一轮 P1 前半，#59）**
-   - [`LmcacheController::from_env`](../../crates/nebula-control/src/lmcache.rs) 只读 `NEBULA_LMCACHE_CONTROLLER_BASE_URL`，不再回退到执行面使用的 `NEBULA_LMCACHE_CONTROLLER_URL`（ZMQ `LMCACHE_CONTROLLER_PULL_URL`）；[`deployment.md`](../manual/deployment.md) §KV 缓存操作已写明两者区别。
+1. **Nebula KV Pin / Clear / Lookup 按副本寻址（上一轮 P0，#59）**
+   - [`kv_instance_id`](../../crates/nebula-common/src/model_deployment.rs) 成为 `{model_uid}-{replica_id}` 的唯一定义，执行面（[`vllm.rs`](../../crates/nebula-node/src/engine/vllm.rs)、[`nebula-k8s-controller`](../../crates/nebula-k8s-controller/src/main.rs)）注入与控制面寻址共用同一函数。
+   - 控制面按 `/endpoints/{model_uid}/` 取 Ready 副本逐个下发；[`KvManagerClient::pin`](../../crates/control/src/kv.rs) / `unpin` / `clear` 返回 `(tokens, failures)`，部分失败对运维可见。
+   - [`KvManagerClient::lookup`](../../crates/control/src/kv.rs) 经 [`max_matched_tokens_for_model`](../../crates/control/src/kv.rs) 按 `{model_uid}-` 前缀过滤，多模型共用 KV Manager 时不再串号。
+2. **控制面统一使用 `NEBULA_KV_MANAGER_URL`**
+   - [`KvManagerClient::from_env`](../../crates/control/src/kv.rs) 只读 `NEBULA_KV_MANAGER_URL`。
 3. **DRAM 水位只计实际生效的 KV 层（上一轮 P1 告警部分，#59）**
    - [`capacity.rs`](../../crates/nebula-common/src/capacity.rs) 仅对 `pd_split` 或存在非 `Mixed` 副本的部署累计 `kv_sharing.local_cpu_size_gb`，`replicated` 部署不再触发虚假的 `kv_l1_oversubscribed`。
 4. **K8s 已实现部分的缺口入册（#60）**
@@ -33,7 +33,7 @@
 ### 1. Router `pd_split` 暖信号：不按模型过滤、配置未入手册、未配置时静默（P1 / major）
 
 - **现状：**
-  - **不按模型过滤：** [`Router::controller_warm`](../../crates/nebula-router/src/lib.rs) 用本地的 [`max_matched_tokens`](../../crates/nebula-router/src/lib.rs) 解析 `/lookup`，对 `layout_info` 中**所有**实例取最大值；请求体 `instance_id` 取 `NEBULA_PD_SPLIT_INSTANCE_ID`（默认 `lmcache_default_instance`）。#59 只修了 BFF 侧（`max_matched_tokens_for_model` 在 `nebula-control`，而 `nebula-router` 不依赖 `nebula-control`）。多模型共用一个 controller 时，模型 A 会把模型 B 的缓存当成暖命中，把冷请求送进 Decode 池。
+  - **不按模型过滤：** [`Router::controller_warm`](../../crates/nebula-router/src/lib.rs) 用本地的 [`max_matched_tokens`](../../crates/nebula-router/src/lib.rs) 解析 `/lookup`，对 `layout_info` 中**所有**实例取最大值；请求体 `instance_id` 取 `NEBULA_PD_SPLIT_INSTANCE_ID`（默认 `default_kv_instance`）。#59 只修了 BFF 侧（`max_matched_tokens_for_model` 在 `nebula-control`，而 `nebula-router` 不依赖 `nebula-control`）。多模型共用一个 controller 时，模型 A 会把模型 B 的缓存当成暖命中，把冷请求送进 Decode 池。
   - **配置未入手册：** 暖信号的开关 `NEBULA_PD_SPLIT_LOOKUP_URL` 与 `NEBULA_PD_SPLIT_INSTANCE_ID` 只出现在 `nebula-router/src/lib.rs`，[`deployment.md`](../manual/deployment.md) §7.6 `pd_split` 部署矩阵、`scripts/`、`deploy/` 均未提及。
   - **未配置时连告警也不触发：** `controller_warm` 在读不到 `NEBULA_PD_SPLIT_LOOKUP_URL` 时直接返回 `false`，早于 `pd_lookup_total` 计数与 50 次全冷告警（`stage_stats_missing_total{decision="warm_signal_cold"}`）。按手册部署的 `pd_split` 会全部走 Prefill 池，且没有任何指标或日志提示。
   - **返回值与熔断：** 返回类型仍是 `bool`，`pd_split` 下 `saved_prefill_tokens_total` 恒为 0（已记入 roadmap 6.4）；controller 不可达时无冷却，每个超过 `NEBULA_PD_BYPASS_TOKENS` 的请求都要等满 `PD_LOOKUP_TIMEOUT_MS`（200ms）。
@@ -60,8 +60,8 @@
 
 ### 4. #59 之后残留的配置提示不一致（P2 / minor，改动小）
 
-- [`lmcache.rs`](../../crates/nebula-control/src/lmcache.rs) 模块注释仍写"或 `http://` + `NEBULA_LMCACHE_CONTROLLER_URL`"，与 `from_env` 现行为不符。
-- BFF [`cache_controller`](../../crates/nebula-bff/src/handlers_v2.rs) 的报错文案仍提示 "set `NEBULA_LMCACHE_CONTROLLER_URL` (host:port) or …"。运维按提示设置后功能依然关闭。
+- [`kv.rs`](../../crates/nebula-control/src/kv.rs) 模块注释仍写"或 `http://` + `NEBULA_KV_MANAGER_URL`"，与 `from_env` 现行为不符。
+- BFF [`cache_controller`](../../crates/nebula-bff/src/handlers_v2.rs) 的报错文案仍提示 "set `NEBULA_KV_MANAGER_URL` (host:port) or …"。运维按提示设置后功能依然关闭。
 - 同处函数注释写 "Disabled (503)"，实际返回 `ServiceError::BadRequest`（400，与手册一致）。
 
 ### 5. 执行面与多模式一致性缺口（P2 / moderate）
@@ -92,9 +92,9 @@
 
 | 优先级 | 事项 | 涉及模块 | 预期收益 |
 | :--- | :--- | :--- | :--- |
-| **P1** | Router 暖信号按模型过滤（共享解析下沉 `nebula-common`）；未配置 `NEBULA_PD_SPLIT_LOOKUP_URL` 时告警并补手册；`/lookup` 熔断 | [`nebula-router/src/lib.rs`](../../crates/nebula-router/src/lib.rs)、[`nebula-control/src/lmcache.rs`](../../crates/nebula-control/src/lmcache.rs)、[`deployment.md`](../manual/deployment.md) | 多模型下冷暖判定正确；`pd_split` 不再静默退化 |
+| **P1** | Router 暖信号按模型过滤（共享解析下沉 `nebula-common`）；未配置 `NEBULA_PD_SPLIT_LOOKUP_URL` 时告警并补手册；`/lookup` 熔断 | [`nebula-router/src/lib.rs`](../../crates/nebula-router/src/lib.rs)、[`nebula-control/src/kv.rs`](../../crates/nebula-control/src/kv.rs)、[`deployment.md`](../manual/deployment.md) | 多模型下冷暖判定正确；`pd_split` 不再静默退化 |
 | **P1** | Gateway 租户 / Gate 查询改 watch 快照；租户查询失败策略显式化并计数；`ConcurrencyGuard` 改原子计数 | [`proxy_common.rs`](../../crates/nebula-gateway/src/proxy_common.rs)、[`interface/gate.rs`](../../crates/nebula-gateway/src/interface/gate.rs)、[`admission.rs`](../../crates/nebula-common/src/admission.rs) | 对齐 Rule #8；etcd 抖动不再让配额整体失效 |
 | **P2** | 校验层拒绝 `replicated + kv_sharing` | [`model_deployment.rs`](../../crates/nebula-common/src/model_deployment.rs) | 声明即生效，避免静默忽略 |
-| **P2** | 修正 `lmcache.rs` 模块注释与 BFF `cache_controller` 报错文案 / 注释 | [`lmcache.rs`](../../crates/nebula-control/src/lmcache.rs)、[`handlers_v2.rs`](../../crates/nebula-bff/src/handlers_v2.rs) | 运维按提示配置即可生效 |
+| **P2** | 修正 `kv.rs` 模块注释与 BFF `cache_controller` 报错文案 / 注释 | [`kv.rs`](../../crates/nebula-control/src/kv.rs)、[`handlers_v2.rs`](../../crates/nebula-bff/src/handlers_v2.rs) | 运维按提示配置即可生效 |
 | **P2** | k8s-controller 异步化 `kubectl`、对齐 `/placements/` 与 `plan_version`；remote 模式 Tool-Pause | [`nebula-k8s-controller`](../../crates/nebula-k8s-controller/src/main.rs)、[`handlers.rs`](../../crates/nebula-gateway/src/handlers.rs) | 控制器不阻塞 runtime；两种 Router 模式行为一致 |
 | **P3** | 清理文档 `#L` 锚点、游离 `.rs` 脚本、`.gitignore`；补前端与 k8s-controller 测试 | `docs/dev/`、`scripts/`、`frontend/` | 降低文档失真与维护成本 |

@@ -87,7 +87,7 @@ TokenSpeed 与 Nebula 并非同类替代关系，而是**上下游互补、设�
 | **系统定位** | 单副本（含 TP/EP/DP）极致吞吐与低延迟的推理引擎 | 跨多节点、多引擎（vLLM / SGLang / TokenSpeed）的池化控制面与智能数据面网关 | 将 TokenSpeed 作为高优先级一等公民引擎接入 Nebula 观测与治理体系 |
 | **单路径收敛** | Prefill / Decode / Speculation / CUDA Graph 共享唯一调度与执行路径 | `replicated` 与 `pd_split` 共享统一 `Router::route_internal` 与 `PlacementPlan` 调谐环 | 消除控制面与数据面对 `/lookup` 响应的双解析器分裂，收敛为单一公共契约 |
 | **缓存粒度契约** | 显式区分 `prefix_granularity`（前缀哈希粒度）与 `num_tokens_per_page`（物理页粒度） | `PromptHasher` 原先固定按 16 tokens 切块哈希，未随模型 `block_size`（如 MLA 64 tokens）动态对齐 | 让 `PromptHasher`、`Router` 与 `PrefixAffinity` 按模型配置的 `block_size` 动态切块与记账 |
-| **多级局部性** | GPU HBM 页表 $\rightarrow$ Radix Prefix Cache（引用计数保活 + LRU 驱逐） | Tier-0 Decode 本地 VRAM 命中（`scoped_prefix_owner`）$\rightarrow$ Tier-1 `LMCacheServer` 远端 `lm://` 命中 $\rightarrow$ Tier-2 Prefill 重算 | 在 `pd_split` 远端命中时隔离跨模型前缀污染，并补齐远端 KV 命中的 `saved_prefill_tokens` 记账 |
+| **多级局部性** | GPU HBM 页表 $\rightarrow$ Radix Prefix Cache（引用计数保活 + LRU 驱逐） | Tier-0 Decode 本地 VRAM 命中（`scoped_prefix_owner`）$\rightarrow$ Tier-1 `NebulaKvStore` 远端 `lm://` 命中 $\rightarrow$ Tier-2 Prefill 重算 | 在 `pd_split` 远端命中时隔离跨模型前缀污染，并补齐远端 KV 命中的 `saved_prefill_tokens` 记账 |
 | **KV 容量建模** | C++ `CapacityModel` 原生区分 `kFull`、`kSlidingWindow`、`kState`（2-slot）三类层 | `selection.rs` 原先按均匀全注意力层估算高并发与长上下文显存压力 | 在选型与容量画像中引入 `Full / SlidingWindow / State / MLA` 混合注意力 KV 显存估算模型 |
 | **防运行期抖动** | `compile_monitor` 严禁运行期 Triton JIT 重编译，启动期完成全部编译预热 | 容器/Pod 重建时若未持久化 Triton/Inductor 编译缓存，首波流量会遭遇数十秒 JIT 重编译停顿 | 在节点与 K8s 引擎拉起路径中默认挂载持久化 `TRITON_CACHE_DIR` 与 `TORCHINDUCTOR_CACHE_DIR` |
 
@@ -97,7 +97,7 @@ flowchart LR
         GW["nebula-gateway / nebula-router"]
         PromptHasher["PromptHasher (按模型动态 block_size: 16/32/64)"]
         PrefixIdx["PrefixIndex (Tier-0 本地 VRAM 命中)"]
-        LMLookup["LMCache /lookup (Tier-1 远端 lm:// 模型前缀隔离)"]
+        LMLookup["Nebula KV /lookup (Tier-1 远端 lm:// 模型前缀隔离)"]
         Capacity["Capacity & Selection (Full / SlidingWindow / State / MLA)"]
     end
 
@@ -131,13 +131,13 @@ flowchart LR
 **落地方案**：
 1. **`PromptHasher` 动态块粒度表**：在 `[prompt_hash.rs](../../crates/nebula-router/src/prompt_hash.rs)` 的 `PromptHasher` 中新增 `model_block_sizes: DashMap<String, usize>`，提供 `set_model_block_size`、`clear_model_block_size`、`block_size_for` 与 `hashes_from_ids_for_model(model_uid, ids)`；未显式配置时保持默认 `DEFAULT_BLOCK_SIZE = 16`。
 2. **`Router` 模型注册联动与代价传递**：在 `[lib.rs](../../crates/nebula-router/src/lib.rs)` 的 `Router::register_model_spec` 与 `clear_model_mappings` 中自动同步 `ModelConfig.block_size`；在 `body_route_hints`、`is_short_prompt` 判定、`record_saved_prefill_tokens` 以及传给 `SelectionCtx.block_size`（`[strategy.rs](../../crates/nebula-router/src/strategy.rs)` 的 `PrefixAffinity::select`）中全面使用该模型的真实 `block_size`。
-3. **部署前契约校验增强**：在 `[model_deployment.rs](../../crates/nebula-common/src/model_deployment.rs)` 的 `validate_pd_split_with_context` 中，补齐对 `topology == Replicated && kv_sharing.is_some()` 的显式错误拦截（修复原先返回 `Ok(())` 却在执行面静默丢弃 `kv_sharing` 配置的问题），同时为 `pd_split` v1 保留严格的 `block_size == 16` LMCache 兼容门禁。
+3. **部署前契约校验增强**：在 `[model_deployment.rs](../../crates/nebula-common/src/model_deployment.rs)` 的 `validate_pd_split_with_context` 中，补齐对 `topology == Replicated && kv_sharing.is_some()` 的显式错误拦截（修复原先返回 `Ok(())` 却在执行面静默丢弃 `kv_sharing` 配置的问题），同时为 `pd_split` v1 保留严格的 `block_size == 16` Nebula KV 兼容门禁。
 
 ### 2. `pd_split` 远端 `/lookup` 解析收敛、模型前缀隔离与远端省算力记账
 
 **问题背景**：
-1. 控制面 `[lmcache.rs](../../crates/nebula-control/src/lmcache.rs)` 实现了按 `{model_uid}-` 过滤实例名的 `max_matched_tokens_for_model`，但数据面 `[lib.rs](../../crates/nebula-router/src/lib.rs)` 的 `Router::controller_warm` 仍使用未过滤的私有 `max_matched_tokens`，在多模型共享同一 `LMCacheController` 时会把其他模型的缓存误判为当前模型命中。
-2. 在 `pd_split` 形态下，`LMCacheConnectorV1` 会关闭引擎侧 ZMQ `kv-events`，导致纯远端 `lm://` 命中时 `scoped_prefix_matches` 为空，`nebula_router_saved_prefill_tokens_total` 恒为 0。
+1. 控制面 `[kv.rs](../../crates/nebula-control/src/kv.rs)` 实现了按 `{model_uid}-` 过滤实例名的 `max_matched_tokens_for_model`，但数据面 `[lib.rs](../../crates/nebula-router/src/lib.rs)` 的 `Router::controller_warm` 仍使用未过滤的私有 `max_matched_tokens`，在多模型共享同一 `NebulaKvManager` 时会把其他模型的缓存误判为当前模型命中。
+2. 在 `pd_split` 形态下，`Nebula KV` 会关闭引擎侧 ZMQ `kv-events`，导致纯远端 `lm://` 命中时 `scoped_prefix_matches` 为空，`nebula_router_saved_prefill_tokens_total` 恒为 0。
 
 **落地方案**：
 1. **统一解析函数下沉至 `nebula-common`**：在 `[model_deployment.rs](../../crates/nebula-common/src/model_deployment.rs)` 中提供公共函数 `max_matched_tokens_for_model` 与 `max_matched_tokens`，由 `nebula-control` 与 `nebula-router` 共同调用，消除双解析器分裂。

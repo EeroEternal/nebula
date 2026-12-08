@@ -455,7 +455,7 @@ mod pd_split_tests {
             "model_source": "local",
             "model_path": "/models/q",
             "engine_type": "vllm",
-            "docker_image": "nebula/vllm:0.23.0-lmcache0.5.5",
+            "docker_image": "nebula/vllm:0.23.0",
             "config": { "served_model_name": "m1" }
         }))
         .unwrap()

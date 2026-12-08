@@ -12,7 +12,7 @@
 | **核心设计哲学** | K8s 云原生标准底座 + vLLM 深度协同 | 全栈极致性能 + NVIDIA 硬件通信原语 | 高密度云原生 + 大规模多 LoRA / 混部 | 以 KV Cache 为中心的解耦存储与极速路由 | **无需 K8s、单二进制起栈 + 用声明式约束替代强耦合 + 企业级多租户与 KV 资源治理** |
 | **网关与路由规范** | K8s **GAIE** (`InferencePool` / `InferenceModel`) + Envoy `ext_proc` → EPP | Dynamo Smart/KV Router（支持 Envoy 集成与独立部署） | Envoy `ext_proc` 插件 + 语义/前缀路由 | Rust `sgl-router`（影子 Radix 树 + 联合代价） | Rust **Gateway + 嵌入式/独立 Router**（`PrefixAffinity` + 角色路由，热路径 ~0.1ms） |
 | **全局 KV 状态同步** | 块哈希 + 事件流 → EPP 全局索引 | ZMQ KV 事件流 → 分布式 Radix 树（`kv-router` / `kv-hashing`） | 节点指标 + 前缀/语义路由 | 预测型影子前缀树 + 节点队列/KV 水位联合打分 | ✅ **16-token `sha256_cbor`（[`kv_hash.rs`](../../crates/nebula-router/src/kv_hash.rs)）+ ZMQ `BlockStored` + [`nebula-indexd`](../../crates/nebula-router/src/bin/indexd.rs) 快照扇出** |
-| **跨节点 KV 传输/存储** | 集成 **NIXL** + `vLLM KVConnector` | 原生 **NIXL**（UCX/RDMA/NVLink/GDS）+ `kvbm-*` | 集成 InfiniStore / Vineyard / LMCache | **Mooncake Transfer Engine**（RDMA 拓扑优化） | ✅ **硬件中立 `LMCacheConnectorV1`（[LMCache/LMCache](https://github.com/LMCache/LMCache)）+ `lmcache_server`（`lm://` 纯 TCP）**，兼容 CUDA 与昇腾 |
+| **跨节点 KV 传输/存储** | 集成 **NIXL** + `vLLM KVConnector` | 原生 **NIXL**（UCX/RDMA/NVLink/GDS）+ `kvbm-*` | 集成 InfiniStore / Vineyard / Nebula KV | **Mooncake Transfer Engine**（RDMA 拓扑优化） | ✅ **硬件中立 `Nebula KV`（[Nebula KV/Nebula KV](https://github.com/Nebula KV/Nebula KV)）+ `nebula serve kv`（`lm://` 纯 TCP）**，兼容 CUDA 与昇腾 |
 | **PD 分离与弹性调度** | Variant Autoscaler + 双阶段直通 + **短请求旁路** | **Dynamo Planner**（按 ISL/OSL 实时重平衡 P:D）+ 短请求旁路 | 基于滑动窗口 SLO 的混部弹性伸缩器 | 动态 Prefill / Decode 实例池与防过载预测 | ✅ **`pd_split` v1 共享 KV 角色化路由已真机验收**（[`pool.md`](../arch/pool.md)，TTFT p99 −21%）；短请求旁路与二元曲面建议代码与单测已合入（⏳ 待真机 A/B 验收，见 [`direction.md` §11](direction.md#11-2026-llm-serving-技术趋势参照与-nebula-落点映射)） |
 | **多租户与企业治理** | 依赖外部 K8s 网关生态 | 非核心（偏底层算力基础设施） | 侧重多 LoRA 密度与 K8s 混部 | 侧重底层 KV 传输与路由 | ✅ **内建租户配额、有界公平队列、审计、成本归因、兼容矩阵、L3 选型与 Canary** |
 
@@ -22,7 +22,7 @@
 |---|---|---|
 | `kv-router` | `nebula-router` + [`nebula-indexd`](../../crates/nebula-router/src/bin/indexd.rs) | ✅ 已落地（P1c + Batch 2 全局索引扇出） |
 | `kv-hashing` | [`nebula_router::kv_hash`](../../crates/nebula-router/src/kv_hash.rs) + [`prompt_hash`](../../crates/nebula-router/src/prompt_hash.rs) | ✅ 已落地（`sha256_cbor` + `chat_template` token 级对齐） |
-| `kvbm-*`（KV Block Manager） | `lmcache_server` + `lmcache_controller`（由 [`nebula-stack.sh`](../../scripts/nebula-stack.sh) 编排，Router [`controller_warm`](../../crates/nebula-router/src/lib.rs#L707) 查询） | ✅ 已落地 `pd_split` v1（借力外部 S3 组件，KV 字节旁路 Nebula；企业级 L0/L1/L2 资源化治理见 [`kv-governance.md`](kv-governance.md)） |
+| `kvbm-*`（KV Block Manager） | `nebula serve kv` + `nebula serve kv`（由 [`nebula-stack.sh`](../../scripts/nebula-stack.sh) 编排，Router [`controller_warm`](../../crates/nebula-router/src/lib.rs#L707) 查询） | ✅ 已落地 `pd_split` v1（借力外部 S3 组件，KV 字节旁路 Nebula；企业级 L0/L1/L2 资源化治理见 [`kv-governance.md`](kv-governance.md)） |
 | `router-plugins` | [`RoutingStrategy`](../../crates/nebula-router/src/strategy.rs) trait | ✅ 代码与单测已合入（⏳ 待真机 A/B 验收）：多 owner 联合代价打分（[`direction.md` §11.2](direction.md#2-多-owner-前缀索引--节省-prefill-vs-排队等待联合代价打分joint-cost-function)） |
 | `runtime` / `sidecar` | `nebula-scheduler` / `nebula-node` / `nebula-k8s-controller` | ✅ 已落地（含 `ReplicaRole` 注入与配置指纹重建） |
 | `rl` / `gpu_memory_service` / `memory` | （无） | ⏸ 非当前范围 |
@@ -30,7 +30,7 @@
 ## 3. 能力缺口演进（从 2026-09 初评到 2026-10 现状）
 
 1. **KV 全局索引 + 跨副本前缀亲和**：✅ **已闭环**（P1c + `nebula-indexd` + 客户端口径 A/B 验证：冷启动拒绝率 12%→0%、goodput 2.4×，暖态 goodput +23%，见 [`benefit-verification.md`](benefit-verification.md)）。
-2. **基于共享 KV 的 PD 角色化编排（`pd_split` v1）**：✅ **已闭环**（LMCache TCP 共享存储 + controller `/lookup` + 四场景故障注入 0 拒绝 + 暖态 TTFT p99 −21%，见 [`../arch/pool.md`](../arch/pool.md)）。
+2. **基于共享 KV 的 PD 角色化编排（`pd_split` v1）**：✅ **已闭环**（Nebula KV TCP 共享存储 + controller `/lookup` + 四场景故障注入 0 拒绝 + 暖态 TTFT p99 −21%，见 [`../arch/pool.md`](../arch/pool.md)）。
 3. **Workload-Aware 路由与控制面演进（Batch 5.1–5.7，详见 [`direction.md` §11.2–§11.3](direction.md#112-zone-c--s2-数据面与路由层4-项高价值可吸收设计-代码与单测已合入-待真机-ab-验收batch-5154)）**：✅ **代码与单测已合入（⏳ 待真机 A/B 验收）**
    - **`pd_split` 短请求智能旁路（Short-Prompt Bypass）**：`< 256 tokens` 短冷请求在 Decode 池有新鲜 `/stats/` 且未饱和时跳过 `/lookup` 直走 Decode 池原地计算；
    - **多 Owner 前缀索引 + 联合代价打分（`SavedPrefill - QueueWait`）**：同时覆盖 `pd_split` Decode 池内本地命中优先（评审 #5）与热点前缀单点拥塞溢流（`owner_congested`）；
@@ -48,6 +48,6 @@
 ## 5. Nebula 保留的核心差异化
 
 1. **etcd-native 控制面 + 单二进制起栈**（不强制依赖 K8s）。
-2. **引擎与硬件无关**（OpenAI passthrough + 纯 TCP LMCache 共享 KV，不绑 NVIDIA 专属 NIXL / `p2p_nccl`）。
+2. **引擎与硬件无关**（OpenAI passthrough + 纯 TCP Nebula KV 共享 KV，不绑 NVIDIA 专属 NIXL / `p2p_nccl`）。
 3. **用声明式约束替代强耦合**（统一 `NEBULA_KV_HASH_SEED` 哈希不变量 + 镜像 Digest 门禁白名单 + 故障随时可重算的 Hint 语义）。
 4. **内建企业治理与 KV 资源化闭环**（多租户准入、有界公平队列、SLO 诊断、L3 智能选型、Canary、成本归因及 L0/L1/L2 分级 KV 资源治理）。

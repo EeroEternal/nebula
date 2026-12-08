@@ -552,7 +552,7 @@ impl PromptHasher {
         Some(self.hashes_from_ids_for_model(model_uid, &ids))
     }
 
-    /// Token ids for the raw prompt (used by the LMCache controller lookup).
+    /// Token ids for the raw prompt (used by Nebula KV manager lookup).
     pub fn prompt_ids(
         &self,
         model_uid: &str,
@@ -566,7 +566,7 @@ impl PromptHasher {
 
     /// Render a chat body (transformers-compatible subset + special tokens +
     /// `chat_template_kwargs`) using the model's precompiled template and return
-    /// its token ids (used by both block hashing and LMCache controller lookup).
+    /// its token ids (used by both block hashing and Nebula KV manager lookup).
     pub fn chat_ids(
         &self,
         model_uid: &str,

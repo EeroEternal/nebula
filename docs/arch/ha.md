@@ -20,7 +20,7 @@ HA 是 Nebula 的初始架构约束，不是性能完成后的增强功能。
 - etcd 是声明式协调权威，endpoint/stats/capability 使用 lease；BFF 业务与历史数据在 PostgreSQL，见 [`../dev/etcd.md`](../dev/etcd.md)。
 - 前缀索引是**多 Owner 索引**：`(model_uid, block_hash) → {replica_id: (last_seen_ms, epoch, generation)}`，带 per-replica 墓碑与 `(epoch, generation)` 水位防乱序覆盖。设计见 [`../dev/direction.md`](../dev/direction.md) §11.2-2 与 [`pool.md`](./pool.md)「两级局部性」，代码见 [`kv_events.rs`](../../crates/nebula-router/src/kv_events.rs) 的 `OwnerMap`。
 - 首字节前重试、流式错误帧、abort 与上游错误区分已有契约基础，见 [`../dev/streaming-cache.md`](../dev/streaming-cache.md)。
-- Tool-Pause、会话骨骼 pin、租户配额和 LMCache 生命周期已有实现基础，但不等于多实例 HA 已成立。
+- Tool-Pause、会话骨骼 pin、租户配额和 Nebula KV 生命周期已有实现基础，但不等于多实例 HA 已成立。
 
 ### 必须优先修复的缺口
 

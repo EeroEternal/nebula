@@ -95,7 +95,7 @@ flowchart TB
 | 细粒度计算机制 | 机制原理（直观严谨定义） | Nebula 契约与实现触点 | 智算中心对外服务经营收益 |
 |---|---|---|---|
 | **1. 单次前向判别计算**<br>（`/v1/score` 契约） | **只做 1 次前向阅读、不做逐词生成（100% Prefill、0% Decode）**：客户在做检索重排（Rerank）、意图路由、合规审核时，只需获取候选词概率分布，无需进入自回归解码循环 | [`EngineCapability.score_api`](../../crates/nebula-common/src/capability.rs) + [`gate.rs`](../../crates/nebula-gateway/src/interface/gate.rs) + [`lib.rs`](../../crates/nebula-router/src/lib.rs) 前缀哈希路由 | **省去 100% 解码访存开销，单卡吞吐提升 10×+**：将外部客户的判别/打分流量从高价解码池剥离，定向卸载至算力充裕的国产 NPU 池批量高吞吐处理 |
-| **2. 短请求就近直通旁路**<br>（输入 `< 256 Tokens`） | **短输入免跨池折腾**：未达 LMCache 256-Token 块边界的短请求，跨节点查表与网络传输耗时反而高于计算本身；当解码池空闲时直接原地完成计算 | [`Router::controller_warm`](../../crates/nebula-router/src/lib.rs#L707) + `NEBULA_PD_BYPASS_TOKENS=256` | **长短客流智能分道**：短对话客户获得毫秒级首字响应，同时避免海量碎请求挤占机房内网带宽与长文 Prefill 算力池 |
+| **2. 短请求就近直通旁路**<br>（输入 `< 256 Tokens`） | **短输入免跨池折腾**：未达 Nebula KV 256-Token 块边界的短请求，跨节点查表与网络传输耗时反而高于计算本身；当解码池空闲时直接原地完成计算 | [`Router::controller_warm`](../../crates/nebula-router/src/lib.rs#L707) + `NEBULA_PD_BYPASS_TOKENS=256` | **长短客流智能分道**：短对话客户获得毫秒级首字响应，同时避免海量碎请求挤占机房内网带宽与长文 Prefill 算力池 |
 | **3. 多步会话挂起续算**<br>（外部工具调用单次租约） | **外部工具调用等待期“锁卡保活”**：企业客户的 Agent 工作流在发出 `tool_calls` 后会停顿数秒等待外部 API 返回；网关自动在原卡登记单次租约，工具返回后优先放行并精准送回原卡续算 | 服务端观测 `finish_reason="tool_calls"` 登记 `(tenant_id, session_id)` 单次租约 + [`EngineQueue::acquire_with_priority`](../../crates/nebula-common/src/queue.rs#L112) | **杜绝换卡导致的数万字历史上下文返工重算**：保护已投入算力（PLAS），消除 Agent 客户多轮交互中 50%～80% 的无效重复 Prefill，使同等卡数可承载的并发企业客户数翻倍 |
 
 ### 3.3 算子与验证级置换：并行草稿投机验证（以算力补带宽）
@@ -144,7 +144,7 @@ Nebula 在 Zone C 层的演进方向，正是扮演关系型数据库中的 **�
 ### 5.2 异构兼容性校验与静默失效巡检（[`capability.rs`](../../crates/nebula-common/src/capability.rs) + [`compat.rs`](../../crates/nebula-common/src/compat.rs#L221)）
 
 不同厂商加速卡支持的量化精度、并行切分与引擎特性千差万别。如果仅靠原生 K8s 调度，把不兼容的参数下发到异构卡上，只会导致容器反复崩溃或核心加速特性被引擎暗中关闭。Nebula 提供两道防呆保障：
-1. **上线前配置拦截（静态准入门禁）**：内置“硬件平台（`platform`）× 引擎镜像 × 模型架构 × 量化/特性开关”兼容矩阵（[`validate_compat_for_replica_specs`](../../crates/nebula-control/src/deploy.rs)）与经过 [`scripts/check_lmcache_compat.sh`](../../scripts/check_lmcache_compat.sh) 真机验证的 `NEBULA_APPROVED_PD_IMAGES` 镜像白名单（[`validate_pd_split_image`](../../crates/nebula-common/src/model_deployment.rs#L258)）。一旦运维人员尝试在不支持的异构池开启特定量化或读写分离，控制面在创建容器前直接拦截并给出明确原因。
+1. **上线前配置拦截（静态准入门禁）**：内置“硬件平台（`platform`）× 引擎镜像 × 模型架构 × 量化/特性开关”兼容矩阵（[`validate_compat_for_replica_specs`](../../crates/nebula-control/src/deploy.rs)）与经过 [`scripts/ci.sh`](../../scripts/ci.sh) 真机验证的 `NEBULA_APPROVED_PD_IMAGES` 镜像白名单（[`validate_pd_split_image`](../../crates/nebula-common/src/model_deployment.rs#L258)）。一旦运维人员尝试在不支持的异构池开启特定量化或读写分离，控制面在创建容器前直接拦截并给出明确原因。
 2. **运行时静默失效巡检（[`engine_metrics.rs`](../../crates/nebula-common/src/engine_metrics.rs#L10) + [`compat_slo.rs`](../../crates/nebula-bff/src/compat_slo.rs)）**：针对部分混合注意力模型在异构引擎上“表面正常吐字、实则暗中关闭前缀缓存”的陷阱，持续巡检 `vllm:prefix_cache_queries_total` 指标，发现有流量但查询数恒为 0 时自动触发 `DiagnosticEvent` 告警。
 
 ### 5.3 多级异构环境下的三级存储管理：同构域内卸载，异构池间分流（[`kv-governance.md`](kv-governance.md)，⏳ Batch 6）
@@ -156,9 +156,9 @@ Nebula 在 Zone C 层的演进方向，正是扮演关系型数据库中的 **�
 ### 5.4 `lm://` 标准 TCP 协议与“网关 + 缓存”协同的多租户隔离
 
 1. **`lm://` 纯 TCP 协议真正解决的是“控制面与网卡解耦”，而非跨异构芯片传 KV**：
-   传统读写分离方案往往强绑定英伟达专有 NIXL 库或高端 RoCE/IB RDMA 网卡，导致普通以太网机房或国产卡池无法使用。采用开源 LMCache 的 `lm://` 标准 TCP 协议后，**无论是昇腾卡池内部，还是无 NVLink 的中端 GPU 卡池内部，都能用同一套 Nebula 控制面在标准以太网上跑通同构池内读写分离**。
-2. **多租户隔离不能单靠 LMCache，必须由 Nebula 控制面与 LMCache 协同实现（⏳ Batch 6）**：
-   开源 LMCache 自身并没有“企业租户”概念，也不支持按租户划分内存配额。Nebula 通过双层机制补齐企业级多租户隔离：
+   传统读写分离方案往往强绑定英伟达专有 NIXL 库或高端 RoCE/IB RDMA 网卡，导致普通以太网机房或国产卡池无法使用。采用开源 Nebula KV 的 `lm://` 标准 TCP 协议后，**无论是昇腾卡池内部，还是无 NVLink 的中端 GPU 卡池内部，都能用同一套 Nebula 控制面在标准以太网上跑通同构池内读写分离**。
+2. **多租户隔离不能单靠 Nebula KV，必须由 Nebula 控制面与 Nebula KV 协同实现（⏳ Batch 6）**：
+   开源 Nebula KV 自身并没有“企业租户”概念，也不支持按租户划分内存配额。Nebula 通过双层机制补齐企业级多租户隔离：
    - **逻辑键空间隔离（网关自动注盐）**：由 Nebula 网关在识别租户身份（`tenant_id`）后，自动向路由哈希链（[`kv_hash.rs`](../../crates/nebula-router/src/kv_hash.rs#L158)）与引擎请求同步注入租户专属密码学盐值 `cache_salt`，确保不同租户即使发送完全相同的提示词也无法命中或探测彼此的缓存块；
    - **物理防挤占隔离（分池与配额）**：针对强合规政企大客户，由 Nebula 绑定独立 `HardwarePool` 或独立实例以实现物理内存完全隔离；针对共享池中小租户，结合网关并发队列限流防止单一租户突发长文本刷爆共享缓存池。
 

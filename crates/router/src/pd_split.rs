@@ -15,15 +15,9 @@ pub(crate) const PD_COLD_STREAK_ALARM: u64 = 50;
 pub(crate) const PD_WARM_CACHE_MAX_ENTRIES: usize = 4_096;
 pub(crate) const PD_LOOKUP_TIMEOUT_MS: u64 = 200;
 
-/// Extract matched tokens for `model_uid` from an LMCache controller `/lookup`
-/// response, falling back to `fallback_instance_id` (such as
-/// `"lmcache_default_instance"`) only when the response contains that exact
-/// single-instance key and no `{model_uid}-*` instance matched.
-///
-/// shortcut: the fallback instance carries no model tag, so a controller run
-/// with one shared default instance cannot isolate models; only `{model_uid}-*`
-/// instances (`lmcache_instance_id`) are per-model. Upgrade when LMCache's
-/// `/lookup` reports which model an instance holds.
+/// Extract matched tokens for `model_uid` from a Nebula KV manager `/v1/kv/lookup`
+/// response, falling back to `fallback_instance_id` only when the response contains
+/// that exact single-instance key and no `{model_uid}-*` instance matched.
 pub(crate) fn lookup_matched_tokens_for_router(
     v: &serde_json::Value,
     model_uid: &str,
@@ -145,7 +139,7 @@ impl Router {
         {
             // A warm signal that has never fired means pd_split is silently degenerating
             // into a single-Prefill deployment. The usual cause is bring-up order: an
-            // engine that started before lmcache_controller registers but never reports
+            // engine that started before Nebula KV manager was ready may not report
             // its KV keys, so every lookup answers cold for that engine's lifetime
             // (docs/dev/benefit-verification.md §"暖信号启动顺序").
             //
