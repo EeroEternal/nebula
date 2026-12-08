@@ -1,12 +1,20 @@
 //! Tiered Rust KV tensor storage engine (L1 Host DRAM + L2 Local NVMe/Disk).
 //!
 //! Native, engine-agnostic Rust KV tensor storage engine enforcing:
+//! - Content-addressed storage keyed by `(model_uid, chunk_hash)` with exact
+//!   multi-replica holder reference counting (`holders: BTreeSet<String>`) so
+//!   identical prefix chunks across replicas share one physical buffer and never
+//!   drift capacity accounting when individual replicas are cleared
 //! - Hard L1/L2 capacity limits with LRU eviction
 //! - Automatic L1 -> L2 demotion under memory pressure and L2 -> L1 promotion on hit
-//! - Pin lease protection with bounded TTL (pinned chunks are never evicted until expiry)
+//! - L2 disk metadata sidecar persistence (`.meta.json`) so restarting
+//!   `nebula serve kv` automatically recovers all persisted L2 NVMe chunks
+//! - Per-instance pin lease protection with bounded TTL (pinned chunks are never
+//!   evicted until all active pins expire or are unpinned)
 //! - Optional per-tenant byte quota isolation
-//! - Atomic success/failure/eviction/hit counters
+//! - Atomic success/failure/eviction/hit/dedup/recovery counters
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,7 +59,7 @@ impl KvTier {
 pub struct KvStoreConfig {
     /// Maximum bytes held in L1 Host DRAM (0 disables L1 caching).
     pub l1_max_bytes: u64,
-    /// Optional L2 disk directory for NVMe/SSD spill-over.
+    /// Optional L2 disk directory for NVMe/SSD spill-over & restart recovery.
     pub l2_disk_dir: Option<PathBuf>,
     /// Maximum bytes held in L2 disk (0 disables L2).
     pub l2_max_bytes: u64,
@@ -76,7 +84,7 @@ impl Default for KvStoreConfig {
     }
 }
 
-/// Unique key addressing one KV tensor chunk.
+/// Replica-scoped key addressing a KV chunk on behalf of an instance.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct KvChunkKey {
     pub model_uid: String,
@@ -97,22 +105,50 @@ impl KvChunkKey {
         }
     }
 
-    /// Safe deterministic filename for L2 disk persistence.
-    fn disk_filename(&self) -> String {
+    fn blob_key(&self) -> BlobKey {
+        BlobKey {
+            model_uid: self.model_uid.clone(),
+            chunk_hash: self.chunk_hash.clone(),
+        }
+    }
+}
+
+/// Content-addressed key for a unique physical KV chunk blob shared across replicas
+/// of the same `model_uid`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+struct BlobKey {
+    model_uid: String,
+    chunk_hash: String,
+}
+
+impl BlobKey {
+    fn new(model_uid: impl Into<String>, chunk_hash: impl Into<String>) -> Self {
+        Self {
+            model_uid: model_uid.into(),
+            chunk_hash: chunk_hash.into(),
+        }
+    }
+
+    fn disk_stem(&self) -> String {
         let mut h = Sha256::new();
         h.update(self.model_uid.as_bytes());
         h.update(b"\0");
-        h.update(self.instance_id.as_bytes());
-        h.update(b"\0");
         h.update(self.chunk_hash.as_bytes());
         let digest = h.finalize();
-        let mut hex = String::with_capacity(67);
+        let mut hex = String::with_capacity(64);
         for b in digest {
             use std::fmt::Write;
             let _ = write!(&mut hex, "{b:02x}");
         }
-        hex.push_str(".kv");
         hex
+    }
+
+    fn disk_paths(&self, dir: &Path) -> (PathBuf, PathBuf) {
+        let stem = self.disk_stem();
+        (
+            dir.join(format!("{stem}.kv")),
+            dir.join(format!("{stem}.meta.json")),
+        )
     }
 }
 
@@ -160,6 +196,7 @@ pub struct KvStoreStats {
     pub l2_bytes: u64,
     pub l2_max_bytes: u64,
     pub l2_chunks: usize,
+    pub l2_recovered_chunks: u64,
     pub pinned_chunks: usize,
     pub dedup_hit_total: u64,
     pub shared_get_hit_total: u64,
@@ -176,22 +213,64 @@ pub struct KvStoreStats {
     pub clear_ok_total: u64,
 }
 
-#[derive(Debug, Clone)]
-struct L1Entry {
-    data: Bytes,
-    meta: KvChunkMeta,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BlobMeta {
+    model_uid: String,
+    chunk_hash: String,
+    tenant_id: Option<String>,
+    token_count: u64,
+    byte_len: u64,
+    created_at_ms: u64,
+    last_accessed_ms: u64,
+    /// Distinct replica `instance_id`s referencing this physical chunk.
+    holders: BTreeSet<String>,
+    /// Active per-instance pin leases (`instance_id -> expires_at_ms`).
+    pins: BTreeMap<String, u64>,
+}
+
+impl BlobMeta {
+    fn max_active_pin(&self, now: u64) -> Option<u64> {
+        self.pins.values().copied().filter(|&exp| exp > now).max()
+    }
+
+    fn is_pinned(&self, now: u64) -> bool {
+        self.max_active_pin(now).is_some()
+    }
+
+    fn to_chunk_meta(&self, instance_id: &str, tier: KvTier, now: u64) -> KvChunkMeta {
+        KvChunkMeta {
+            model_uid: self.model_uid.clone(),
+            instance_id: instance_id.to_string(),
+            tenant_id: self.tenant_id.clone(),
+            chunk_hash: self.chunk_hash.clone(),
+            token_count: self.token_count,
+            byte_len: self.byte_len,
+            tier,
+            created_at_ms: self.created_at_ms,
+            last_accessed_ms: self.last_accessed_ms,
+            pin_expires_at_ms: self.max_active_pin(now),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
-struct L2Entry {
-    path: PathBuf,
-    meta: KvChunkMeta,
+struct L1Blob {
+    data: Bytes,
+    meta: BlobMeta,
+}
+
+#[derive(Debug, Clone)]
+struct L2Blob {
+    data_path: PathBuf,
+    meta_path: PathBuf,
+    meta: BlobMeta,
 }
 
 #[derive(Default)]
 struct StoreMetrics {
     l1_bytes: AtomicU64,
     l2_bytes: AtomicU64,
+    l2_recovered_chunks: AtomicU64,
     dedup_hit: AtomicU64,
     shared_get_hit: AtomicU64,
     put_ok: AtomicU64,
@@ -214,33 +293,33 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn is_pinned(meta: &KvChunkMeta, now: u64) -> bool {
-    meta.pin_expires_at_ms.is_some_and(|exp| exp > now)
-}
-
-/// Thread-safe L1 DRAM + L2 Disk tiered KV tensor store.
+/// Thread-safe content-addressed L1 DRAM + persistent L2 Disk tiered KV tensor store.
 pub struct TieredKvStore {
     config: KvStoreConfig,
-    l1: DashMap<KvChunkKey, L1Entry>,
-    l2: DashMap<KvChunkKey, L2Entry>,
+    l1: DashMap<BlobKey, L1Blob>,
+    l2: DashMap<BlobKey, L2Blob>,
     tenant_bytes: DashMap<String, u64>,
     metrics: StoreMetrics,
 }
 
 impl TieredKvStore {
+    /// Construct a new store, automatically recovering any valid L2 chunks persisted
+    /// in `config.l2_disk_dir` from a previous run of `nebula serve kv`.
     pub fn new(config: KvStoreConfig) -> Result<Self, KvStoreError> {
         if let Some(ref dir) = config.l2_disk_dir {
             if config.l2_max_bytes > 0 {
                 std::fs::create_dir_all(dir)?;
             }
         }
-        Ok(Self {
+        let store = Self {
             config,
             l1: DashMap::new(),
             l2: DashMap::new(),
             tenant_bytes: DashMap::new(),
             metrics: StoreMetrics::default(),
-        })
+        };
+        store.recover_l2_from_disk()?;
+        Ok(store)
     }
 
     pub fn config(&self) -> &KvStoreConfig {
@@ -249,6 +328,88 @@ impl TieredKvStore {
 
     fn l2_enabled(&self) -> bool {
         self.config.l2_disk_dir.is_some() && self.config.l2_max_bytes > 0
+    }
+
+    /// Scan `l2_disk_dir` for `.meta.json` + `.kv` pairs and rebuild the L2 index.
+    fn recover_l2_from_disk(&self) -> Result<(), KvStoreError> {
+        if !self.l2_enabled() {
+            return Ok(());
+        }
+        let Some(ref dir) = self.config.l2_disk_dir else {
+            return Ok(());
+        };
+        let now = now_ms();
+        let mut candidates: Vec<(BlobKey, PathBuf, PathBuf, BlobMeta)> = Vec::new();
+
+        for entry in std::fs::read_dir(dir)? {
+            let Ok(entry) = entry else { continue };
+            let meta_path = entry.path();
+            let Some(name) = meta_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".meta.json") else {
+                continue;
+            };
+            let data_path = dir.join(format!("{stem}.kv"));
+            let Ok(data_meta) = std::fs::metadata(&data_path) else {
+                // Orphan sidecar without backing blob file: clean up.
+                let _ = std::fs::remove_file(&meta_path);
+                continue;
+            };
+            let Ok(raw) = std::fs::read(&meta_path) else {
+                continue;
+            };
+            let Ok(mut blob_meta) = serde_json::from_slice::<BlobMeta>(&raw) else {
+                continue;
+            };
+            if data_meta.len() != blob_meta.byte_len || blob_meta.holders.is_empty() {
+                continue;
+            }
+            // Drop expired pin leases on recovery.
+            blob_meta.pins.retain(|_, exp| *exp > now);
+            let key = BlobKey::new(blob_meta.model_uid.clone(), blob_meta.chunk_hash.clone());
+            candidates.push((key, data_path, meta_path, blob_meta));
+        }
+
+        // Load most-recently-accessed chunks first so we never exceed `l2_max_bytes`.
+        candidates.sort_by(|a, b| b.3.last_accessed_ms.cmp(&a.3.last_accessed_ms));
+
+        let mut recovered = 0u64;
+        for (key, data_path, meta_path, blob_meta) in candidates {
+            let cur = self.metrics.l2_bytes.load(Ordering::Relaxed);
+            if cur.saturating_add(blob_meta.byte_len) > self.config.l2_max_bytes {
+                // Excess persisted chunks beyond configured cap are pruned on boot.
+                let _ = std::fs::remove_file(&data_path);
+                let _ = std::fs::remove_file(&meta_path);
+                continue;
+            }
+            let bytes = blob_meta.byte_len;
+            let tenant = blob_meta.tenant_id.clone();
+            self.l2.insert(
+                key,
+                L2Blob {
+                    data_path,
+                    meta_path,
+                    meta: blob_meta,
+                },
+            );
+            self.metrics.l2_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.add_tenant_bytes(&tenant, bytes);
+            recovered += 1;
+        }
+
+        if recovered > 0 {
+            self.metrics
+                .l2_recovered_chunks
+                .store(recovered, Ordering::Relaxed);
+            tracing::info!(
+                recovered_chunks = recovered,
+                l2_bytes = self.metrics.l2_bytes.load(Ordering::Relaxed),
+                dir = %dir.display(),
+                "recovered persisted L2 KV chunks from disk"
+            );
+        }
+        Ok(())
     }
 
     fn add_tenant_bytes(&self, tenant_id: &Option<String>, delta: u64) {
@@ -268,11 +429,10 @@ impl TieredKvStore {
 
     /// Store a KV tensor chunk into L1 DRAM (or directly to L2 if L1 is disabled).
     ///
-    /// Deduplicates identical `(model_uid, chunk_hash)` payloads across replicas
-    /// (e.g. replicated `zstep` instances sharing the same system/prompt prefix):
-    /// if another replica of the same `model_uid` already stored `chunk_hash` in
-    /// L1 with identical length, the new entry shares the existing zero-copy
-    /// `Bytes` buffer without double-counting L1 memory.
+    /// Content-addressed by `(model_uid, chunk_hash)`: if another replica of the
+    /// same `model_uid` already stored this chunk with identical byte length, the
+    /// new replica is attached to the existing blob's `holders` set without
+    /// duplicating memory or disk usage.
     pub fn put(
         &self,
         key: KvChunkKey,
@@ -282,50 +442,73 @@ impl TieredKvStore {
     ) -> Result<KvChunkMeta, KvStoreError> {
         let size = data.len() as u64;
         let now = now_ms();
+        let blob_key = key.blob_key();
 
-        // Replace existing entry first so capacity/quota accounting is accurate.
-        let existing_bytes = self.remove_internal(&key);
-
-        // Cross-replica prefix deduplication: reuse existing Bytes buffer for the
-        // same `(model_uid, chunk_hash)` when another replica already cached it.
-        let dedup_source = self
-            .l1
-            .iter()
-            .find(|e| {
-                e.key().model_uid == key.model_uid
-                    && e.key().chunk_hash == key.chunk_hash
-                    && e.key().instance_id != key.instance_id
-                    && e.data.len() == data.len()
-            })
-            .map(|e| e.data.clone());
-        let (data, is_dedup) = match dedup_source {
-            Some(shared_bytes) => {
-                self.metrics.dedup_hit.fetch_add(1, Ordering::Relaxed);
-                (shared_bytes, true)
+        // Fast path: chunk already exists in L1 with identical byte length -> attach holder (zero-copy dedup).
+        if let Some(mut entry) = self.l1.get_mut(&blob_key) {
+            if entry.meta.byte_len == size {
+                let inserted_new_holder = entry.meta.holders.insert(key.instance_id.clone());
+                entry.meta.last_accessed_ms = now;
+                if inserted_new_holder {
+                    self.metrics.dedup_hit.fetch_add(1, Ordering::Relaxed);
+                }
+                self.metrics.put_ok.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry
+                    .meta
+                    .to_chunk_meta(&key.instance_id, KvTier::L1Dram, now));
             }
-            None => (data, false),
-        };
-        let accounted_size = if is_dedup { 0 } else { size };
+        }
+
+        // Fast path: chunk already exists in L2 with identical byte length -> attach holder & persist sidecar.
+        if let Some(mut entry) = self.l2.get_mut(&blob_key) {
+            if entry.meta.byte_len == size {
+                let inserted_new_holder = entry.meta.holders.insert(key.instance_id.clone());
+                entry.meta.last_accessed_ms = now;
+                let _ = write_sidecar(&entry.meta_path, &entry.meta);
+                if inserted_new_holder {
+                    self.metrics.dedup_hit.fetch_add(1, Ordering::Relaxed);
+                }
+                self.metrics.put_ok.fetch_add(1, Ordering::Relaxed);
+                return Ok(entry
+                    .meta
+                    .to_chunk_meta(&key.instance_id, KvTier::L2Disk, now));
+            }
+        }
+
+        // Different payload length for same `(model_uid, chunk_hash)`: replace physical blob cleanly.
+        self.remove_blob_physical(&blob_key);
 
         if let (Some(limit), Some(ref t)) = (self.config.per_tenant_max_bytes, &tenant_id) {
             let used = self.tenant_bytes.get(t).map(|v| *v).unwrap_or(0);
-            if used.saturating_add(accounted_size) > limit {
+            if used.saturating_add(size) > limit {
                 self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
                 return Err(KvStoreError::TenantQuotaExceeded {
                     tenant_id: t.clone(),
                     used,
-                    incoming: accounted_size,
+                    incoming: size,
                     limit,
                 });
             }
         }
-        let _ = existing_bytes;
+
+        let mut holders = BTreeSet::new();
+        holders.insert(key.instance_id.clone());
+        let blob_meta = BlobMeta {
+            model_uid: key.model_uid.clone(),
+            chunk_hash: key.chunk_hash.clone(),
+            tenant_id: tenant_id.clone(),
+            token_count,
+            byte_len: size,
+            created_at_ms: now,
+            last_accessed_ms: now,
+            holders,
+            pins: BTreeMap::new(),
+        };
 
         if self.config.l1_max_bytes > 0 {
-            if accounted_size > self.config.l1_max_bytes {
-                // If too large for L1 but fits L2, place directly in L2.
+            if size > self.config.l1_max_bytes {
                 if self.l2_enabled() && size <= self.config.l2_max_bytes {
-                    return self.put_l2(key, data, token_count, tenant_id, now, None);
+                    return self.put_l2(blob_key, &key.instance_id, data, blob_meta, now);
                 }
                 self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
                 return Err(KvStoreError::ChunkTooLarge {
@@ -334,40 +517,23 @@ impl TieredKvStore {
                 });
             }
 
-            if accounted_size > 0 {
-                if let Err(e) = self.ensure_l1_space(accounted_size, now) {
-                    self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
-                    return Err(e);
-                }
+            if let Err(e) = self.ensure_l1_space(size, now) {
+                self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
             }
 
-            let meta = KvChunkMeta {
-                model_uid: key.model_uid.clone(),
-                instance_id: key.instance_id.clone(),
-                tenant_id: tenant_id.clone(),
-                chunk_hash: key.chunk_hash.clone(),
-                token_count,
-                byte_len: accounted_size,
-                tier: KvTier::L1Dram,
-                created_at_ms: now,
-                last_accessed_ms: now,
-                pin_expires_at_ms: None,
-            };
+            let out = blob_meta.to_chunk_meta(&key.instance_id, KvTier::L1Dram, now);
             self.l1.insert(
-                key,
-                L1Entry {
+                blob_key,
+                L1Blob {
                     data,
-                    meta: meta.clone(),
+                    meta: blob_meta,
                 },
             );
-            if accounted_size > 0 {
-                self.metrics
-                    .l1_bytes
-                    .fetch_add(accounted_size, Ordering::Relaxed);
-                self.add_tenant_bytes(&tenant_id, accounted_size);
-            }
+            self.metrics.l1_bytes.fetch_add(size, Ordering::Relaxed);
+            self.add_tenant_bytes(&tenant_id, size);
             self.metrics.put_ok.fetch_add(1, Ordering::Relaxed);
-            Ok(meta)
+            Ok(out)
         } else if self.l2_enabled() {
             if size > self.config.l2_max_bytes {
                 self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
@@ -376,7 +542,7 @@ impl TieredKvStore {
                     capacity: self.config.l2_max_bytes,
                 });
             }
-            self.put_l2(key, data, token_count, tenant_id, now, None)
+            self.put_l2(blob_key, &key.instance_id, data, blob_meta, now)
         } else {
             self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
             Err(KvStoreError::ChunkTooLarge { size, capacity: 0 })
@@ -385,91 +551,133 @@ impl TieredKvStore {
 
     fn put_l2(
         &self,
-        key: KvChunkKey,
+        blob_key: BlobKey,
+        instance_id: &str,
         data: Bytes,
-        token_count: u64,
-        tenant_id: Option<String>,
+        blob_meta: BlobMeta,
         now: u64,
-        pin_expires_at_ms: Option<u64>,
     ) -> Result<KvChunkMeta, KvStoreError> {
-        let size = data.len() as u64;
-        self.ensure_l2_space(size, now)?;
+        let size = blob_meta.byte_len;
+        if let Err(e) = self.ensure_l2_space(size, now) {
+            self.metrics.put_failed.fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
         let dir =
             self.config.l2_disk_dir.as_ref().ok_or_else(|| {
                 KvStoreError::Io(std::io::Error::other("l2_disk_dir not configured"))
             })?;
-        let path = dir.join(key.disk_filename());
-        write_atomic(&path, &data)?;
+        let (data_path, meta_path) = blob_key.disk_paths(dir);
+        write_atomic(&data_path, &data)?;
+        write_sidecar(&meta_path, &blob_meta)?;
 
-        let meta = KvChunkMeta {
-            model_uid: key.model_uid.clone(),
-            instance_id: key.instance_id.clone(),
-            tenant_id: tenant_id.clone(),
-            chunk_hash: key.chunk_hash.clone(),
-            token_count,
-            byte_len: size,
-            tier: KvTier::L2Disk,
-            created_at_ms: now,
-            last_accessed_ms: now,
-            pin_expires_at_ms,
-        };
+        let out = blob_meta.to_chunk_meta(instance_id, KvTier::L2Disk, now);
+        let tenant = blob_meta.tenant_id.clone();
         self.l2.insert(
-            key,
-            L2Entry {
-                path,
-                meta: meta.clone(),
+            blob_key,
+            L2Blob {
+                data_path,
+                meta_path,
+                meta: blob_meta,
             },
         );
         self.metrics.l2_bytes.fetch_add(size, Ordering::Relaxed);
-        self.add_tenant_bytes(&tenant_id, size);
+        self.add_tenant_bytes(&tenant, size);
         self.metrics.put_ok.fetch_add(1, Ordering::Relaxed);
-        Ok(meta)
+        Ok(out)
     }
 
-    /// Retrieve a KV chunk, checking L1 first and promoting from L2 on L2 hit.
+    /// Retrieve a KV chunk held by `key.instance_id`, checking L1 first and promoting
+    /// from L2 on L2 hit. Returns `None` if `key.instance_id` is not a holder (callers
+    /// wanting cross-replica prefix sharing should use [`Self::get_shared`]).
     pub fn get(&self, key: &KvChunkKey) -> Option<(Bytes, KvChunkMeta)> {
+        let blob_key = key.blob_key();
+        let is_holder = self
+            .l1
+            .get(&blob_key)
+            .is_some_and(|e| e.meta.holders.contains(&key.instance_id))
+            || self
+                .l2
+                .get(&blob_key)
+                .is_some_and(|e| e.meta.holders.contains(&key.instance_id));
+        if !is_holder {
+            self.metrics.get_miss.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.get_blob(&blob_key, &key.instance_id)
+    }
+
+    /// Fetch a shared KV chunk for `(model_uid, chunk_hash)` written by *any* replica
+    /// of the same model (enables cross-replica prefix sharing for replicated engines
+    /// such as `zstep`, `vllm`, and `sglang`).
+    pub fn get_shared(&self, model_uid: &str, chunk_hash: &str) -> Option<(Bytes, KvChunkMeta)> {
+        let blob_key = BlobKey::new(model_uid, chunk_hash);
+        let first_holder = self
+            .l1
+            .get(&blob_key)
+            .and_then(|e| e.meta.holders.iter().next().cloned())
+            .or_else(|| {
+                self.l2
+                    .get(&blob_key)
+                    .and_then(|e| e.meta.holders.iter().next().cloned())
+            })?;
+        let res = self.get_blob(&blob_key, &first_holder);
+        if res.is_some() {
+            self.metrics.shared_get_hit.fetch_add(1, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn get_blob(&self, blob_key: &BlobKey, report_instance: &str) -> Option<(Bytes, KvChunkMeta)> {
         let now = now_ms();
-        if let Some(mut entry) = self.l1.get_mut(key) {
+        if let Some(mut entry) = self.l1.get_mut(blob_key) {
             entry.meta.last_accessed_ms = now;
             self.metrics.get_l1_hit.fetch_add(1, Ordering::Relaxed);
-            return Some((entry.data.clone(), entry.meta.clone()));
+            return Some((
+                entry.data.clone(),
+                entry
+                    .meta
+                    .to_chunk_meta(report_instance, KvTier::L1Dram, now),
+            ));
         }
 
-        if let Some(entry) = self.l2.get(key) {
-            let path = entry.path.clone();
-            let mut meta = entry.meta.clone();
+        if let Some(entry) = self.l2.get(blob_key) {
+            let data_path = entry.data_path.clone();
+            let mut blob_meta = entry.meta.clone();
             drop(entry);
 
-            if let Ok(raw) = std::fs::read(&path) {
+            if let Ok(raw) = std::fs::read(&data_path) {
                 let data = Bytes::from(raw);
-                meta.last_accessed_ms = now;
+                blob_meta.last_accessed_ms = now;
                 self.metrics.get_l2_hit.fetch_add(1, Ordering::Relaxed);
 
                 // Best-effort promote L2 -> L1 when L1 is enabled and chunk fits.
-                if self.config.l1_max_bytes >= meta.byte_len
-                    && self.ensure_l1_space(meta.byte_len, now).is_ok()
+                if self.config.l1_max_bytes >= blob_meta.byte_len
+                    && self.ensure_l1_space(blob_meta.byte_len, now).is_ok()
                 {
-                    if let Some((_, removed)) = self.l2.remove(key) {
-                        let _ = std::fs::remove_file(&removed.path);
+                    if let Some((_, removed)) = self.l2.remove(blob_key) {
+                        let _ = std::fs::remove_file(&removed.data_path);
+                        let _ = std::fs::remove_file(&removed.meta_path);
                         self.metrics
                             .l2_bytes
                             .fetch_sub(removed.meta.byte_len, Ordering::Relaxed);
-                        meta.tier = KvTier::L1Dram;
+                        let out = blob_meta.to_chunk_meta(report_instance, KvTier::L1Dram, now);
+                        let bytes = blob_meta.byte_len;
                         self.l1.insert(
-                            key.clone(),
-                            L1Entry {
+                            blob_key.clone(),
+                            L1Blob {
                                 data: data.clone(),
-                                meta: meta.clone(),
+                                meta: blob_meta,
                             },
                         );
-                        self.metrics
-                            .l1_bytes
-                            .fetch_add(meta.byte_len, Ordering::Relaxed);
+                        self.metrics.l1_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        return Some((data, out));
                     }
-                } else if let Some(mut e) = self.l2.get_mut(key) {
+                } else if let Some(mut e) = self.l2.get_mut(blob_key) {
                     e.meta.last_accessed_ms = now;
+                    let _ = write_sidecar(&e.meta_path, &e.meta);
                 }
-                return Some((data, meta));
+                let out = blob_meta.to_chunk_meta(report_instance, KvTier::L2Disk, now);
+                return Some((data, out));
             }
         }
 
@@ -477,64 +685,113 @@ impl TieredKvStore {
         None
     }
 
-    /// Fetch a shared KV chunk for `(model_uid, chunk_hash)` written by *any* replica
-    /// of the same model (enables cross-replica prefix sharing for replicated engines
-    /// such as `zstep`, `vllm`, and `sglang`).
-    pub fn get_shared(&self, model_uid: &str, chunk_hash: &str) -> Option<(Bytes, KvChunkMeta)> {
-        let key = self
-            .l1
-            .iter()
-            .find(|e| e.key().model_uid == model_uid && e.key().chunk_hash == chunk_hash)
-            .map(|e| e.key().clone())
-            .or_else(|| {
-                self.l2
-                    .iter()
-                    .find(|e| e.key().model_uid == model_uid && e.key().chunk_hash == chunk_hash)
-                    .map(|e| e.key().clone())
-            })?;
-        let res = self.get(&key);
-        if res.is_some() {
-            self.metrics.shared_get_hit.fetch_add(1, Ordering::Relaxed);
-        }
-        res
-    }
-
-    /// Check whether a chunk exists and which tier holds it.
+    /// Check whether a chunk exists for `key.instance_id` and which tier holds it.
     pub fn contains(&self, key: &KvChunkKey) -> Option<KvTier> {
-        if self.l1.contains_key(key) {
+        let blob_key = key.blob_key();
+        if self
+            .l1
+            .get(&blob_key)
+            .is_some_and(|e| e.meta.holders.contains(&key.instance_id))
+        {
             return Some(KvTier::L1Dram);
         }
-        if self.l2.contains_key(key) {
+        if self
+            .l2
+            .get(&blob_key)
+            .is_some_and(|e| e.meta.holders.contains(&key.instance_id))
+        {
             return Some(KvTier::L2Disk);
         }
         None
     }
 
-    /// Delete a specific chunk, returning its token count if it existed.
+    /// Detach `key.instance_id` from a chunk; frees physical storage only when the
+    /// last holder detaches. Returns the chunk's token count if `instance_id` held it.
     pub fn delete(&self, key: &KvChunkKey) -> Option<u64> {
-        self.remove_internal(key)
+        let blob_key = key.blob_key();
+        self.detach_holder(&blob_key, &key.instance_id, None)
     }
 
-    fn remove_internal(&self, key: &KvChunkKey) -> Option<u64> {
-        if let Some((_, entry)) = self.l1.remove(key) {
-            self.metrics
-                .l1_bytes
-                .fetch_sub(entry.meta.byte_len, Ordering::Relaxed);
-            self.sub_tenant_bytes(&entry.meta.tenant_id, entry.meta.byte_len);
-            return Some(entry.meta.token_count);
+    /// Detach `instance_id` from `blob_key` (optionally restricted to `tier_filter`).
+    /// Frees the physical blob and reclaims L1/L2 + tenant bytes iff no holders remain.
+    fn detach_holder(
+        &self,
+        blob_key: &BlobKey,
+        instance_id: &str,
+        tier_filter: Option<KvTier>,
+    ) -> Option<u64> {
+        if tier_filter.is_none() || tier_filter == Some(KvTier::L1Dram) {
+            let mut should_remove = false;
+            let mut tokens = None;
+            if let Some(mut entry) = self.l1.get_mut(blob_key) {
+                if entry.meta.holders.remove(instance_id) {
+                    entry.meta.pins.remove(instance_id);
+                    tokens = Some(entry.meta.token_count);
+                    should_remove = entry.meta.holders.is_empty();
+                }
+            }
+            if should_remove {
+                if let Some((_, removed)) = self.l1.remove(blob_key) {
+                    self.metrics
+                        .l1_bytes
+                        .fetch_sub(removed.meta.byte_len, Ordering::Relaxed);
+                    self.sub_tenant_bytes(&removed.meta.tenant_id, removed.meta.byte_len);
+                }
+            }
+            if tokens.is_some() {
+                return tokens;
+            }
         }
-        if let Some((_, entry)) = self.l2.remove(key) {
-            let _ = std::fs::remove_file(&entry.path);
-            self.metrics
-                .l2_bytes
-                .fetch_sub(entry.meta.byte_len, Ordering::Relaxed);
-            self.sub_tenant_bytes(&entry.meta.tenant_id, entry.meta.byte_len);
-            return Some(entry.meta.token_count);
+
+        if tier_filter.is_none() || tier_filter == Some(KvTier::L2Disk) {
+            let mut should_remove = false;
+            let mut tokens = None;
+            if let Some(mut entry) = self.l2.get_mut(blob_key) {
+                if entry.meta.holders.remove(instance_id) {
+                    entry.meta.pins.remove(instance_id);
+                    tokens = Some(entry.meta.token_count);
+                    should_remove = entry.meta.holders.is_empty();
+                    if !should_remove {
+                        let _ = write_sidecar(&entry.meta_path, &entry.meta);
+                    }
+                }
+            }
+            if should_remove {
+                if let Some((_, removed)) = self.l2.remove(blob_key) {
+                    let _ = std::fs::remove_file(&removed.data_path);
+                    let _ = std::fs::remove_file(&removed.meta_path);
+                    self.metrics
+                        .l2_bytes
+                        .fetch_sub(removed.meta.byte_len, Ordering::Relaxed);
+                    self.sub_tenant_bytes(&removed.meta.tenant_id, removed.meta.byte_len);
+                }
+            }
+            if tokens.is_some() {
+                return tokens;
+            }
         }
+
         None
     }
 
-    /// Pin matching chunks for an instance until `now + ttl_sec`.
+    fn remove_blob_physical(&self, blob_key: &BlobKey) {
+        if let Some((_, removed)) = self.l1.remove(blob_key) {
+            self.metrics
+                .l1_bytes
+                .fetch_sub(removed.meta.byte_len, Ordering::Relaxed);
+            self.sub_tenant_bytes(&removed.meta.tenant_id, removed.meta.byte_len);
+        }
+        if let Some((_, removed)) = self.l2.remove(blob_key) {
+            let _ = std::fs::remove_file(&removed.data_path);
+            let _ = std::fs::remove_file(&removed.meta_path);
+            self.metrics
+                .l2_bytes
+                .fetch_sub(removed.meta.byte_len, Ordering::Relaxed);
+            self.sub_tenant_bytes(&removed.meta.tenant_id, removed.meta.byte_len);
+        }
+    }
+
+    /// Pin matching chunks held by `instance_id` until `now + ttl_sec`.
     /// Returns total pinned tokens.
     pub fn pin_chunks(
         &self,
@@ -551,8 +808,8 @@ impl TieredKvStore {
             let mut matched = false;
             if tier_filter.is_none() || tier_filter == Some(KvTier::L1Dram) {
                 for mut entry in self.l1.iter_mut() {
-                    if entry.key().instance_id == instance_id && entry.key().chunk_hash == *hash {
-                        entry.meta.pin_expires_at_ms = Some(expires_at);
+                    if entry.key().chunk_hash == *hash && entry.meta.holders.contains(instance_id) {
+                        entry.meta.pins.insert(instance_id.to_string(), expires_at);
                         pinned_tokens += entry.meta.token_count;
                         matched = true;
                     }
@@ -560,8 +817,9 @@ impl TieredKvStore {
             }
             if !matched && (tier_filter.is_none() || tier_filter == Some(KvTier::L2Disk)) {
                 for mut entry in self.l2.iter_mut() {
-                    if entry.key().instance_id == instance_id && entry.key().chunk_hash == *hash {
-                        entry.meta.pin_expires_at_ms = Some(expires_at);
+                    if entry.key().chunk_hash == *hash && entry.meta.holders.contains(instance_id) {
+                        entry.meta.pins.insert(instance_id.to_string(), expires_at);
+                        let _ = write_sidecar(&entry.meta_path, &entry.meta);
                         pinned_tokens += entry.meta.token_count;
                     }
                 }
@@ -576,23 +834,20 @@ impl TieredKvStore {
         pinned_tokens
     }
 
-    /// Explicitly unpin matching chunks for an instance. Returns number of chunks unpinned.
+    /// Explicitly unpin matching chunks for `instance_id`. Returns number of chunks unpinned.
     pub fn unpin_chunks(&self, instance_id: &str, chunk_hashes: &[String]) -> u64 {
         let mut unpinned = 0u64;
         for hash in chunk_hashes {
             for mut entry in self.l1.iter_mut() {
-                if entry.key().instance_id == instance_id
-                    && entry.key().chunk_hash == *hash
-                    && entry.meta.pin_expires_at_ms.take().is_some()
+                if entry.key().chunk_hash == *hash && entry.meta.pins.remove(instance_id).is_some()
                 {
                     unpinned += 1;
                 }
             }
             for mut entry in self.l2.iter_mut() {
-                if entry.key().instance_id == instance_id
-                    && entry.key().chunk_hash == *hash
-                    && entry.meta.pin_expires_at_ms.take().is_some()
+                if entry.key().chunk_hash == *hash && entry.meta.pins.remove(instance_id).is_some()
                 {
+                    let _ = write_sidecar(&entry.meta_path, &entry.meta);
                     unpinned += 1;
                 }
             }
@@ -601,44 +856,36 @@ impl TieredKvStore {
         unpinned
     }
 
-    /// Clear all chunks belonging to `instance_id` (optionally filtered by tier).
-    /// Returns total cleared tokens.
+    /// Clear all chunk references belonging to `instance_id` (optionally filtered by tier).
+    /// Physical blobs still referenced by sibling replicas stay alive with exact byte accounting!
+    /// Returns total detached tokens for `instance_id`.
     pub fn clear_instance(&self, instance_id: &str, tier_filter: Option<KvTier>) -> u64 {
         let mut cleared_tokens = 0u64;
 
         if tier_filter.is_none() || tier_filter == Some(KvTier::L1Dram) {
-            let keys: Vec<KvChunkKey> = self
+            let keys: Vec<BlobKey> = self
                 .l1
                 .iter()
-                .filter(|e| e.key().instance_id == instance_id)
+                .filter(|e| e.meta.holders.contains(instance_id))
                 .map(|e| e.key().clone())
                 .collect();
             for k in keys {
-                if let Some((_, entry)) = self.l1.remove(&k) {
-                    self.metrics
-                        .l1_bytes
-                        .fetch_sub(entry.meta.byte_len, Ordering::Relaxed);
-                    self.sub_tenant_bytes(&entry.meta.tenant_id, entry.meta.byte_len);
-                    cleared_tokens += entry.meta.token_count;
+                if let Some(t) = self.detach_holder(&k, instance_id, Some(KvTier::L1Dram)) {
+                    cleared_tokens += t;
                 }
             }
         }
 
         if tier_filter.is_none() || tier_filter == Some(KvTier::L2Disk) {
-            let keys: Vec<KvChunkKey> = self
+            let keys: Vec<BlobKey> = self
                 .l2
                 .iter()
-                .filter(|e| e.key().instance_id == instance_id)
+                .filter(|e| e.meta.holders.contains(instance_id))
                 .map(|e| e.key().clone())
                 .collect();
             for k in keys {
-                if let Some((_, entry)) = self.l2.remove(&k) {
-                    let _ = std::fs::remove_file(&entry.path);
-                    self.metrics
-                        .l2_bytes
-                        .fetch_sub(entry.meta.byte_len, Ordering::Relaxed);
-                    self.sub_tenant_bytes(&entry.meta.tenant_id, entry.meta.byte_len);
-                    cleared_tokens += entry.meta.token_count;
+                if let Some(t) = self.detach_holder(&k, instance_id, Some(KvTier::L2Disk)) {
+                    cleared_tokens += t;
                 }
             }
         }
@@ -649,23 +896,25 @@ impl TieredKvStore {
 
     /// List all distinct `instance_id`s currently holding chunks for `model_uid`.
     pub fn instances_for_model(&self, model_uid: &str) -> Vec<String> {
-        let mut set = std::collections::BTreeSet::new();
+        let mut set = BTreeSet::new();
         for e in self.l1.iter() {
             if e.key().model_uid == model_uid {
-                set.insert(e.key().instance_id.clone());
+                for h in &e.meta.holders {
+                    set.insert(h.clone());
+                }
             }
         }
         for e in self.l2.iter() {
             if e.key().model_uid == model_uid {
-                set.insert(e.key().instance_id.clone());
+                for h in &e.meta.holders {
+                    set.insert(h.clone());
+                }
             }
         }
         set.into_iter().collect()
     }
 
     /// Count contiguous prefix chunks starting at index 0 held by `instance_id` for `model_uid`.
-    /// Returns `(dominant_tier, matched_tokens)` where `dominant_tier` is `L1Dram` if any chunk
-    /// is in L1, otherwise `L2Disk`.
     pub fn lookup_contiguous_prefix(
         &self,
         model_uid: &str,
@@ -676,37 +925,45 @@ impl TieredKvStore {
         let mut best_tier: Option<KvTier> = None;
 
         for hash in chunk_hashes {
-            let key = KvChunkKey::new(model_uid, instance_id, hash);
+            let key = BlobKey::new(model_uid, hash);
             if let Some(e) = self.l1.get(&key) {
-                matched_tokens += e.meta.token_count;
-                best_tier = Some(KvTier::L1Dram);
-            } else if let Some(e) = self.l2.get(&key) {
-                matched_tokens += e.meta.token_count;
-                if best_tier.is_none() {
-                    best_tier = Some(KvTier::L2Disk);
+                if e.meta.holders.contains(instance_id) {
+                    matched_tokens += e.meta.token_count;
+                    best_tier = Some(KvTier::L1Dram);
+                    continue;
                 }
-            } else {
-                break;
             }
+            if let Some(e) = self.l2.get(&key) {
+                if e.meta.holders.contains(instance_id) {
+                    matched_tokens += e.meta.token_count;
+                    if best_tier.is_none() {
+                        best_tier = Some(KvTier::L2Disk);
+                    }
+                    continue;
+                }
+            }
+            break;
         }
 
         best_tier.map(|tier| (tier, matched_tokens))
     }
 
-    /// Clear expired pin timestamps (does not evict data; simply makes chunks evictable again).
+    /// Clear expired pin timestamps (does not evict data; makes chunks evictable again).
     pub fn sweep_expired_pins(&self) -> usize {
         let now = now_ms();
         let mut swept = 0usize;
         for mut e in self.l1.iter_mut() {
-            if e.meta.pin_expires_at_ms.is_some_and(|exp| exp <= now) {
-                e.meta.pin_expires_at_ms = None;
-                swept += 1;
-            }
+            let before = e.meta.pins.len();
+            e.meta.pins.retain(|_, exp| *exp > now);
+            swept += before.saturating_sub(e.meta.pins.len());
         }
         for mut e in self.l2.iter_mut() {
-            if e.meta.pin_expires_at_ms.is_some_and(|exp| exp <= now) {
-                e.meta.pin_expires_at_ms = None;
-                swept += 1;
+            let before = e.meta.pins.len();
+            e.meta.pins.retain(|_, exp| *exp > now);
+            let removed = before.saturating_sub(e.meta.pins.len());
+            if removed > 0 {
+                let _ = write_sidecar(&e.meta_path, &e.meta);
+                swept += removed;
             }
         }
         swept
@@ -715,8 +972,8 @@ impl TieredKvStore {
     /// Snapshot current store metrics.
     pub fn stats(&self) -> KvStoreStats {
         let now = now_ms();
-        let pinned_l1 = self.l1.iter().filter(|e| is_pinned(&e.meta, now)).count();
-        let pinned_l2 = self.l2.iter().filter(|e| is_pinned(&e.meta, now)).count();
+        let pinned_l1 = self.l1.iter().filter(|e| e.meta.is_pinned(now)).count();
+        let pinned_l2 = self.l2.iter().filter(|e| e.meta.is_pinned(now)).count();
         KvStoreStats {
             l1_bytes: self.metrics.l1_bytes.load(Ordering::Relaxed),
             l1_max_bytes: self.config.l1_max_bytes,
@@ -724,6 +981,7 @@ impl TieredKvStore {
             l2_bytes: self.metrics.l2_bytes.load(Ordering::Relaxed),
             l2_max_bytes: self.config.l2_max_bytes,
             l2_chunks: self.l2.len(),
+            l2_recovered_chunks: self.metrics.l2_recovered_chunks.load(Ordering::Relaxed),
             pinned_chunks: pinned_l1 + pinned_l2,
             dedup_hit_total: self.metrics.dedup_hit.load(Ordering::Relaxed),
             shared_get_hit_total: self.metrics.shared_get_hit.load(Ordering::Relaxed),
@@ -749,11 +1007,10 @@ impl TieredKvStore {
             .saturating_add(needed)
             > self.config.l1_max_bytes
         {
-            // Find the least-recently-used unpinned L1 chunk.
             let victim = self
                 .l1
                 .iter()
-                .filter(|e| !is_pinned(&e.meta, now))
+                .filter(|e| !e.meta.is_pinned(now))
                 .min_by_key(|e| e.meta.last_accessed_ms)
                 .map(|e| e.key().clone());
 
@@ -772,12 +1029,19 @@ impl TieredKvStore {
                     && self.ensure_l2_space(removed.meta.byte_len, now).is_ok()
                 {
                     if let Some(ref dir) = self.config.l2_disk_dir {
-                        let path = dir.join(victim_key.disk_filename());
-                        if write_atomic(&path, &removed.data).is_ok() {
-                            let mut meta = removed.meta;
-                            meta.tier = KvTier::L2Disk;
-                            let bytes = meta.byte_len;
-                            self.l2.insert(victim_key, L2Entry { path, meta });
+                        let (data_path, meta_path) = victim_key.disk_paths(dir);
+                        if write_atomic(&data_path, &removed.data).is_ok()
+                            && write_sidecar(&meta_path, &removed.meta).is_ok()
+                        {
+                            let bytes = removed.meta.byte_len;
+                            self.l2.insert(
+                                victim_key,
+                                L2Blob {
+                                    data_path,
+                                    meta_path,
+                                    meta: removed.meta,
+                                },
+                            );
                             self.metrics.l2_bytes.fetch_add(bytes, Ordering::Relaxed);
                             self.metrics.evict_l1_to_l2.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -804,7 +1068,7 @@ impl TieredKvStore {
             let victim = self
                 .l2
                 .iter()
-                .filter(|e| !is_pinned(&e.meta, now))
+                .filter(|e| !e.meta.is_pinned(now))
                 .min_by_key(|e| e.meta.last_accessed_ms)
                 .map(|e| e.key().clone());
 
@@ -813,7 +1077,8 @@ impl TieredKvStore {
             };
 
             if let Some((_, removed)) = self.l2.remove(&victim_key) {
-                let _ = std::fs::remove_file(&removed.path);
+                let _ = std::fs::remove_file(&removed.data_path);
+                let _ = std::fs::remove_file(&removed.meta_path);
                 self.metrics
                     .l2_bytes
                     .fetch_sub(removed.meta.byte_len, Ordering::Relaxed);
@@ -826,10 +1091,15 @@ impl TieredKvStore {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), std::io::Error> {
-    let tmp = path.with_extension("kv.tmp");
+    let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+fn write_sidecar(path: &Path, meta: &BlobMeta) -> Result<(), std::io::Error> {
+    let encoded = serde_json::to_vec(meta).map_err(std::io::Error::other)?;
+    write_atomic(path, &encoded)
 }
 
 #[cfg(test)]
@@ -959,5 +1229,101 @@ mod tests {
         store
             .put(k2, Bytes::from(vec![2u8; 50]), 256, Some("t1".into()))
             .unwrap();
+    }
+
+    #[test]
+    fn content_addressed_refcount_keeps_exact_bytes_across_replica_clears() {
+        let store = TieredKvStore::new(KvStoreConfig {
+            l1_max_bytes: 1024,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let r0 = KvChunkKey::new("zstep-qwen", "zstep-qwen-0", "shared_h1");
+        let r1 = KvChunkKey::new("zstep-qwen", "zstep-qwen-1", "shared_h1");
+
+        store
+            .put(r0.clone(), Bytes::from(vec![0xAAu8; 256]), 256, None)
+            .unwrap();
+        store
+            .put(r1.clone(), Bytes::from(vec![0xAAu8; 256]), 256, None)
+            .unwrap();
+
+        assert_eq!(store.stats().l1_chunks, 1);
+        assert_eq!(store.stats().l1_bytes, 256);
+        assert_eq!(store.stats().dedup_hit_total, 1);
+
+        // Clearing replica 0 detaches its reference, but replica 1 still holds the blob:
+        // byte accounting remains exact (256 bytes) and replica 1 can still read it!
+        assert_eq!(store.clear_instance("zstep-qwen-0", None), 256);
+        assert_eq!(store.contains(&r0), None);
+        assert_eq!(store.contains(&r1), Some(KvTier::L1Dram));
+        assert_eq!(store.stats().l1_chunks, 1);
+        assert_eq!(store.stats().l1_bytes, 256);
+        let (data, _) = store.get(&r1).unwrap();
+        assert_eq!(data.len(), 256);
+
+        // Clearing replica 1 removes the last holder and frees physical bytes cleanly to 0.
+        assert_eq!(store.clear_instance("zstep-qwen-1", None), 256);
+        assert_eq!(store.contains(&r1), None);
+        assert_eq!(store.stats().l1_chunks, 0);
+        assert_eq!(store.stats().l1_bytes, 0);
+    }
+
+    #[test]
+    fn l2_disk_chunks_and_pins_survive_store_restart() {
+        let l2_dir = tmp_dir("l2-recover");
+        let cfg = KvStoreConfig {
+            l1_max_bytes: 0, // force directly to L2 disk
+            l2_disk_dir: Some(l2_dir.clone()),
+            l2_max_bytes: 1024,
+            ..Default::default()
+        };
+
+        let k0 = KvChunkKey::new("zstep-qwen", "zstep-qwen-0", "h_persist");
+        let k1 = KvChunkKey::new("zstep-qwen", "zstep-qwen-1", "h_persist");
+        {
+            let store1 = TieredKvStore::new(cfg.clone()).unwrap();
+            store1
+                .put(
+                    k0.clone(),
+                    Bytes::from(vec![0x5Au8; 300]),
+                    256,
+                    Some("t1".into()),
+                )
+                .unwrap();
+            // Dedup attach second replica on L2 too.
+            store1
+                .put(
+                    k1.clone(),
+                    Bytes::from(vec![0x5Au8; 300]),
+                    256,
+                    Some("t1".into()),
+                )
+                .unwrap();
+            assert_eq!(
+                store1.pin_chunks("zstep-qwen-0", &["h_persist".into()], None, Some(120)),
+                256
+            );
+            assert_eq!(store1.stats().l2_chunks, 1);
+            assert_eq!(store1.stats().l2_bytes, 300);
+        }
+
+        // Simulate `nebula serve kv` restart against the same L2 directory.
+        let store2 = TieredKvStore::new(cfg).unwrap();
+        let st = store2.stats();
+        assert_eq!(st.l2_recovered_chunks, 1);
+        assert_eq!(st.l2_chunks, 1);
+        assert_eq!(st.l2_bytes, 300);
+        assert_eq!(st.pinned_chunks, 1);
+        assert_eq!(store2.contains(&k0), Some(KvTier::L2Disk));
+        assert_eq!(store2.contains(&k1), Some(KvTier::L2Disk));
+
+        let (bytes, meta) = store2.get_shared("zstep-qwen", "h_persist").unwrap();
+        assert_eq!(bytes.len(), 300);
+        assert_eq!(bytes[0], 0x5A);
+        assert_eq!(meta.tier, KvTier::L2Disk);
+
+        let _ = std::fs::remove_dir_all(&l2_dir);
     }
 }

@@ -132,3 +132,75 @@ async fn zstep_replicated_prefix_sharing_and_deduplication_e2e() {
     assert!(metrics_text.contains("nebula_kv_dedup_hit_total 1"));
     assert!(metrics_text.contains("nebula_kv_shared_get_hit_total 2"));
 }
+
+#[tokio::test]
+async fn l2_persisted_chunks_survive_kv_server_restart_over_http() {
+    let dir = std::env::temp_dir().join(format!(
+        "nebula-kv-e2e-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let cfg = KvStoreConfig {
+        l1_max_bytes: 0, // persist directly to L2 NVMe/disk
+        l2_disk_dir: Some(dir.clone()),
+        l2_max_bytes: 1024 * 1024,
+        chunk_tokens: 16,
+        ..Default::default()
+    };
+
+    let tokens: Vec<u32> = (500..516).collect();
+    let hashes = token_chunk_hashes(&tokens, 16);
+    let payload = Bytes::from(vec![0x7Eu8; 2048]);
+
+    // First server instance writes chunk & pins it.
+    {
+        let base1 = spawn_test_server(cfg.clone()).await;
+        let client1 = NebulaKvClient::new(&base1).unwrap();
+        client1
+            .put_chunk(
+                "zstep-qwen",
+                "zstep-qwen-0",
+                &hashes[0],
+                payload.clone(),
+                Some(16),
+                None,
+            )
+            .await
+            .unwrap();
+        let pin = client1
+            .pin("zstep-qwen-0", Some(KvTier::L2Disk), &tokens, Some(180))
+            .await
+            .unwrap();
+        assert_eq!(pin.num_tokens, 16);
+    }
+
+    // Second server instance boots against the same L2 directory -> recovers chunk & pin!
+    let base2 = spawn_test_server(cfg).await;
+    let client2 = NebulaKvClient::new(&base2).unwrap();
+    let stats = client2.stats().await.unwrap();
+    assert_eq!(stats.l2_recovered_chunks, 1);
+    assert_eq!(stats.l2_chunks, 1);
+    assert_eq!(stats.l2_bytes, 2048);
+    assert_eq!(stats.pinned_chunks, 1);
+
+    let lookup = client2.lookup("zstep-qwen", &tokens).await.unwrap();
+    assert_eq!(lookup.matched_tokens, 16);
+    assert_eq!(
+        lookup.layout_info.get("zstep-qwen-0"),
+        Some(&("L2Disk".to_string(), 16))
+    );
+
+    let fetched = client2
+        .get_shared_chunk("zstep-qwen", &hashes[0])
+        .await
+        .unwrap()
+        .expect("recovered L2 chunk must be readable after restart");
+    assert_eq!(fetched, payload);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
