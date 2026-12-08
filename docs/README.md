@@ -8,6 +8,8 @@
 
 | 文档 | 说明 |
 |------|------|
+| [`manual/features.md`](manual/features.md) | **核心特性与能力全景（v2.1）**：单二进制全栈、MetaStore/Raft HA、多引擎与异构算力、原生 Rust KV 缓存、路由与治理 |
+| [`manual/use-cases.md`](manual/use-cases.md) | **典型应用场景与实操指南**：单机研发、双 `zstep` 前缀共享、`pd_split`、异构池化、GitOps/Evolith、Raft HA、MCP Agent 运维 |
 | [`manual/positioning.md`](manual/positioning.md) | 产品定位与特性：是什么、模块说明、术语、能做什么 / 还在路上 |
 | [`manual/module.md`](manual/module.md) | 各功能模块：目录/网关/BFF/监控告警/高可用 |
 | [`manual/deployment.md`](manual/deployment.md) | 怎么安装、默认端口、常见问题 |
