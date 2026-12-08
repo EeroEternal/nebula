@@ -299,7 +299,10 @@ impl NebulaKvManager {
              nebula_kv_dedup_hit_total {}\n\
              # HELP nebula_kv_shared_get_hit_total Cross-replica shared prefix chunk reads.\n\
              # TYPE nebula_kv_shared_get_hit_total counter\n\
-             nebula_kv_shared_get_hit_total {}\n",
+             nebula_kv_shared_get_hit_total {}\n\
+             # HELP nebula_kv_l2_recovered_chunks Persisted L2 disk chunks recovered at startup.\n\
+             # TYPE nebula_kv_l2_recovered_chunks gauge\n\
+             nebula_kv_l2_recovered_chunks {}\n",
             s.l1_bytes,
             s.l2_bytes,
             s.l1_chunks,
@@ -316,6 +319,7 @@ impl NebulaKvManager {
             warm,
             s.dedup_hit_total,
             s.shared_get_hit_total,
+            s.l2_recovered_chunks,
         )
     }
 }

@@ -77,8 +77,11 @@ pub async fn run_kv_command(kv_url: &str, sub: KvCommand, output: OutputFormat) 
                         stats.l1_bytes, stats.l1_max_bytes, stats.l1_chunks
                     );
                     println!(
-                        "  L2 Disk:      {} / {} bytes ({} chunks)",
-                        stats.l2_bytes, stats.l2_max_bytes, stats.l2_chunks
+                        "  L2 Disk:      {} / {} bytes ({} chunks, {} recovered)",
+                        stats.l2_bytes,
+                        stats.l2_max_bytes,
+                        stats.l2_chunks,
+                        stats.l2_recovered_chunks
                     );
                     println!("  Pinned:       {} chunks", stats.pinned_chunks);
                     println!(

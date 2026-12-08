@@ -66,11 +66,13 @@ def compute_chunk_hashes(token_ids: list[int], seed: str = "42", chunk_tokens: i
 
 | 方法与路径 | 请求头 / Body | 响应与语义 |
 |---|---|---|
-| `PUT /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | Body: 原始 KV tensor 二进制字节（上限 128 MiB）；可选 `x-nebula-token-count`（默认 `chunk_tokens`）、`x-nebula-tenant-id` | `200 OK` 返回 `KvChunkMeta` JSON。若同 `model_uid` 的另一副本已在 L1 写入相同 `chunk_hash` 且字节长度一致，服务端**零拷贝共享 `Bytes` 缓冲区**并递增 `nebula_kv_dedup_hit_total`，不重复扣减 L1 配额；超租户配额返回 `429`，无可淘汰空间（全被 Pin）返回 `507`。 |
+| `PUT /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | Body: 原始 KV tensor 二进制字节（上限 128 MiB）；可选 `x-nebula-token-count`（默认 `chunk_tokens`）、`x-nebula-tenant-id` | `200 OK` 返回 `KvChunkMeta` JSON。底层按 `(model_uid, chunk_hash)` 内容寻址存储唯一物理对象并维护多副本引用集合（`holders`）：同模型其他副本写入相同 chunk 时零拷贝挂载引用、递增 `nebula_kv_dedup_hit_total` 且不重复计费；单个副本 `clear` 仅解除自身引用，最后一个持有副本解除后才真正释放物理字节与租户配额；超租户配额返回 `429`，无可淘汰空间返回 `507`。 |
 | `GET /v1/kv/shared/{model_uid}/{chunk_hash}` | — | `200 OK` 返回原始字节流（`x-nebula-kv-tier: L1Dram\|L2Disk`），从同模型**任意副本**命中（命中 L2 时自动提升回 L1）；未命中返回 `404`。**推荐 `zstep` 多副本读路径直接调用此接口**。 |
 | `GET /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | 优先查本副本，未命中自动回退到同模型兄弟副本（等价跨副本共享读）；返回原始字节流或 `404`。 |
 | `HEAD /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | `200 OK`（带 `x-nebula-kv-tier`）或 `404`。 |
-| `DELETE /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | `200 OK` `{"deleted_tokens": N}` 或 `404`。 |
+| `DELETE /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | `200 OK` `{"deleted_tokens": N}` 或 `404`（仅解除该副本的持有引用，最后一个持有副本移除时才释放物理字节）。 |
+
+> **容错与重启恢复**：单个推理副本崩溃不影响已卸载到 `nebula serve kv` 的 L1/L2 缓存；当启用 `--l2-disk-dir` 时，每个 L2 `.kv` 块都会原子落盘配套 `.meta.json` sidecar 元数据，即使 **`nebula serve kv` 进程自身重启**也会自动扫描恢复所有未超限的 L2 块、持有副本列表与未过期 Pin 租约（计入 `nebula_kv_l2_recovered_chunks`）。
 
 ### 3.2 控制面与运维接口（Router / Control / `nebula kv` CLI）
 
