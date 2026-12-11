@@ -160,7 +160,7 @@ pub async fn proxy_chat_completions(
     // can route to the replica that already holds the KV. No-op unless the
     // strategy is active; chat bodies are not hashed (template gap — falls
     // back visibly via the strategy fallback counters).
-    let (prefix_hashes, pd_warm) = match body_bytes.as_deref() {
+    let (mut prefix_hashes_owned, pd_warm) = match body_bytes.as_deref() {
         Some(b) => {
             st.router
                 .body_route_hints(
@@ -173,7 +173,6 @@ pub async fn proxy_chat_completions(
         }
         None => (None, false),
     };
-    let prefix_hashes = prefix_hashes.as_deref();
 
     let mut attempt: u32 = 0;
     let max_attempts = st.retry_max.saturating_add(1).max(1);
@@ -187,6 +186,7 @@ pub async fn proxy_chat_completions(
     let mut retried_before_first_byte = 0u32;
 
     let (_selected_ep, status, resp_headers, body) = loop {
+        let prefix_hashes = prefix_hashes_owned.as_deref();
         let ep = match (plan_version, excluded_endpoint.as_ref()) {
             (Some(pv), Some((exclude_model_uid, exclude_replica_id))) => {
                 st.router.route_with_plan_version_excluding(
@@ -211,6 +211,10 @@ pub async fn proxy_chat_completions(
             ),
             (None, None) => st.router.route(&ctx, &model_uid, prefix_hashes, pd_warm),
         };
+        if attempt + 1 >= max_attempts {
+            // Release prefix hash buffer before awaiting long upstream/SSE streaming.
+            prefix_hashes_owned = None;
+        }
 
         let ep = match ep {
             Ok(ep) => ep,

@@ -20,14 +20,33 @@ use rmpv::Value;
 pub enum KvEvent {
     Stored {
         block_hashes: Vec<Vec<u8>>,
-        /// "GPU" (or None) prefixes are routable; CPU/offload tiers are not
-        /// recorded in v1 — routing there would need a tier reload.
+        /// `"GPU"` (or `None`) prefixes are recorded in the GPU L1 index;
+        /// `"L2"` / `"CPU"` prefixes are recorded in the Host DRAM L2 index.
         medium: Option<String>,
     },
     Removed {
         block_hashes: Vec<Vec<u8>>,
+        /// Optional tier tag (`"GPU"` vs `"L2"` / `"CPU"`). When `None` (legacy
+        /// vLLM events), removal clears the replica from both GPU and L2 maps.
+        medium: Option<String>,
     },
     Cleared,
+}
+
+/// Per-replica tiered prefix match breakdown (`GPU` L1 vs Host DRAM `L2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TieredPrefixMatch {
+    /// Best GPU L1 replica and its matched prefix depth in blocks.
+    pub best_gpu: Option<(u32, usize)>,
+    /// Best Host DRAM L2 replica and its matched prefix depth in blocks.
+    pub best_l2: Option<(u32, usize)>,
+    /// Deepest prefix depth (blocks) available across GPU L1 + Host DRAM L2 on any single replica.
+    pub max_total_blocks: usize,
+}
+
+#[inline]
+fn is_l2_medium(medium: Option<&str>) -> bool {
+    matches!(medium, Some("L2") | Some("CPU") | Some("STORAGE"))
 }
 
 /// Canonical index key: the 8-byte external form (see [`crate::kv_hash::external`]).
@@ -65,6 +84,7 @@ fn parse_event(v: &Value) -> Option<KvEvent> {
                 }),
                 "BlockRemoved" => Some(KvEvent::Removed {
                     block_hashes: hashes_of(get("block_hashes")?)?,
+                    medium: get("medium").and_then(|m| m.as_str()).map(str::to_string),
                 }),
                 "AllBlocksCleared" => Some(KvEvent::Cleared),
                 _ => None,
@@ -81,6 +101,7 @@ fn parse_event(v: &Value) -> Option<KvEvent> {
             }),
             "BlockRemoved" => Some(KvEvent::Removed {
                 block_hashes: hashes_of(arr.get(1)?)?,
+                medium: arr.get(2).and_then(|m| m.as_str()).map(str::to_string),
             }),
             "AllBlocksCleared" => Some(KvEvent::Cleared),
             _ => None,
@@ -227,6 +248,7 @@ type Watermark = (u64, u64);
 
 pub struct PrefixIndex {
     map: DashMap<(String, Vec<u8>), OwnerMap>,
+    l2_map: DashMap<(String, Vec<u8>), OwnerMap>,
     tombstones: DashMap<TombstoneKey, TombstoneVal>,
     model_reset_watermark: DashMap<String, Watermark>,
     observed_block_sizes: DashMap<String, usize>,
@@ -234,6 +256,7 @@ pub struct PrefixIndex {
     epoch: u64,
     generation: AtomicU64,
     inserts_total: AtomicU64,
+    l2_inserts_total: AtomicU64,
     stale_dropped_total: AtomicU64,
 }
 
@@ -245,6 +268,7 @@ impl PrefixIndex {
     pub fn with_epoch(epoch: u64) -> Arc<Self> {
         Arc::new(Self {
             map: DashMap::new(),
+            l2_map: DashMap::new(),
             tombstones: DashMap::new(),
             model_reset_watermark: DashMap::new(),
             observed_block_sizes: DashMap::new(),
@@ -252,6 +276,7 @@ impl PrefixIndex {
             epoch,
             generation: AtomicU64::new(0),
             inserts_total: AtomicU64::new(0),
+            l2_inserts_total: AtomicU64::new(0),
             stale_dropped_total: AtomicU64::new(0),
         })
     }
@@ -324,6 +349,15 @@ impl PrefixIndex {
         self.map.len()
     }
 
+    /// Live Host DRAM L2 index entries (distinct `(model_uid, block_hash)` keys).
+    pub fn l2_entries(&self) -> usize {
+        self.l2_map.len()
+    }
+
+    pub fn l2_inserts_total(&self) -> u64 {
+        self.l2_inserts_total.load(Ordering::Relaxed)
+    }
+
     /// Live entries per model (O(n) — for metrics scrapes only).
     pub fn entries_by_model(&self) -> std::collections::HashMap<String, usize> {
         let mut out = std::collections::HashMap::new();
@@ -389,6 +423,24 @@ impl PrefixIndex {
             .watermark_lock
             .write()
             .unwrap_or_else(|e| e.into_inner());
+        let l2_keys: Vec<(String, Vec<u8>)> = self
+            .l2_map
+            .iter()
+            .filter(|e| e.key().0 == model_uid)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in l2_keys {
+            if reset_gen == 0 {
+                self.l2_map.remove(&k);
+            } else {
+                self.l2_map.remove_if_mut(&k, |_, owners| {
+                    owners.retain(|_, &mut (_, e_epoch, e_gen)| {
+                        e_epoch == epoch && e_gen > reset_gen
+                    });
+                    owners.is_empty()
+                });
+            }
+        }
         if reset_gen == 0 {
             self.model_reset_watermark.remove(model_uid);
         } else {
@@ -437,13 +489,49 @@ impl PrefixIndex {
             .map(|e| e.key().clone())
             .collect();
         for k in keys {
+            let l2_keys: Vec<(String, Vec<u8>)> = self
+            .l2_map
+            .iter()
+            .filter(|e| e.key().0 == model_uid)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in l2_keys {
             if reset_gen == 0 {
+                self.l2_map.remove(&k);
+            } else {
+                self.l2_map.remove_if_mut(&k, |_, owners| {
+                    owners.retain(|_, &mut (_, e_epoch, e_gen)| {
+                        e_epoch == epoch && e_gen > reset_gen
+                    });
+                    owners.is_empty()
+                });
+            }
+        }
+        if reset_gen == 0 {
                 self.map.remove(&k);
             } else {
                 self.map.remove_if_mut(&k, |_, owners| {
                     // Keep only entries from the same epoch that are strictly
                     // newer than `reset_gen`; older entries (or entries from a
                     // superseded indexd epoch) are replaced by the snapshot.
+                    owners.retain(|_, &mut (_, e_epoch, e_gen)| {
+                        e_epoch == epoch && e_gen > reset_gen
+                    });
+                    owners.is_empty()
+                });
+            }
+        }
+        let l2_keys: Vec<(String, Vec<u8>)> = self
+            .l2_map
+            .iter()
+            .filter(|e| e.key().0 == model_uid)
+            .map(|e| e.key().clone())
+            .collect();
+        for k in l2_keys {
+            if reset_gen == 0 {
+                self.l2_map.remove(&k);
+            } else {
+                self.l2_map.remove_if_mut(&k, |_, owners| {
                     owners.retain(|_, &mut (_, e_epoch, e_gen)| {
                         e_epoch == epoch && e_gen > reset_gen
                     });
@@ -555,9 +643,24 @@ impl PrefixIndex {
                     block_hashes,
                     medium,
                 } => {
-                    // shortcut: CPU/offload-stored blocks are not routable in
-                    // v1; revisit when a tiered reload path exists.
-                    if matches!(medium.as_deref(), Some("CPU") | Some("STORAGE")) {
+                    if is_l2_medium(medium.as_deref()) {
+                        let mut inserted_any = false;
+                        for h in block_hashes {
+                            let c = canon(h);
+                            let key = (model_uid.to_string(), c);
+                            let mut owners = self.l2_map.entry(key).or_default();
+                            if let Some(&(ex_ts, ex_epoch, ex_gen)) = owners.get(&replica_id) {
+                                if is_older_watermark(epoch, gen, now_ms, ex_epoch, ex_gen, ex_ts) {
+                                    self.stale_dropped_total.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                            owners.insert(replica_id, (now_ms, epoch, gen));
+                            inserted_any = true;
+                        }
+                        if inserted_any {
+                            self.l2_inserts_total.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
                     let mut inserted_any = false;
@@ -589,9 +692,36 @@ impl PrefixIndex {
                         self.inserts_total.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                KvEvent::Removed { block_hashes } => {
+                KvEvent::Removed {
+                    block_hashes,
+                    medium,
+                } => {
+                    let remove_l2 = medium.is_none() || is_l2_medium(medium.as_deref());
+                    let remove_gpu = medium.is_none() || !is_l2_medium(medium.as_deref());
                     for h in block_hashes {
                         let c = canon(h);
+                        if remove_l2 {
+                            let l2_key = (model_uid.to_string(), c.clone());
+                            if let dashmap::mapref::entry::Entry::Occupied(mut existing) =
+                                self.l2_map.entry(l2_key)
+                            {
+                                if let Some(&(ex_ts, ex_epoch, ex_gen)) =
+                                    existing.get().get(&replica_id)
+                                {
+                                    if !is_older_watermark(
+                                        epoch, gen, now_ms, ex_epoch, ex_gen, ex_ts,
+                                    ) {
+                                        existing.get_mut().remove(&replica_id);
+                                        if existing.get().is_empty() {
+                                            existing.remove();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !remove_gpu {
+                            continue;
+                        }
                         let key = (model_uid.to_string(), c.clone());
                         let tkey = (model_uid.to_string(), c, replica_id);
                         let mut skip = false;
@@ -653,6 +783,28 @@ impl PrefixIndex {
                         self.tombstones
                             .insert((k.0, k.1, replica_id), (epoch, gen, now_ms));
                     }
+                    let l2_keys: Vec<(String, Vec<u8>)> = self
+                        .l2_map
+                        .iter()
+                        .filter(|e| {
+                            e.key().0 == model_uid
+                                && e.value()
+                                    .get(&replica_id)
+                                    .map(|&(ex_ts, ex_epoch, ex_gen)| {
+                                        !is_older_watermark(
+                                            epoch, gen, now_ms, ex_epoch, ex_gen, ex_ts,
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .map(|e| e.key().clone())
+                        .collect();
+                    for k in l2_keys {
+                        self.l2_map.remove_if_mut(&k, |_, owners| {
+                            owners.remove(&replica_id);
+                            owners.is_empty()
+                        });
+                    }
                 }
             }
         }
@@ -700,6 +852,60 @@ impl PrefixIndex {
     /// Pick the replica holding the longest matched prefix chain across all replicas.
     pub fn lookup(&self, model_uid: &str, hashes: &[[u8; 32]]) -> Option<u32> {
         self.lookup_in(model_uid, hashes, None)
+    }
+
+    /// Inspect deepest prefix matches across both GPU L1 (`map`) and Host DRAM L2 (`l2_map`).
+    pub fn lookup_tiered(
+        &self,
+        model_uid: &str,
+        hashes: &[[u8; 32]],
+        allowed_replicas: Option<&[u32]>,
+    ) -> TieredPrefixMatch {
+        let mut gpu_depth: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+        let mut l2_depth: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+        let mut total_depth: std::collections::BTreeMap<u32, usize> =
+            std::collections::BTreeMap::new();
+
+        for (i, h) in hashes.iter().enumerate() {
+            let depth = i + 1;
+            let key = (model_uid.to_string(), h[h.len() - 8..].to_vec());
+            if let Some(owners) = self.map.get(&key) {
+                for &replica_id in owners.value().keys() {
+                    if allowed_replicas.is_some_and(|a| !a.contains(&replica_id)) {
+                        continue;
+                    }
+                    gpu_depth.insert(replica_id, depth);
+                    total_depth.insert(replica_id, depth);
+                }
+            }
+            if let Some(owners) = self.l2_map.get(&key) {
+                for &replica_id in owners.value().keys() {
+                    if allowed_replicas.is_some_and(|a| !a.contains(&replica_id)) {
+                        continue;
+                    }
+                    l2_depth.insert(replica_id, depth);
+                    total_depth
+                        .entry(replica_id)
+                        .and_modify(|d| *d = (*d).max(depth))
+                        .or_insert(depth);
+                }
+            }
+        }
+
+        let best_gpu = gpu_depth
+            .into_iter()
+            .max_by(|(ra, da), (rb, db)| da.cmp(db).then_with(|| rb.cmp(ra)));
+        let best_l2 = l2_depth
+            .into_iter()
+            .max_by(|(ra, da), (rb, db)| da.cmp(db).then_with(|| rb.cmp(ra)));
+        let max_total_blocks = total_depth.into_values().max().unwrap_or(0);
+        TieredPrefixMatch {
+            best_gpu,
+            best_l2,
+            max_total_blocks,
+        }
     }
 
     /// Pick the replica (optionally restricted to `allowed_replicas`) holding
@@ -1120,6 +1326,7 @@ mod tests {
                 },
                 KvEvent::Removed {
                     block_hashes: vec![[0xaa; 8].to_vec()],
+                    medium: Some("GPU".into()),
                 },
             ]
         );
@@ -1342,6 +1549,7 @@ mod tests {
             0,
             &[KvEvent::Removed {
                 block_hashes: vec![k(0xaa)],
+                medium: None,
             }],
             110,
             11,
@@ -1436,6 +1644,7 @@ mod tests {
             1,
             &[KvEvent::Removed {
                 block_hashes: vec![k(0xbb)],
+                medium: None,
             }],
             200,
             restarted_epoch,
@@ -1475,6 +1684,7 @@ mod tests {
             0,
             &[KvEvent::Removed {
                 block_hashes: vec![k(0xaa)],
+                medium: None,
             }],
             200,
             router_b_epoch,
@@ -1575,6 +1785,7 @@ mod tests {
                 block_hashes: vec![last8(
                     "45e3af14cac8deda96eeda45e3cea05b95ff309dc5c00e2073ecfc7a800e250c",
                 )],
+                medium: Some("GPU".into()),
             }]
         );
     }
@@ -1630,6 +1841,7 @@ mod tests {
             0,
             &[KvEvent::Removed {
                 block_hashes: vec![H0.to_vec(), H1.to_vec()],
+                medium: None,
             }],
             300,
         );
@@ -1668,6 +1880,7 @@ mod tests {
             0,
             &[KvEvent::Removed {
                 block_hashes: vec![H0.to_vec()],
+                medium: None,
             }],
             200,
         );
@@ -1786,5 +1999,67 @@ mod tests {
             Value::from(64u64),
         ])]);
         assert_eq!(parse_batch_block_size(&stored_arr), Some(64));
+    }
+
+    #[test]
+    fn dual_tier_gpu_and_l2_events_track_demotion_and_tiered_lookup() {
+        let idx = PrefixIndex::new();
+        let h0 = [0x11u8; 32];
+        let h1 = [0x22u8; 32];
+        let e0 = h0[24..].to_vec();
+        let e1 = h1[24..].to_vec();
+
+        // Replica 0 stores blocks 0 and 1 in GPU L1.
+        idx.apply(
+            "dsv41",
+            0,
+            &[KvEvent::Stored {
+                block_hashes: vec![e0.clone(), e1.clone()],
+                medium: Some("GPU".into()),
+            }],
+            100,
+        );
+        assert_eq!(idx.entries(), 2);
+        assert_eq!(idx.l2_entries(), 0);
+
+        // Replica 0 demotes block 1 from GPU L1 to Host DRAM L2.
+        idx.apply(
+            "dsv41",
+            0,
+            &[
+                KvEvent::Removed {
+                    block_hashes: vec![e1.clone()],
+                    medium: Some("GPU".into()),
+                },
+                KvEvent::Stored {
+                    block_hashes: vec![e1.clone()],
+                    medium: Some("L2".into()),
+                },
+            ],
+            200,
+        );
+        assert_eq!(idx.entries(), 1);
+        assert_eq!(idx.l2_entries(), 1);
+
+        let m = idx.lookup_tiered("dsv41", &[h0, h1], None);
+        assert_eq!(m.best_gpu, Some((0, 1)));
+        assert_eq!(m.best_l2, Some((0, 2)));
+        assert_eq!(m.max_total_blocks, 2);
+
+        // Removing L2 block 1 leaves GPU block 0 intact!
+        idx.apply(
+            "dsv41",
+            0,
+            &[KvEvent::Removed {
+                block_hashes: vec![e1],
+                medium: Some("L2".into()),
+            }],
+            300,
+        );
+        assert_eq!(idx.entries(), 1);
+        assert_eq!(idx.l2_entries(), 0);
+        let m2 = idx.lookup_tiered("dsv41", &[h0, h1], None);
+        assert_eq!(m2.best_gpu, Some((0, 1)));
+        assert_eq!(m2.best_l2, None);
     }
 }

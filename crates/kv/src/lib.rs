@@ -18,7 +18,9 @@ pub mod server;
 pub mod store;
 
 pub use client::NebulaKvClient;
-pub use kv_events::{encode_stored_batch, kv_events_loop, KvEvent, PrefixIndex};
+pub use kv_events::{
+    encode_stored_batch, kv_events_loop, KvEvent, PrefixIndex, TieredPrefixMatch,
+};
 pub use kv_hash::{compute_block_hashes, external as external_block_hash, DEFAULT_BLOCK_SIZE};
 pub use manager::{
     chunk_hash_hex, token_chunk_hashes, LifecycleResponse, LookupResponse, NebulaKvManager,

@@ -102,6 +102,11 @@ const MAX_CONSECUTIVE_PRIORITY_HANDOFFS: usize = 4;
 /// (`score = turn_number + time_weight * wait_secs`), matching llm-d's
 /// `turn-priority` formula so shallow sessions age up and never starve.
 const DEFAULT_TURN_PRIORITY_TIME_WEIGHT: f64 = 0.5;
+/// Bounded-tail aging knee (`EvolvingInfra` Router v2): waiters past `knee_ms`
+/// receive a piecewise quadratic rescue boost `((wait_ms - knee_ms) / tau_ms)^2`
+/// so heavy/long-waiting prompts are rescued before starvation cliffs. `0` = linear.
+const DEFAULT_AGING_KNEE_MS: f64 = 12_000.0;
+const DEFAULT_AGING_TAU_MS: f64 = 3_000.0;
 const DEFAULT_TURN_PRIORITY_INACTIVITY_SECS: u64 = 120;
 const MAX_TURN_TRACKER_ENTRIES: usize = 10_000;
 
@@ -118,6 +123,8 @@ struct PriorityWaiterState {
     consecutive_handoffs: usize,
     cold_waiters: usize,
     time_weight: f64,
+    aging_knee_ms: f64,
+    aging_tau_ms: f64,
 }
 
 impl Default for PriorityWaiterState {
@@ -127,19 +134,47 @@ impl Default for PriorityWaiterState {
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|w| w.is_finite() && *w >= 0.0)
             .unwrap_or(DEFAULT_TURN_PRIORITY_TIME_WEIGHT);
+        let aging_knee_ms = std::env::var("NEBULA_QUEUE_AGING_KNEE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|w| w.is_finite() && *w >= 0.0)
+            .unwrap_or(DEFAULT_AGING_KNEE_MS);
+        let aging_tau_ms = std::env::var("NEBULA_QUEUE_AGING_TAU_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(DEFAULT_AGING_TAU_MS);
         Self {
             waiters: VecDeque::new(),
             next_waiter_id: 0,
             consecutive_handoffs: 0,
             cold_waiters: 0,
             time_weight,
+            aging_knee_ms,
+            aging_tau_ms,
         }
     }
 }
 
 #[inline]
-fn turn_priority_score(turn_number: u64, wait: Duration, time_weight: f64) -> f64 {
-    (turn_number as f64) + time_weight * wait.as_secs_f64()
+fn turn_priority_score(
+    turn_number: u64,
+    wait: Duration,
+    time_weight: f64,
+    aging_knee_ms: f64,
+    aging_tau_ms: f64,
+) -> f64 {
+    let linear = (turn_number as f64) + time_weight * wait.as_secs_f64();
+    if aging_knee_ms <= 0.0 || aging_tau_ms <= 0.0 {
+        return linear;
+    }
+    let wait_ms = wait.as_secs_f64() * 1000.0;
+    if wait_ms <= aging_knee_ms {
+        linear
+    } else {
+        let ratio = (wait_ms - aging_knee_ms) / aging_tau_ms;
+        linear + ratio * ratio
+    }
 }
 
 type PriorityWaiterQueue = Arc<Mutex<PriorityWaiterState>>;
@@ -200,11 +235,15 @@ impl Drop for EnginePermit {
                             a.turn_number,
                             now.saturating_duration_since(a.enqueued_at),
                             st.time_weight,
+                            st.aging_knee_ms,
+                            st.aging_tau_ms,
                         );
                         let sb = turn_priority_score(
                             b.turn_number,
                             now.saturating_duration_since(b.enqueued_at),
                             st.time_weight,
+                            st.aging_knee_ms,
+                            st.aging_tau_ms,
                         );
                         sa.partial_cmp(&sb)
                             .unwrap_or(std::cmp::Ordering::Equal)
@@ -912,5 +951,23 @@ mod tests {
         assert_eq!(tracker.record("t:s1", t0 + Duration::from_secs(20)), 3);
         // Idle >= 120s resets turn depth back to 1
         assert_eq!(tracker.record("t:s1", t0 + Duration::from_secs(141)), 1);
+    }
+
+    #[test]
+    fn bounded_tail_aging_knee_rescues_long_waiters_quadratically() {
+        // Below knee (12s): purely linear turn_number + time_weight * wait_secs.
+        let before = turn_priority_score(1, Duration::from_secs(10), 0.5, 12_000.0, 3_000.0);
+        assert!((before - 6.0).abs() < 1e-9);
+
+        // Past knee (21s -> +9s over knee = 3*tau -> +9.0 quadratic boost):
+        // linear = 1 + 0.5 * 21 = 11.5, plus 9.0 = 20.5 -> overtakes a fresh turn-15 session!
+        let rescued = turn_priority_score(1, Duration::from_secs(21), 0.5, 12_000.0, 3_000.0);
+        let fresh_deep = turn_priority_score(15, Duration::from_secs(0), 0.5, 12_000.0, 3_000.0);
+        assert!((rescued - 20.5).abs() < 1e-9);
+        assert!(rescued > fresh_deep);
+
+        // Knee = 0 disables quadratic boost (pure linear fallback).
+        let linear_only = turn_priority_score(1, Duration::from_secs(21), 0.5, 0.0, 3_000.0);
+        assert!((linear_only - 11.5).abs() < 1e-9);
     }
 }
