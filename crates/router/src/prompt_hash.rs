@@ -14,12 +14,17 @@
 //! then tokenized with `add_special_tokens=false`, matching
 //! `tokenizer.apply_chat_template(messages, tokenize=True, **kwargs)`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 
 use crate::kv_hash::{compute_block_hashes, DEFAULT_BLOCK_SIZE};
+
+const DEFAULT_SEG_TOKEN_CACHE_CAP: usize = 65_536;
+const MIN_CACHED_SEG_BYTES: usize = 16;
 
 struct CachedChatTemplate {
     env: minijinja::Environment<'static>,
@@ -36,6 +41,13 @@ pub struct PromptHasher {
     block_size: usize,
     model_block_sizes: DashMap<String, usize>,
     model_tokenizer_modes: DashMap<String, String>,
+    /// Lock-free bounded SHA-256 segmented tokenization cache for multi-turn Agent prompts
+    /// (`EvolvingInfra` seg-cache: caches per-turn segments split at verified special-token
+    /// boundaries so 100K+ histories avoid re-running BPE on unchanged turns).
+    seg_token_cache: DashMap<[u8; 32], Arc<Vec<u32>>>,
+    seg_cache_cap: usize,
+    seg_cache_hits: AtomicU64,
+    seg_cache_misses: AtomicU64,
 }
 
 /// jinja2's `tojson`, which is what every HuggingFace chat template means by `| tojson`.
@@ -355,6 +367,10 @@ fn build_chat_render_context(
 
 impl PromptHasher {
     pub fn from_env() -> Self {
+        let seg_cache_cap = std::env::var("NEBULA_ROUTER_SEG_CACHE_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_SEG_TOKEN_CACHE_CAP);
         Self {
             dir: std::env::var("NEBULA_ROUTER_TOKENIZER_DIR").ok(),
             cache: DashMap::new(),
@@ -362,7 +378,144 @@ impl PromptHasher {
             block_size: DEFAULT_BLOCK_SIZE,
             model_block_sizes: DashMap::new(),
             model_tokenizer_modes: DashMap::new(),
+            seg_token_cache: DashMap::new(),
+            seg_cache_cap,
+            seg_cache_hits: AtomicU64::new(0),
+            seg_cache_misses: AtomicU64::new(0),
         }
+    }
+
+    pub fn seg_cache_hits(&self) -> u64 {
+        self.seg_cache_hits.load(Ordering::Relaxed)
+    }
+
+    pub fn seg_cache_misses(&self) -> u64 {
+        self.seg_cache_misses.load(Ordering::Relaxed)
+    }
+
+    fn seg_cache_key(model_uid: &str, segment: &str) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(model_uid.as_bytes());
+        h.update([0u8]);
+        h.update(segment.as_bytes());
+        h.finalize().into()
+    }
+
+    fn encode_segment_cached(
+        &self,
+        model_uid: &str,
+        tk: &Tokenizer,
+        segment: &str,
+    ) -> Option<Vec<u32>> {
+        if segment.is_empty() {
+            return Some(Vec::new());
+        }
+        if self.seg_cache_cap == 0 || segment.len() < MIN_CACHED_SEG_BYTES {
+            let enc = tk.encode(segment, false).ok()?;
+            return Some(enc.get_ids().to_vec());
+        }
+        let key = Self::seg_cache_key(model_uid, segment);
+        if let Some(hit) = self.seg_token_cache.get(&key) {
+            self.seg_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(hit.value().as_ref().clone());
+        }
+        self.seg_cache_misses.fetch_add(1, Ordering::Relaxed);
+        let enc = tk.encode(segment, false).ok()?;
+        let ids = enc.get_ids().to_vec();
+        if self.seg_token_cache.len() >= self.seg_cache_cap {
+            // Bounded 25% eviction to avoid unbounded growth under unique prompts.
+            let target_drop = (self.seg_cache_cap / 4).max(1);
+            let victim_keys: Vec<[u8; 32]> = self
+                .seg_token_cache
+                .iter()
+                .take(target_drop)
+                .map(|e| *e.key())
+                .collect();
+            for vk in victim_keys {
+                self.seg_token_cache.remove(&vk);
+            }
+        }
+        self.seg_token_cache.insert(key, Arc::new(ids.clone()));
+        Some(ids)
+    }
+
+    /// Split a rendered chat string on verified special-token boundaries (without `lstrip`/`rstrip`)
+    /// so every unchanged multi-turn segment hits `seg_token_cache` while staying 100% bit-exact
+    /// with `tk.encode(rendered, false)`.
+    fn encode_rendered_chat_segmented(
+        &self,
+        model_uid: &str,
+        tk: &Tokenizer,
+        rendered: &str,
+        cached: &CachedChatTemplate,
+    ) -> Option<Vec<u32>> {
+        if self.seg_cache_cap == 0 || rendered.len() < MIN_CACHED_SEG_BYTES {
+            let enc = tk.encode(rendered, false).ok()?;
+            return Some(enc.get_ids().to_vec());
+        }
+        // Candidate turn-boundary delimiters that are registered special tokens without lstrip/rstrip.
+        let mut delims: Vec<(&str, u32)> = Vec::new();
+        let candidates = [
+            cached.eos_token.as_deref(),
+            Some("<|im_end|>"),
+            Some("<|im_start|>"),
+            Some("<｜end▁of▁sentence｜>"),
+            Some("<｜User｜>"),
+            Some("<｜Assistant｜>"),
+        ];
+        let decoder_added = tk.get_added_tokens_decoder();
+        for cand in candidates.into_iter().flatten() {
+            if cand.is_empty() || delims.iter().any(|(d, _)| *d == cand) {
+                continue;
+            }
+            if let Some(id) = tk.token_to_id(cand) {
+                if let Some(added) = decoder_added.get(&id) {
+                    if added.special && !added.lstrip && !added.rstrip && !added.single_word {
+                        delims.push((cand, id));
+                    }
+                }
+            }
+        }
+        if delims.is_empty() {
+            return self.encode_segment_cached(model_uid, tk, rendered);
+        }
+
+        let mut out = Vec::with_capacity(rendered.len() / 3);
+        let mut cursor = 0usize;
+        while cursor < rendered.len() {
+            let rest = &rendered[cursor..];
+            let mut earliest: Option<(usize, usize, u32)> = None;
+            for &(d, id) in &delims {
+                if let Some(pos) = rest.find(d) {
+                    let replace = match earliest {
+                        None => true,
+                        Some((best_pos, best_len, _)) => {
+                            pos < best_pos || (pos == best_pos && d.len() > best_len)
+                        }
+                    };
+                    if replace {
+                        earliest = Some((pos, d.len(), id));
+                    }
+                }
+            }
+            match earliest {
+                Some((pos, dlen, id)) => {
+                    if pos > 0 {
+                        let seg = &rest[..pos];
+                        let seg_ids = self.encode_segment_cached(model_uid, tk, seg)?;
+                        out.extend_from_slice(&seg_ids);
+                    }
+                    out.push(id);
+                    cursor += pos + dlen;
+                }
+                None => {
+                    let seg_ids = self.encode_segment_cached(model_uid, tk, rest)?;
+                    out.extend_from_slice(&seg_ids);
+                    break;
+                }
+            }
+        }
+        Some(out)
     }
 
     /// Register a model-specific prefix block granularity (e.g., 16 for standard
@@ -579,8 +732,7 @@ impl PromptHasher {
         let rendered = cached.env.get_template("chat").ok()?.render(ctx).ok()?;
         // apply_chat_template tokenizes the rendered string with
         // add_special_tokens=false (special tokens come from the template).
-        let enc = tk.encode(rendered.as_str(), false).ok()?;
-        Some(enc.get_ids().to_vec())
+        self.encode_rendered_chat_segmented(model_uid, &tk, rendered.as_str(), &cached)
     }
 
     /// Render a chat body (transformers-compatible subset) and chain its
@@ -737,6 +889,10 @@ mod tests {
             block_size: 16,
             model_block_sizes: DashMap::new(),
             model_tokenizer_modes: DashMap::new(),
+            seg_token_cache: DashMap::new(),
+            seg_cache_cap: DEFAULT_SEG_TOKEN_CACHE_CAP,
+            seg_cache_hits: AtomicU64::new(0),
+            seg_cache_misses: AtomicU64::new(0),
         };
         assert!(h.prompt_hashes("m", Some("org/model"), "hello").is_none());
         assert!(h
@@ -825,5 +981,69 @@ mod tests {
 
         h.clear_model_block_size("deepseek-v3");
         assert_eq!(h.block_size_for("deepseek-v3"), 16);
+    }
+
+    #[test]
+    fn segmented_chat_tokenize_cache_is_bit_exact_and_hits_shared_turns() {
+        let tk_json = br#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 10, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 11, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>": 0, "system": 1, "user": 2, "assistant": 3, "hello": 4, "world": 5, "long_prefix_token": 6, "follow": 7},
+                "unk_token": "<unk>"
+            }
+        }"#;
+        let tk = Tokenizer::from_bytes(tk_json).unwrap();
+        let tpl = "{% for m in messages %}<|im_start|>{{ m.role }} {{ m.content }}<|im_end|>{% endfor %}<|im_start|>assistant";
+        let h = PromptHasher::from_env();
+        h.seed_for_test_with_tokens("qwen-agent", tk.clone(), tpl, None, Some("<|im_end|>"));
+
+        let turn1 = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "long_prefix_token long_prefix_token long_prefix_token"},
+                {"role": "user", "content": "hello world hello world"}
+            ]
+        });
+        let ids1 = h.chat_ids("qwen-agent", None, &turn1).unwrap();
+        let misses_after_t1 = h.seg_cache_misses();
+        assert!(misses_after_t1 >= 2);
+
+        // Turn 2 appends a new user message while reusing system + turn1 user segments.
+        let turn2 = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "long_prefix_token long_prefix_token long_prefix_token"},
+                {"role": "user", "content": "hello world hello world"},
+                {"role": "assistant", "content": "hello world"},
+                {"role": "user", "content": "follow follow follow"}
+            ]
+        });
+        let ids2 = h.chat_ids("qwen-agent", None, &turn2).unwrap();
+        assert!(
+            h.seg_cache_hits() >= 2,
+            "expected shared turns to hit seg_token_cache"
+        );
+
+        // Verify 100% bit-exact parity with direct uncached tokenization.
+        let cached_tpl = h.chat_template_for("qwen-agent", None).unwrap();
+        let ctx2 = build_chat_render_context(&cached_tpl, &turn2).unwrap();
+        let rendered2 = cached_tpl
+            .env
+            .get_template("chat")
+            .unwrap()
+            .render(ctx2)
+            .unwrap();
+        let raw_ids2 = tk.encode(rendered2.as_str(), false).unwrap().get_ids().to_vec();
+        assert_eq!(ids2, raw_ids2);
+        assert!(ids2.len() > ids1.len());
     }
 }

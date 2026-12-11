@@ -25,7 +25,7 @@ mod tool_pause;
 
 #[cfg(test)]
 use pd_split::{lookup_matched_tokens_for_router, warm_cache_key, PD_WARM_CACHE_MAX_ENTRIES};
-use pd_split::{PD_LOOKUP_TIMEOUT_MS, PD_WARM_CACHE_MS};
+use pd_split::PD_WARM_CACHE_MS;
 pub use sse::{response_has_tool_calls, sse_error_frame, ToolCallScanner};
 #[cfg(test)]
 use tool_pause::pin_prefix_len;
@@ -167,7 +167,10 @@ pub struct Router {
     /// P1c: prefix block-hash → replica index, fed by engine KV events.
     /// Rebuildable cache — dropping it only loses routing hints.
     prefix_index: Arc<kv_events::PrefixIndex>,
-    prefix_hasher: prompt_hash::PromptHasher,
+    prefix_hasher: Arc<prompt_hash::PromptHasher>,
+    /// Bounded semaphore guarding `spawn_blocking` JSON-parse + BPE tokenization so
+    /// large-context agent requests never stall Tokio HTTP reactor threads.
+    tokenize_sem: Arc<tokio::sync::Semaphore>,
     /// P1c affinity observability: model → (lookups, hits).
     prefix_lookup: DashMap<String, (AtomicU64, AtomicU64)>,
     /// pd_split stage-pool fallbacks (empty role pool → all candidates).
@@ -239,6 +242,58 @@ impl std::fmt::Debug for Router {
             .field("strategy", &self.strategy.name())
             .finish()
     }
+}
+
+fn extract_body_hints_single_pass(
+    hasher: &prompt_hash::PromptHasher,
+    model_uid: &str,
+    model_name: Option<&str>,
+    body: &[u8],
+) -> Option<(Vec<u32>, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let echo = v.get("echo").and_then(|e| e.as_bool()).unwrap_or(false);
+    let prompt_logprobs = match v.get("prompt_logprobs") {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().map(|k| k > 0).unwrap_or(false),
+        _ => false,
+    };
+    if echo || prompt_logprobs {
+        return None;
+    }
+    let cache_salt = v
+        .get("cache_salt")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let is_score_payload = (v.get("items").is_some() || v.get("label_token_ids").is_some())
+        && v.get("documents").is_none();
+    let ids = match v.get("prompt") {
+        Some(serde_json::Value::String(s)) => hasher.prompt_ids(model_uid, model_name, s),
+        Some(serde_json::Value::Array(a)) => a
+            .first()
+            .and_then(|x| x.as_str())
+            .and_then(|s| hasher.prompt_ids(model_uid, model_name, s)),
+        _ if v.get("messages").is_some() => hasher.chat_ids(model_uid, model_name, &v),
+        _ if is_score_payload && v.get("query").is_some() => match v.get("query")? {
+            serde_json::Value::String(s) => hasher.prompt_ids(model_uid, model_name, s),
+            serde_json::Value::Array(a) => {
+                let ids: Vec<u32> = a
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u32))
+                    .collect();
+                if ids.is_empty() { None } else { Some(ids) }
+            }
+            _ => None,
+        },
+        _ if is_score_payload && v.get("text").and_then(|t| t.as_str()).is_some() => {
+            let s = v.get("text")?.as_str()?;
+            hasher.prompt_ids(model_uid, model_name, s)
+        }
+        _ => None,
+    };
+    // Explicitly drop parsed JSON DOM before returning token ids.
+    drop(v);
+    ids.map(|toks| (toks, cache_salt))
 }
 
 impl Router {
@@ -368,7 +423,8 @@ impl Router {
             prefix_hint_hit_total: AtomicU64::new(0),
             strategy_fallback: DashMap::new(),
             prefix_index: kv_events::PrefixIndex::new(),
-            prefix_hasher: prompt_hash::PromptHasher::from_env(),
+            prefix_hasher: Arc::new(prompt_hash::PromptHasher::from_env()),
+            tokenize_sem: Arc::new(tokio::sync::Semaphore::new(64)),
             prefix_lookup: DashMap::new(),
             stage_prefill_fallback_total: AtomicU64::new(0),
             stage_decode_fallback_total: AtomicU64::new(0),
@@ -392,7 +448,7 @@ impl Router {
             pd_cold_streak_warned: std::sync::atomic::AtomicBool::new(false),
             pd_lookup_warm_total: AtomicU64::new(0),
             http_client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_millis(PD_LOOKUP_TIMEOUT_MS))
+                .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .unwrap_or_default(),
             stats_max_age_ms,
@@ -845,22 +901,54 @@ impl Router {
         if self.strategy_name() != "prefix_affinity" && !has_roles {
             return (None, false);
         }
-        if Self::body_requires_prompt_logits(body) {
-            return (None, false);
-        }
-        let Some(ids) = self.body_token_ids(model_uid, body) else {
+        let model_name = self
+            .model_uids_to_names
+            .get(model_uid)
+            .map(|e| e.value().clone());
+        // Single-pass JSON parse + tokenization; offload bodies >= 4 KiB to spawn_blocking
+        // behind `tokenize_sem` and drop `serde_json::Value` immediately before returning.
+        let parsed = if body.len() >= 4096 {
+            let permit = self.tokenize_sem.clone().acquire_owned().await.ok();
+            let body_owned = body.to_vec();
+            let hasher = Arc::clone(&self.prefix_hasher);
+            let uid_owned = model_uid.to_string();
+            let res = tokio::task::spawn_blocking(move || {
+                let out = extract_body_hints_single_pass(
+                    &hasher,
+                    &uid_owned,
+                    model_name.as_deref(),
+                    &body_owned,
+                );
+                drop(body_owned);
+                out
+            })
+            .await
+            .ok()
+            .flatten();
+            drop(permit);
+            res
+        } else {
+            extract_body_hints_single_pass(
+                &self.prefix_hasher,
+                model_uid,
+                model_name.as_deref(),
+                body,
+            )
+        };
+        let Some((ids, cache_salt)) = parsed else {
             return (None, false);
         };
         self.record_routed_prompt_tokens(model_uid, ids.len() as u64);
         self.remember_session_prefix(tenant_id, session_id, &ids);
         let block_size = self.effective_block_size(model_uid);
-        let cache_salt = Self::body_cache_salt(body);
         let hashes =
             kv_hash::compute_block_hashes_with_salt(&ids, block_size, cache_salt.as_deref());
         let warm = if has_roles {
             let matched = self.controller_warm_tokens(model_uid, &ids).await;
+            drop(ids);
             self.evaluate_pd_warm_threshold(model_uid, hashes.first().copied(), matched)
         } else {
+            drop(ids);
             false
         };
         (Some(hashes), warm)

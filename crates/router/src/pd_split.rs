@@ -13,7 +13,26 @@ pub(crate) const PD_WARM_CACHE_MS: u64 = 2_000;
 /// Lookups after which an all-cold streak is worth a warning (and a counter).
 pub(crate) const PD_COLD_STREAK_ALARM: u64 = 50;
 pub(crate) const PD_WARM_CACHE_MAX_ENTRIES: usize = 4_096;
-pub(crate) const PD_LOOKUP_TIMEOUT_MS: u64 = 200;
+pub(crate) const PD_LOOKUP_TIMEOUT_MS: u64 = 1_000;
+pub(crate) const PD_LOOKUP_TIMEOUT_PER_100K_MS: u64 = 100;
+
+/// Compute length-adaptive KV lookup timeout (`base_ms + per_100k_ms * (tokens / 100_000)`).
+///
+/// Prevents long-context agent prompts (100K+ tokens) from timing out at a flat 200 ms and
+/// failing open to `hit=0` (`EvolvingInfra` head-node KV-indexer timeout hardening).
+pub(crate) fn pd_lookup_timeout_ms(token_count: usize) -> u64 {
+    let base_ms = std::env::var("NEBULA_PD_LOOKUP_TIMEOUT_BASE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(PD_LOOKUP_TIMEOUT_MS);
+    let per_100k_ms = std::env::var("NEBULA_PD_LOOKUP_TIMEOUT_PER_100K_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(PD_LOOKUP_TIMEOUT_PER_100K_MS);
+    let extra = (token_count as u64).saturating_mul(per_100k_ms) / 100_000;
+    base_ms.saturating_add(extra)
+}
 
 /// Extract matched tokens for `model_uid` from a Nebula KV manager `/v1/kv/lookup`
 /// response, falling back to `fallback_instance_id` only when the response contains
@@ -96,15 +115,22 @@ impl Router {
             }
         }
         let fallback_inst = std::env::var("NEBULA_PD_SPLIT_INSTANCE_ID").ok();
+        let timeout_ms = pd_lookup_timeout_ms(token_ids.len());
         let body = serde_json::json!({
             "model_uid": model_uid,
             "tokens": token_ids,
         });
+        let local_fallback_tokens = || -> u64 {
+            let bs = self.effective_block_size(model_uid);
+            let hashes = crate::kv_hash::compute_block_hashes(token_ids, bs);
+            let m = self.prefix_index.lookup_tiered(model_uid, &hashes, None);
+            (m.max_total_blocks as u64).saturating_mul(bs as u64)
+        };
         let matched = match self
             .http_client
             .post(&url)
             .json(&body)
-            .timeout(std::time::Duration::from_millis(PD_LOOKUP_TIMEOUT_MS))
+            .timeout(std::time::Duration::from_millis(timeout_ms))
             .send()
             .await
         {
@@ -114,18 +140,18 @@ impl Router {
                         lookup_matched_tokens_for_router(&v, model_uid, fallback_inst.as_deref())
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "pd_split lookup response unparseable; treating as cold");
-                        0
+                        tracing::warn!(error = %e, "pd_split lookup response unparseable; falling back to local PrefixIndex");
+                        local_fallback_tokens()
                     }
                 }
             }
             Ok(resp) => {
-                tracing::warn!(status = %resp.status(), "pd_split lookup rejected; treating as cold");
-                0
+                tracing::warn!(status = %resp.status(), "pd_split lookup rejected; falling back to local PrefixIndex");
+                local_fallback_tokens()
             }
             Err(e) => {
-                tracing::warn!(error = %e, "pd_split lookup unreachable; treating as cold");
-                0
+                tracing::warn!(error = %e, timeout_ms, "pd_split lookup unreachable/timed out; falling back to local PrefixIndex");
+                local_fallback_tokens()
             }
         };
         let matched = matched.min(max_replayable);
@@ -235,5 +261,20 @@ impl Router {
         self.endpoints
             .iter()
             .any(|e| e.key().0 == model_uid && e.value().role != ReplicaRole::Mixed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_lookup_timeout_scales_with_prompt_length() {
+        let base = pd_lookup_timeout_ms(0);
+        let at_100k = pd_lookup_timeout_ms(100_000);
+        let at_500k = pd_lookup_timeout_ms(500_000);
+        assert!(base >= 1_000);
+        assert_eq!(at_100k, base + PD_LOOKUP_TIMEOUT_PER_100K_MS);
+        assert_eq!(at_500k, base + 5 * PD_LOOKUP_TIMEOUT_PER_100K_MS);
     }
 }
