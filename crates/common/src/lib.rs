@@ -75,9 +75,16 @@ pub use model_deployment::{
     max_matched_tokens_for_model, merge_model_config, nebula_kv_instance_env,
     validate_kv_sharing_spec, validate_pd_split_with_context, validate_replica_specs,
     wait_for_kv_manager, DeploymentTopology, DesiredState, KvSharingSpec, ModelDeployment,
-    ReplicaPlacementSpec, ReplicaRole, DEFAULT_KV_TIER, DEFAULT_PIN_TIMEOUT_SEC, KV_CHUNK_TOKENS,
-    PIN_TIMEOUT_SEC_RANGE,
+    ReplicaPlacementSpec, ReplicaRole, SharedL2PoolSpec, DEFAULT_KV_TIER, DEFAULT_PIN_TIMEOUT_SEC,
+    KV_CHUNK_TOKENS, PIN_TIMEOUT_SEC_RANGE,
 };
+
+/// Optional client/gateway headers for Agent-Adaptive KV branch lifecycle tracking (Phase 2).
+pub const HEADER_AGENT_SESSION_ID: &str = "x-agent-session-id";
+pub const HEADER_AGENT_BRANCH_ID: &str = "x-agent-branch-id";
+pub const HEADER_AGENT_BRANCH_FINISH: &str = "x-agent-branch-finish";
+/// Router-injected hint carrying the estimated L2 prefix tokens available for async pull.
+pub const HEADER_NEBULA_KV_PULL_HINT: &str = "x-nebula-kv-pull-hint";
 pub use model_request::*;
 pub use model_spec::{ModelSource, ModelSpec};
 pub use model_template::{ModelTemplate, TemplateCategory, TemplateSource};
