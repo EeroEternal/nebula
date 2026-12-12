@@ -8,7 +8,7 @@ use axum::{
 use clap::Parser;
 
 use crate::args::Args;
-use crate::handlers::{healthz, proxy_chat_completions};
+use crate::handlers::{healthz, internal_pd_select_decode, proxy_chat_completions};
 use crate::metrics::{metrics_handler, track_requests};
 use crate::state::AppState;
 use crate::sync::{endpoints_sync_loop, models_sync_loop, placement_sync_loop, stats_sync_loop};
@@ -125,6 +125,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             "/v1/models",
             post(proxy_chat_completions).get(proxy_chat_completions),
         )
+        .route("/internal/pd/select-decode", post(internal_pd_select_decode))
         .layer(middleware::from_fn_with_state(
             st.clone(),
             common::auth::auth_middleware::<AppState>,

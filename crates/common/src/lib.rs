@@ -17,6 +17,7 @@ pub mod model_request;
 pub mod model_spec;
 pub mod model_template;
 pub mod node_status;
+pub mod pd_roles;
 pub mod placement;
 pub mod pool;
 pub mod queue;
@@ -90,6 +91,10 @@ pub use model_spec::{ModelSource, ModelSpec};
 pub use model_template::{ModelTemplate, TemplateCategory, TemplateSource};
 pub use node_status::{
     image_platforms_match, resolve_node_platform, GpuStatus, NodeStatus, DEFAULT_NODE_PLATFORM,
+};
+pub use pd_roles::{
+    pd_roles_meta_key, PdRoleCasError, PdRoleTable, PdRoleTransition, WorkerPdWeight,
+    DEFAULT_PD_DRAIN_TIMEOUT_SECS,
 };
 pub use placement::{next_placement_version, PlacementAssignment, PlacementPlan};
 pub use pool::{HardwarePool, PoolRole};
