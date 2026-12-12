@@ -22,6 +22,12 @@ pub struct SharedMetrics {
     pub scale_down_total: AtomicU64,
     /// Placement CAS conflicts observed while leader.
     pub placement_cas_conflict_total: AtomicU64,
+    /// Phase 3 dynamic P/D role switches committed via CAS.
+    pub pd_role_switches_total: AtomicU64,
+    /// Phase 3 non-destructive D->P drains completed.
+    pub pd_drain_completed_total: AtomicU64,
+    /// Errors dispatching `POST /admin/pd-role` to engines.
+    pub pd_role_sync_errors_total: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -61,7 +67,16 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
          nebula_scheduler_leader_epoch {}\n\
          # HELP nebula_scheduler_placement_cas_conflict_total Placement CAS conflicts.\n\
          # TYPE nebula_scheduler_placement_cas_conflict_total counter\n\
-         nebula_scheduler_placement_cas_conflict_total {}\n",
+         nebula_scheduler_placement_cas_conflict_total {}\n\
+         # HELP nebula_scheduler_pd_role_switches_total Dynamic P/D role switches committed via CAS.\n\
+         # TYPE nebula_scheduler_pd_role_switches_total counter\n\
+         nebula_scheduler_pd_role_switches_total {}\n\
+         # HELP nebula_scheduler_pd_drain_completed_total Non-destructive D->P drains completed.\n\
+         # TYPE nebula_scheduler_pd_drain_completed_total counter\n\
+         nebula_scheduler_pd_drain_completed_total {}\n\
+         # HELP nebula_scheduler_pd_role_sync_errors_total Errors dispatching /admin/pd-role to engines.\n\
+         # TYPE nebula_scheduler_pd_role_sync_errors_total counter\n\
+         nebula_scheduler_pd_role_sync_errors_total {}\n",
         metrics.reconcile_total.load(Ordering::Relaxed),
         metrics.reconcile_errors.load(Ordering::Relaxed),
         metrics.placements_total.load(Ordering::Relaxed),
@@ -71,6 +86,9 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
         if is_leader { 1 } else { 0 },
         epoch,
         metrics.placement_cas_conflict_total.load(Ordering::Relaxed),
+        metrics.pd_role_switches_total.load(Ordering::Relaxed),
+        metrics.pd_drain_completed_total.load(Ordering::Relaxed),
+        metrics.pd_role_sync_errors_total.load(Ordering::Relaxed),
     );
     (axum::http::StatusCode::OK, body)
 }

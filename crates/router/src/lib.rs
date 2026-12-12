@@ -520,9 +520,58 @@ impl Router {
         self.pd_roles.insert(model_uid.into(), table);
     }
 
+    /// Remove a dynamic P/D role table when deleted from MetaStore.
+    pub fn remove_pd_roles(&self, model_uid: &str) {
+        self.pd_roles.remove(model_uid);
+    }
+
+    /// Replace all cached dynamic P/D role tables from a full MetaStore snapshot.
+    pub fn replace_all_pd_roles(&self, tables: Vec<(String, common::PdRoleTable)>) {
+        self.pd_roles.clear();
+        for (model_uid, table) in tables {
+            self.pd_roles.insert(model_uid, table);
+        }
+    }
+
     /// Read the active dynamic P/D role table for `model_uid`, if configured.
     pub fn pd_roles_for(&self, model_uid: &str) -> Option<common::PdRoleTable> {
         self.pd_roles.get(model_uid).map(|r| r.value().clone())
+    }
+
+    /// Snapshot `(model_uid, epoch, draining_replicas)` for Prometheus `/metrics`.
+    pub fn pd_roles_metrics_snapshot(&self) -> Vec<(String, u64, usize)> {
+        self.pd_roles
+            .iter()
+            .map(|e| {
+                let draining = e
+                    .value()
+                    .worker_weights
+                    .values()
+                    .filter(|w| w.draining_decode)
+                    .count();
+                (e.key().clone(), e.value().epoch, draining)
+            })
+            .collect()
+    }
+
+    /// Project a replica's effective role under a dynamic `PdRoleTable`.
+    /// Returns `None` while the replica is in non-destructive `D -> P` drain or zero-weighted.
+    fn effective_dynamic_pd_role(
+        ep: &EndpointInfo,
+        table: &common::PdRoleTable,
+    ) -> Option<ReplicaRole> {
+        let Some(w) = table.worker_weights.get(&ep.replica_id) else {
+            return Some(ep.role);
+        };
+        if w.draining_decode {
+            return None;
+        }
+        match (w.p_weight > 0, w.d_weight > 0) {
+            (true, false) => Some(ReplicaRole::Prefill),
+            (false, true) => Some(ReplicaRole::Decode),
+            (true, true) => Some(ReplicaRole::Mixed),
+            (false, false) => None,
+        }
     }
 
     /// Late-binding Decode replica selection (`POST /internal/pd/select-decode`).
@@ -1801,10 +1850,17 @@ impl Router {
                     .map(|v| v.value().clone())
                 {
                     let plan_ok = plan_version.map(|v| ep.plan_version == v).unwrap_or(true);
+                    let dynamic_role = self
+                        .pd_roles
+                        .get(model_uid)
+                        .map(|tbl| Self::effective_dynamic_pd_role(&ep, tbl.value()))
+                        .unwrap_or(Some(ep.role));
+                    let sticky_role_ok =
+                        matches!(dynamic_role, Some(ReplicaRole::Decode | ReplicaRole::Mixed));
                     if ep.status == EndpointStatus::Ready
                         && plan_ok
                         && !self.is_endpoint_circuit_open(&ep.model_uid, ep.replica_id)
-                        && ep.role != ReplicaRole::Prefill
+                        && sticky_role_ok
                     {
                         let sticky_stats = self.get_fresh_stats(&ep.model_uid, ep.replica_id);
                         let kv_overloaded = sticky_stats
@@ -1886,6 +1942,30 @@ impl Router {
             tracing::warn!(model_uid=%model_uid, total_endpoints=self.endpoints.len(), "no endpoints passed filters");
             return Err(RouteError::NoEndpoint);
         }
+
+        // Phase 3 closed-loop dynamic P/D projection: apply `/pd_roles/{model_uid}` weights
+        // so `route_internal()` immediately honors CAS role switches and excludes `D -> P`
+        // draining replicas from new requests without touching worker processes.
+        let dynamic_pd_table = self.pd_roles_for(model_uid);
+        let has_dynamic_pd_roles = dynamic_pd_table.is_some();
+        let filtered = if let Some(tbl) = dynamic_pd_table {
+            let projected: Vec<EndpointInfo> = filtered
+                .iter()
+                .filter_map(|ep| {
+                    let eff_role = Self::effective_dynamic_pd_role(ep, &tbl)?;
+                    let mut cloned = ep.clone();
+                    cloned.role = eff_role;
+                    Some(cloned)
+                })
+                .collect();
+            if projected.is_empty() {
+                filtered
+            } else {
+                projected
+            }
+        } else {
+            filtered
+        };
 
         let stats_snapshot: Vec<Option<EndpointStats>> = filtered
             .iter()
@@ -2031,7 +2111,33 @@ impl Router {
                     })
                 })
                 .unwrap_or(false);
-            let warm = pd_warm || any_prefix_owner.is_some() || affinity_on_decode;
+            // Dynamic symmetric P/D preserves local HBM/L2 prefix affinity when no shared
+            // cross-node KV fabric confirmed `pd_warm`: if only a Prefill replica holds the
+            // prefix locally, keep routing to the Prefill pool instead of forcing a cold miss
+            // on Decode. Once a Decode replica holds the prefix (or `pd_warm` is true via a
+            // shared KV store), route to the Decode pool.
+            let decode_has_local_prefix = has_dynamic_pd_roles
+                && prefix_hashes.is_some_and(|hs| {
+                    if hs.is_empty() {
+                        return false;
+                    }
+                    let decode_ids: Vec<u32> = candidates_data
+                        .iter()
+                        .filter(|(ep, _)| ep.role == ReplicaRole::Decode)
+                        .map(|(ep, _)| ep.replica_id)
+                        .collect();
+                    !decode_ids.is_empty()
+                        && self
+                            .prefix_index
+                            .lookup_tiered(model_uid, hs, Some(&decode_ids))
+                            .max_total_blocks
+                            > 0
+                });
+            let warm = if has_dynamic_pd_roles {
+                pd_warm || decode_has_local_prefix || affinity_on_decode
+            } else {
+                pd_warm || any_prefix_owner.is_some() || affinity_on_decode
+            };
             pd_warm_stage = warm;
             let want = if warm {
                 ReplicaRole::Decode
@@ -2061,7 +2167,7 @@ impl Router {
                     stage = ?want,
                     "pd_split role pool empty; falling back to all candidates"
                 );
-            } else if want == ReplicaRole::Prefill && is_short_prompt {
+            } else if want == ReplicaRole::Prefill && is_short_prompt && any_prefix_owner.is_none() {
                 // Only bypass to Decode replicas with fresh stats (`s.is_some()`)
                 // whose pending_requests == 0 or <= min_prefill_pending:
                 // never treat missing stats as `pending_requests = 0` or include
@@ -4858,5 +4964,136 @@ mod session_and_prefix_consolidation_tests {
             router.select_late_decode("dsv41", 16_384, Some(0)),
             Err(RouteError::Overloaded)
         ));
+    }
+
+    #[test]
+    fn route_internal_projects_dynamic_pd_roles_and_excludes_draining_replica() {
+        let router = Router::new();
+        let now = now_ms();
+        for rid in 0..3 {
+            router.upsert_endpoint(ready_ep("dsv41", rid));
+            router.upsert_stats(EndpointStats {
+                model_uid: "dsv41".into(),
+                replica_id: rid,
+                last_updated_ms: now,
+                pending_requests: 0,
+                kv_cache_usage: Some(0.1),
+                ..Default::default()
+            });
+        }
+
+        // Dynamic PdRoleTable: R0=P, R1=D, R2=D; then CAS shift R1 from D -> P (draining).
+        let mut init = std::collections::BTreeMap::new();
+        init.insert(0, common::WorkerPdWeight::prefill_only());
+        init.insert(1, common::WorkerPdWeight::decode_only());
+        init.insert(2, common::WorkerPdWeight::decode_only());
+        let mut tbl = common::PdRoleTable::new("dsv41", init, true, now);
+        let mut desired = tbl.worker_weights.clone();
+        desired.insert(1, common::WorkerPdWeight::prefill_only());
+        tbl.apply_cas(1, desired, now + 10).expect("cas ok");
+        router.upsert_pd_roles("dsv41", tbl.clone());
+
+        assert!(router.model_has_role_pools("dsv41"));
+        let ctx = ExecutionContext::default();
+        // 24 blocks * 16 tokens = 384 tokens (> DEFAULT_PD_BYPASS_TOKENS=256) so cold
+        // traffic enters the Prefill pool rather than short-prompt bypass.
+        let long_hashes = vec![[1u8; 32]; 24];
+
+        // Cold long request -> must route ONLY to active Prefill replica R0 (R1 is draining_decode).
+        let cold = router
+            .route(&ctx, "dsv41", Some(&long_hashes), false)
+            .expect("cold route");
+        assert_eq!(cold.replica_id, 0);
+
+        // Warm request -> must route ONLY to active Decode replica R2 (R1 is draining_decode).
+        let warm = router
+            .route(&ctx, "dsv41", Some(&long_hashes), true)
+            .expect("warm route");
+        assert_eq!(warm.replica_id, 2);
+
+        // Finish drain on R1 -> R1 becomes active Prefill; saturating R0 spills cold traffic to R1.
+        tbl.finish_drain(1, now + 20);
+        router.upsert_pd_roles("dsv41", tbl);
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 0,
+            last_updated_ms: now,
+            pending_requests: 5,
+            kv_cache_usage: Some(0.2),
+            ..Default::default()
+        });
+        let cold_after = router
+            .route(&ctx, "dsv41", Some(&long_hashes), false)
+            .expect("cold route after drain");
+        assert_eq!(cold_after.replica_id, 1);
+    }
+
+    #[test]
+    fn dynamic_pd_roles_preserves_prefill_local_kv_when_no_shared_kv_fabric() {
+        let router = Router::with_strategy(Box::new(strategy::PredictedTtft));
+        for rid in 0..3u32 {
+            router.upsert_endpoint(ready_ep("m1", rid));
+        }
+        let mut weights = std::collections::BTreeMap::new();
+        weights.insert(0, common::WorkerPdWeight::prefill_only());
+        weights.insert(1, common::WorkerPdWeight::decode_only());
+        weights.insert(2, common::WorkerPdWeight::decode_only());
+        let tbl = common::PdRoleTable::new("m1", weights, true, 1_000);
+        router.upsert_pd_roles("m1", tbl);
+
+        let h: [u8; 32] = [0xAB; 32];
+        // Prefix stored ONLY in Prefill replica 0's local HBM (no shared KV fabric -> pd_warm=false).
+        router.prefix_index().apply(
+            "m1",
+            0,
+            &[kv_events::KvEvent::Stored {
+                block_hashes: vec![h.to_vec()],
+                medium: None,
+            }],
+            100,
+        );
+        let ep = router
+            .route(
+                &ExecutionContext::default(),
+                "m1",
+                Some(std::slice::from_ref(&h)),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            ep.replica_id, 0,
+            "without shared KV fabric, repeated prefix owned only by Prefill r0 must hit r0 instead of missing on Decode"
+        );
+
+        // With shared KV fabric confirming `pd_warm=true`, Decode pool is selected.
+        let ep_shared = router
+            .route(
+                &ExecutionContext::default(),
+                "m1",
+                Some(std::slice::from_ref(&h)),
+                true,
+            )
+            .unwrap();
+        assert!(matches!(ep_shared.replica_id, 1 | 2));
+
+        // Once Decode replica 2 also caches the prefix locally, Decode r2 is selected even with pd_warm=false.
+        router.prefix_index().apply(
+            "m1",
+            2,
+            &[kv_events::KvEvent::Stored {
+                block_hashes: vec![h.to_vec()],
+                medium: None,
+            }],
+            200,
+        );
+        let ep_dec = router
+            .route(
+                &ExecutionContext::default(),
+                "m1",
+                Some(std::slice::from_ref(&h)),
+                false,
+            )
+            .unwrap();
+        assert_eq!(ep_dec.replica_id, 2);
     }
 }

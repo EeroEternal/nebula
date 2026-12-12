@@ -232,3 +232,75 @@ pub async fn models_sync_loop(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
+
+/// Phase 3 (Dynamic Symmetric P/D): watch `/pd_roles/` in MetaStore and mirror CAS
+/// role tables into `Router` so `route_internal()` and `/internal/pd/select-decode`
+/// immediately honor live P/D role transitions and `D -> P` drain exclusions.
+pub async fn pd_roles_sync_loop(
+    store: MetaStoreHandle,
+    router: Arc<crate::Router>,
+) -> anyhow::Result<()> {
+    use common::PdRoleTable;
+
+    loop {
+        let (items, snap_rev) = match store.list_prefix_snapshot("/pd_roles/").await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error=%e, "failed to list pd_roles, will retry");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        let mut snapshot: Vec<(String, PdRoleTable)> = Vec::new();
+        for (key, v, _rev) in &items {
+            if let Ok(table) = serde_json::from_slice::<PdRoleTable>(v) {
+                let id = key
+                    .strip_prefix("/pd_roles/")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&table.deployment_id)
+                    .to_string();
+                snapshot.push((id, table));
+            }
+        }
+        router.replace_all_pd_roles(snapshot);
+
+        let mut stream = match store.watch_prefix("/pd_roles/", Some(snap_rev)).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error=%e, "failed to watch pd_roles, will resync");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+
+        while let Some(ev) = stream.next().await {
+            let model_uid = ev
+                .key
+                .strip_prefix("/pd_roles/")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            match ev.value {
+                Some(v) => {
+                    if let Ok(table) = serde_json::from_slice::<PdRoleTable>(&v) {
+                        let key_id = if model_uid.is_empty() {
+                            table.deployment_id.clone()
+                        } else {
+                            model_uid
+                        };
+                        router.upsert_pd_roles(key_id, table);
+                    }
+                }
+                None => {
+                    if !model_uid.is_empty() {
+                        router.remove_pd_roles(&model_uid);
+                    }
+                }
+            }
+        }
+
+        tracing::warn!("pd_roles watch stream ended, full resync");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
