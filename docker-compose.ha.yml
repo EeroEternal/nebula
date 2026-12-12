@@ -1,7 +1,7 @@
 # Nebula HA topology (optimization N1 / ha_roadmap Phase C)
 #
 # - etcd 3-node cluster
-# - gateway / router / bff ×2 (stateless) behind Caddy LB
+# - gateway / router ×2 (stateless) behind Caddy LB
 # - scheduler ×2 (etcd election; follower /healthz = 503)
 #
 # Usage:
@@ -9,7 +9,6 @@
 #
 # External ports:
 #   8081  → gateway LB
-#   18090 → bff LB
 #   18081 → router LB
 #   2379  → etcd client (etcd1)
 #
@@ -23,38 +22,14 @@ x-etcd-endpoints: &etcd-endpoints
 x-gateway-env: &gateway-env
   <<: *etcd-endpoints
   NEBULA_ROUTER_URL: http://router-lb:18081
-  NEBULA_BFF_URL: http://bff-lb:18090
   NEBULA_GATEWAY_ADDR: 0.0.0.0:8081
   NEBULA_AUTH_TOKENS: "devtoken:admin,viewtoken:viewer"
-
-x-bff-env: &bff-env
-  <<: *etcd-endpoints
-  NEBULA_ROUTER_URL: http://router-lb:18081
-  NEBULA_BFF_ADDR: 0.0.0.0:18090
-  BFF_DATABASE_URL: postgresql://postgres:postgres@postgres:5432/nebula
-  OBSERVE_URL: ${OBSERVE_URL:-http://host.docker.internal:8742}
-  OBSERVE_AUTH_MODE: ${OBSERVE_AUTH_MODE:-internal}
-  OBSERVE_TOKEN: ${OBSERVE_TOKEN:-}
 
 x-router-env: &router-env
   <<: *etcd-endpoints
   RUST_LOG: info
 
 services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: nebula
-    volumes:
-      - postgres_ha_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d nebula"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-
   # --- etcd 3-node ---
   etcd1:
     image: quay.io/coreos/etcd:v3.5.16
@@ -144,31 +119,6 @@ services:
       etcd3:
         condition: service_healthy
 
-  # --- bff ×2 ---
-  bff-a:
-    build:
-      context: .
-      dockerfile: crates/bff/Dockerfile
-    environment:
-      <<: *bff-env
-    depends_on:
-      etcd1:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-
-  bff-b:
-    build:
-      context: .
-      dockerfile: crates/bff/Dockerfile
-    environment:
-      <<: *bff-env
-    depends_on:
-      etcd1:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-
   # --- router ×2 ---
   router-a:
     build:
@@ -254,16 +204,6 @@ services:
       - gateway-a
       - gateway-b
 
-  bff-lb:
-    image: caddy:2-alpine
-    ports:
-      - "18090:18090"
-    volumes:
-      - ./deploy/ha/Caddyfile.bff:/etc/caddy/Caddyfile:ro
-    depends_on:
-      - bff-a
-      - bff-b
-
   router-lb:
     image: caddy:2-alpine
     ports:
@@ -273,6 +213,3 @@ services:
     depends_on:
       - router-a
       - router-b
-
-volumes:
-  postgres_ha_data:

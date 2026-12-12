@@ -24,7 +24,6 @@ stop_by_pattern() {
 echo "Stopping Nebula Service Stack..."
 
 stop_by_pattern "Gateway" "gateway"
-stop_by_pattern "BFF" "bff"
 stop_by_pattern "Scheduler" "scheduler"
 stop_by_pattern "Router" "router"
 stop_by_pattern "Node Daemon" "node"

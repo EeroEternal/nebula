@@ -145,24 +145,6 @@ dmypy.json
 # VIM
 *.sw*
 
-# web staff
-node_modules/
-static/
-
-# xinference frontend
-.next/
-out/
-.turbo/
-.vite/
-coverage/
-.eslintcache
-.stylelintcache
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-.env.local
-.env.*.local
 
 # doc
 doc/source/savefig/
@@ -212,16 +194,3 @@ application/node_modules
 # local deploy env
 deploy/nebula.env
 
-# Admin UI (PowerLLM console)
-admin/node_modules/
-admin/.umi/
-admin/.umi-production/
-admin/.umi-test/
-admin/dist/
-admin/build/
-admin/.temp/
-admin/coverage/
-admin/*.log
-admin/npm-debug.log*
-admin/yarn-error.log*
-admin/pnpm-debug.log*

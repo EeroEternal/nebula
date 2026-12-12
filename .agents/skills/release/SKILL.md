@@ -49,9 +49,6 @@ git status
 ./scripts/ci.sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-bash scripts/check_ui_stack.sh
-bash scripts/check_admin_nav.sh
-(cd frontend && npm run build)
 ```
 
 ### 第 2 步：发版三查 (Three-Point Verification)

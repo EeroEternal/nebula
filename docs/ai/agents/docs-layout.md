@@ -1,6 +1,6 @@
 # Documentation Layout & Lifecycle
 
-This document describes the structure and lifecycle of the `docs/` tree. Product docs stay in Nebula’s four folders; console-kit agent/UI specs live beside them.
+This document describes the structure and lifecycle of the `docs/` tree. Product docs stay in Nebula’s four folders; agent specs live under `docs/ai/`.
 
 ## Directory Structure
 
@@ -10,7 +10,6 @@ This document describes the structure and lifecycle of the `docs/` tree. Product
 | `docs/versions/` | 全员 | Release notes：`v1.8.0.md` 等。 |
 | `docs/dev/` | 研发 | 开发环境、计划、API/etcd 边界、契约、UniGateway。 |
 | `docs/arch/` | 研发 | 架构与 roadmap。 |
-| `docs/design.md` + `docs/design/` | 研发 / Agent | UI 规范（console-kit）。按需加载，见 skill `admin-ui-change`。 |
 | `docs/ai/agents/` | Agent | 工程纪律、commit、循环章程。 |
 | `docs/ai/cloud.md` | Agent | 云端/本机环境桥（toolchain、etcd 路径）。 |
 | `CHANGELOG.md`（仓库根） | 全员 | Keep a Changelog + SemVer。`[Unreleased]` → 发版时转入 `docs/versions/`。 |

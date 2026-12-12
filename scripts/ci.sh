@@ -12,7 +12,7 @@
 #   4. ./scripts/check_openapi_control.sh
 #   5. ./scripts/check_agents_budget.sh (AGENTS.md 80-line cap)
 #   6. Python benchmark protocol tests (standard library only)
-#   7. (optional) release-build gateway/router/bff + ./scripts/ci_smoke.sh
+#   7. (optional) release-build gateway/router + ./scripts/ci_smoke.sh
 #
 # Env:
 #   RUN_SMOKE=1   also build release binaries and run mock-engine smoke
