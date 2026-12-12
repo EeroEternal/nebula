@@ -192,6 +192,17 @@ impl PdRoleTable {
             next.insert(rid, target);
         }
 
+        // Guard against a Prefill or Decode blackout during the non-destructive drain window:
+        // replicas entering `draining_decode` cannot accept Prefill or Decode until drained.
+        let has_active_p = next.values().any(|w| w.accepts_prefill());
+        let has_active_d = next.values().any(|w| w.accepts_decode());
+        if !has_active_p || !has_active_d {
+            return Err(PdRoleCasError::InvalidSplit(
+                "CAS transition would leave zero active prefill or decode replicas during drain window"
+                    .to_string(),
+            ));
+        }
+
         self.worker_weights = next;
         self.epoch = self.epoch.saturating_add(1);
         self.revision = self.revision.saturating_add(1);
@@ -285,5 +296,41 @@ mod tests {
         assert!(tbl.finish_drain(1, 15_500));
         assert!(tbl.worker_weights[&1].accepts_prefill());
         assert!(!tbl.worker_weights[&1].accepts_decode());
+    }
+
+    #[test]
+    fn cas_rejects_simultaneous_swap_that_would_leave_zero_active_prefill_during_drain() {
+        let mut init = BTreeMap::new();
+        init.insert(0, WorkerPdWeight::prefill_only());
+        init.insert(1, WorkerPdWeight::decode_only());
+        init.insert(2, WorkerPdWeight::decode_only());
+        let mut tbl = PdRoleTable::new("dep-swap", init, true, 1_000);
+
+        // Swapping sole P (0 -> D) and D (1 -> P) in one CAS would leave 0 active Prefill
+        // replicas while replica 1 is draining decode -> must be rejected without mutating state.
+        let mut unsafe_swap = BTreeMap::new();
+        unsafe_swap.insert(0, WorkerPdWeight::decode_only());
+        unsafe_swap.insert(1, WorkerPdWeight::prefill_only());
+        unsafe_swap.insert(2, WorkerPdWeight::decode_only());
+        assert!(matches!(
+            tbl.apply_cas(1, unsafe_swap, 2_000),
+            Err(PdRoleCasError::InvalidSplit(_))
+        ));
+        assert_eq!(tbl.revision, 1);
+        assert!(tbl.worker_weights[&0].accepts_prefill());
+
+        // Safe 2-step transition: promote 1 -> P (while 0 stays P), finish drain, then flip 0 -> D.
+        let mut step1 = tbl.worker_weights.clone();
+        step1.insert(1, WorkerPdWeight::prefill_only());
+        let tr1 = tbl.apply_cas(1, step1, 2_000).expect("step1 ok");
+        assert_eq!(tr1.draining_decode_replicas, vec![1]);
+        assert!(tbl.finish_drain(1, 3_000));
+
+        let mut step2 = tbl.worker_weights.clone();
+        step2.insert(0, WorkerPdWeight::decode_only());
+        let tr2 = tbl.apply_cas(tbl.revision, step2, 4_000).expect("step2 ok");
+        assert_eq!(tr2.promoted_decode_replicas, vec![0]);
+        assert!(tbl.worker_weights[&1].accepts_prefill());
+        assert!(tbl.worker_weights[&0].accepts_decode());
     }
 }
