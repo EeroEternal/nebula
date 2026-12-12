@@ -357,7 +357,7 @@ pub async fn proxy_chat_completions(
         // and compute optional L2 pull hint before releasing `prefix_hashes_owned`.
         let l2_pull_hint = prefix_hashes_owned
             .as_deref()
-            .and_then(|hs| st.router.l2_pull_hint_tokens(&model_uid, ep.replica_id, hs));
+            .and_then(|hs| st.router.l2_pull_hint_header(&model_uid, ep.replica_id, hs));
         if agent_branch_active {
             if let Some(ref sid) = agent_session_id {
                 st.router.observe_agent_branch_turn(
@@ -382,8 +382,8 @@ pub async fn proxy_chat_completions(
             common::HEADER_INTERNAL_AUTH,
             reqwest::header::HeaderValue::from_static("1"),
         );
-        if let Some(pull_tokens) = l2_pull_hint {
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&pull_tokens.to_string()) {
+        if let Some(ref pull_hint) = l2_pull_hint {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(pull_hint) {
                 req_headers.insert(common::HEADER_NEBULA_KV_PULL_HINT, val);
             }
         }

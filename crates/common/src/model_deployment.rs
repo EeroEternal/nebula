@@ -43,6 +43,18 @@ pub struct SharedL2PoolSpec {
     /// Backend identifier (e.g. `"nebula_kv"` or `"mooncake_rdma"`).
     #[serde(default = "default_shared_l2_backend")]
     pub backend: String,
+    /// Optional Mooncake master RPC endpoint (`host:port`) or mock root path.
+    #[serde(default)]
+    pub master_addr: Option<String>,
+    /// Optional Mooncake HTTP/etcd metadata server URL (`http://host:port/metadata`).
+    #[serde(default)]
+    pub metadata_server: Option<String>,
+    /// Shared L2 transport protocol (`"rdma"` or `"tcp"`, default `"rdma"`).
+    #[serde(default = "default_shared_l2_protocol")]
+    pub protocol: String,
+    /// Optional comma-separated RDMA HCA list (empty = auto-discover).
+    #[serde(default)]
+    pub rdma_devices: Option<String>,
     /// Per-node shared L2 host DRAM segment size in GiB.
     #[serde(default = "default_shared_l2_segment_gb")]
     pub segment_gb_per_node: u32,
@@ -83,6 +95,10 @@ impl Default for SharedL2PoolSpec {
     fn default() -> Self {
         Self {
             backend: default_shared_l2_backend(),
+            master_addr: None,
+            metadata_server: None,
+            protocol: default_shared_l2_protocol(),
+            rdma_devices: None,
             segment_gb_per_node: default_shared_l2_segment_gb(),
             head_segment_gb: 0,
             allocation_strategy: default_shared_l2_alloc_strategy(),
@@ -97,6 +113,9 @@ impl Default for SharedL2PoolSpec {
 
 fn default_shared_l2_backend() -> String {
     "nebula_kv".to_string()
+}
+fn default_shared_l2_protocol() -> String {
+    "rdma".to_string()
 }
 fn default_shared_l2_segment_gb() -> u32 {
     64
@@ -298,6 +317,56 @@ pub fn validate_replica_specs(replicas: u32, specs: &[ReplicaPlacementSpec]) -> 
         }
     }
     Ok(())
+}
+
+/// Convert a `SharedL2PoolSpec` into `zstep` worker environment variables for cross-node Shared L2.
+pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String)> {
+    let normalized = spec.backend.trim().to_ascii_lowercase();
+    let zstep_backend = match normalized.as_str() {
+        "mooncake" | "mooncake_rdma" => "mooncake",
+        "file_mock" => "file_mock",
+        _ => return Vec::new(),
+    };
+    let mut env = vec![
+        ("ZSTEP_SHARED_L2_BACKEND", zstep_backend.to_string()),
+        (
+            "ZSTEP_SHARED_L2_PROTOCOL",
+            if spec.protocol.trim().is_empty() {
+                "rdma".to_string()
+            } else {
+                spec.protocol.trim().to_ascii_lowercase()
+            },
+        ),
+        (
+            "ZSTEP_SHARED_L2_SEGMENT_MB",
+            (u64::from(spec.segment_gb_per_node) * 1024).to_string(),
+        ),
+    ];
+    if let Some(master) = spec
+        .master_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env.push(("ZSTEP_SHARED_L2_MASTER", master.to_string()));
+    }
+    if let Some(meta) = spec
+        .metadata_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env.push(("ZSTEP_SHARED_L2_METADATA_SERVER", meta.to_string()));
+    }
+    if let Some(devs) = spec
+        .rdma_devices
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env.push(("ZSTEP_SHARED_L2_RDMA_DEVICES", devs.to_string()));
+    }
+    env
 }
 
 /// Nebula KV Cache Manager environment variables for a replica (works across

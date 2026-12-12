@@ -212,6 +212,10 @@ pub struct Router {
     /// Phase 3 (Dynamic Symmetric P/D): CAS-versioned per-model P/D role weights
     /// synced from `/pd_roles/{deployment_id}` for zero-restart role flips and late-binding Decode.
     pd_roles: DashMap<String, common::PdRoleTable>,
+    /// Per-model cross-node Shared L2 enablement (e.g. Mooncake RDMA pool).
+    shared_l2_models: DashMap<String, bool>,
+    /// Global default for Shared L2 routing (`NEBULA_SHARED_L2_ENABLED=1`).
+    shared_l2_default: bool,
     /// Batch 6.4 (Account): prefill tokens the chosen replica already held, per model.
     /// `matched_blocks * block_size` for the replica that actually served the request, so this is
     /// the conservative form of the ROI numerator - it only counts cache hits we routed to.
@@ -472,6 +476,15 @@ impl Router {
             pd_lockstep_fail_closed_total: AtomicU64::new(0),
             latency_predictor: latency_predictor::OnlineLatencyPredictor::default(),
             pd_roles: DashMap::new(),
+            shared_l2_models: DashMap::new(),
+            shared_l2_default: matches!(
+                std::env::var("NEBULA_SHARED_L2_ENABLED")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes" | "on"
+            ),
             pd_warm_cache: DashMap::new(),
             pd_warm_tokens_by_prefix: DashMap::new(),
             pd_lookup_total: AtomicU64::new(0),
@@ -696,8 +709,21 @@ impl Router {
         )
     }
 
+    pub fn set_model_shared_l2(&self, model_uid: impl Into<String>, enabled: bool) {
+        self.shared_l2_models.insert(model_uid.into(), enabled);
+    }
+
+    pub fn is_shared_l2_enabled(&self, model_uid: &str) -> bool {
+        self.shared_l2_models
+            .get(model_uid)
+            .map(|r| *r.value())
+            .unwrap_or(self.shared_l2_default)
+    }
+
     /// Return estimated L2-cached prefix tokens on `replica_id` when they exceed
     /// `NEBULA_MIN_PULL_TOKENS` (default 512), emitted as `x-nebula-kv-pull-hint`.
+    /// When cross-node Shared L2 is enabled for `model_uid`, queries cluster-wide L2 depth
+    /// across all replicas minus `replica_id`'s local GPU prefix match.
     pub fn l2_pull_hint_tokens(
         &self,
         model_uid: &str,
@@ -708,6 +734,16 @@ impl Router {
             return None;
         }
         let bs = self.effective_block_size(model_uid);
+        if self.is_shared_l2_enabled(model_uid) {
+            let tiered = self
+                .prefix_index
+                .lookup_tiered(model_uid, prefix_hashes, None);
+            let local_gpu_blocks = tiered.gpu_matches.get(&replica_id).copied().unwrap_or(0);
+            let cluster_l2_blocks = tiered.l2_matches.values().copied().max().unwrap_or(0);
+            let pull_blocks = cluster_l2_blocks.saturating_sub(local_gpu_blocks);
+            let pull_tokens = pull_blocks.saturating_mul(bs);
+            return (pull_tokens >= self.min_pull_tokens).then_some(pull_tokens);
+        }
         let allowed = [replica_id];
         let tiered = self
             .prefix_index
@@ -715,6 +751,22 @@ impl Router {
         let l2_blocks = tiered.l2_matches.get(&replica_id).copied().unwrap_or(0);
         let l2_tokens = l2_blocks.saturating_mul(bs);
         (l2_tokens >= self.min_pull_tokens).then_some(l2_tokens)
+    }
+
+    /// Format `x-nebula-kv-pull-hint` header value (`"tokens=<N>;source=shared_l2"` when
+    /// cross-node Shared L2 is enabled, or `"<N>"` for single-node local L2).
+    pub fn l2_pull_hint_header(
+        &self,
+        model_uid: &str,
+        replica_id: u32,
+        prefix_hashes: &[[u8; 32]],
+    ) -> Option<String> {
+        let tokens = self.l2_pull_hint_tokens(model_uid, replica_id, prefix_hashes)?;
+        if self.is_shared_l2_enabled(model_uid) {
+            Some(format!("tokens={tokens};source=shared_l2"))
+        } else {
+            Some(tokens.to_string())
+        }
     }
 
     /// Observe one turn of an Agent branch and asynchronously sync `branch_release`
@@ -2364,6 +2416,7 @@ impl Router {
             prefix_owner,
             prefix_matches: scoped_prefix_matches.as_ref(),
             l2_matches: scoped_l2_matches.as_ref(),
+            shared_l2_enabled: self.is_shared_l2_enabled(model_uid),
             prompt_tokens: prompt_tokens_est,
             block_size,
             prefix_key_seed,
@@ -5095,5 +5148,36 @@ mod session_and_prefix_consolidation_tests {
             )
             .unwrap();
         assert_eq!(ep_dec.replica_id, 2);
+    }
+
+    #[test]
+    fn shared_l2_pull_hint_exposes_peer_l2_blocks_to_target_replica() {
+        let router = Router::with_strategy(Box::new(strategy::PredictedTtft));
+        router.prefix_hasher.set_model_block_size("dsv41", 128);
+        let hashes: Vec<[u8; 32]> = (0..32u8).map(|i| [i.wrapping_add(1); 32]).collect();
+        let raw_hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
+        router.prefix_index().apply(
+            "dsv41",
+            0,
+            &[kv_events::KvEvent::Stored {
+                block_hashes: raw_hashes,
+                medium: Some("L2".to_string()),
+            }],
+            100,
+        );
+
+        // Local-L2 mode: replica 1 has no local L2 blocks -> None.
+        assert_eq!(router.l2_pull_hint_header("dsv41", 1, &hashes), None);
+        assert_eq!(
+            router.l2_pull_hint_header("dsv41", 0, &hashes).as_deref(),
+            Some("4096")
+        );
+
+        // Shared-L2 mode: replica 1 sees cluster-wide L2 blocks published by replica 0.
+        router.set_model_shared_l2("dsv41", true);
+        assert_eq!(
+            router.l2_pull_hint_header("dsv41", 1, &hashes).as_deref(),
+            Some("tokens=4096;source=shared_l2")
+        );
     }
 }

@@ -233,21 +233,26 @@ impl Engine for ZstepEngine {
         // Enables replicated (`Mixed`) and `pd_split` zstep replicas to share warm prompt prefixes.
         let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
         if let Some(kv) = ctx.kv_sharing.as_ref() {
-            let wait_ms: u64 = std::env::var("NEBULA_KV_MANAGER_WAIT_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(60_000);
-            common::wait_for_kv_manager(
-                Some(kv.remote_url.as_str()),
-                std::time::Duration::from_millis(wait_ms),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
-            kv_envs = common::kv_sharing_env(ctx.role, kv);
-            kv_envs.extend(common::nebula_kv_instance_env(
-                &ctx.model_uid,
-                ctx.replica_id,
-            ));
+            if !kv.remote_url.trim().is_empty() {
+                let wait_ms: u64 = std::env::var("NEBULA_KV_MANAGER_WAIT_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(60_000);
+                common::wait_for_kv_manager(
+                    Some(kv.remote_url.as_str()),
+                    std::time::Duration::from_millis(wait_ms),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+                kv_envs = common::kv_sharing_env(ctx.role, kv);
+                kv_envs.extend(common::nebula_kv_instance_env(
+                    &ctx.model_uid,
+                    ctx.replica_id,
+                ));
+            }
+            if let Some(shared_l2) = kv.shared_l2.as_ref() {
+                kv_envs.extend(common::zstep_shared_l2_env(shared_l2));
+            }
         }
 
         let policy_envs = filter_zstep_extra_env(ctx.extra_env.as_ref());
