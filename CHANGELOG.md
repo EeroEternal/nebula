@@ -6,6 +6,22 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-12
+
+### Added
+- **Agent-Adaptive Serving Phase 1–3 (`#113`, `#114`, `#115`, `#117`).**
+  - **Dual-Tier Prefix Index & Adaptive PD Lookup (`#113`)**: Track GPU HBM L1 and Host DRAM L2 block placement per replica via ZMQ `KvEvent` streams, add length-adaptive PD lookup timeouts, and harden tail-latency routing.
+  - **Agent Branch Compaction Retention, `predicted_ttft` Routing & Roofline NNLS (`#114`)**: Parse `x-agent-session-id` / `x-agent-branch-id` / `x-agent-branch-finish` headers, detect context compaction automatically, emit ordered `branch_release` / `branch_acquire` updates to `zstep` `POST /admin/kv/retention`, add tiered `predicted_ttft` routing with `x-nebula-kv-pull-hint` injection, and add online projected-coordinate-descent NNLS latency estimation (`fit_nnls`).
+  - **Dynamic Symmetric P/D Closed Loop (`#115`, `#117`)**: Added MetaStore CAS `/pd_roles/{model_uid}` state machine (`PdRoleTable`), statistical-significance `OnlinePdPlanner`, late-binding `/internal/pd/select-decode`, `Router` live `/pd_roles/` sync & role projection (preserving local HBM/L2 prefix hits on Prefill replicas when no shared cross-node KV fabric confirms `pd_warm`), and leader-fenced `Scheduler` `PdAutoRebalancer` (`NEBULA_PD_AUTO_REBALANCE=1`) with non-destructive `D -> P` draining and zero process restarts.
+- **Native KV Manager Hardening & CLI (`#110`, `#111`, `#112`).**
+  - Added `nebula kv` CLI subcommands, `zstep` Nebula KV connector specification, content-addressed replica refcounting, L2 disk restart recovery, and v2.1 feature/use-case manual documentation.
+
+### Fixed
+- **DeepSeek-V4.1 Fallback Chat Template Alignment (`#116`)**: Aligned `DEEPSEEK_V41_FALLBACK_TEMPLATE` in `crates/router/src/prompt_hash.rs` byte-for-byte with `DeepSeek-V4.1` (`<｜System｜>` + multi-turn `<｜Assistant｜></think>...<｜end▁of▁sentence｜>`), restoring multi-turn prefix cache routing hits.
+
+### Removed
+- Removed remaining LMCache references (`#109`) and legacy frontend/UI/BFF remnants (`#114`).
+
 ## [2.1.0] - 2026-12-07
 
 ### Added
