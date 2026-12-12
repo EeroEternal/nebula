@@ -11,7 +11,10 @@ use crate::args::Args;
 use crate::handlers::{healthz, internal_pd_select_decode, proxy_chat_completions};
 use crate::metrics::{metrics_handler, track_requests};
 use crate::state::AppState;
-use crate::sync::{endpoints_sync_loop, models_sync_loop, placement_sync_loop, stats_sync_loop};
+use crate::sync::{
+    endpoints_sync_loop, models_sync_loop, pd_roles_sync_loop, placement_sync_loop,
+    stats_sync_loop,
+};
 
 pub async fn run_from_args(raw_args: Vec<String>) -> anyhow::Result<()> {
     let mut argv = vec!["router".to_string()];
@@ -66,6 +69,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(async move {
         if let Err(e) = stats_sync_loop(store_for_stats, router_for_stats).await {
             tracing::error!(error=%e, "stats sync loop exited");
+        }
+    });
+
+    let router_for_pd_roles = router.clone();
+    let store_for_pd_roles = store.clone();
+    tokio::spawn(async move {
+        if let Err(e) = pd_roles_sync_loop(store_for_pd_roles, router_for_pd_roles).await {
+            tracing::error!(error=%e, "pd_roles sync loop exited");
         }
     });
 

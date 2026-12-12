@@ -106,6 +106,11 @@ impl OnlinePdPlanner {
         self.last_switch_ms
     }
 
+    /// Record a committed CAS role switch timestamp so cooldown starts only after durable commit.
+    pub fn record_switch(&mut self, now_ms: u64) {
+        self.last_switch_ms = Some(now_ms);
+    }
+
     /// Evaluate candidate `(P, D)` splits on the latest `slices` and return `Some(decision)`
     /// ONLY when a candidate passes both cooldown and $\bar{g} > z \cdot \sigma_g / \sqrt{m}$.
     pub fn evaluate_and_record(

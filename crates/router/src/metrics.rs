@@ -477,6 +477,22 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
         ));
     }
 
+    let pd_roles = st.router.pd_roles_metrics_snapshot();
+    if !pd_roles.is_empty() {
+        body.push_str(
+            "# HELP nebula_router_pd_role_epoch Active CAS epoch of dynamic P/D role table.\n\
+             # TYPE nebula_router_pd_role_epoch gauge\n\
+             # HELP nebula_router_pd_role_draining_replicas Count of replicas currently draining D->P.\n\
+             # TYPE nebula_router_pd_role_draining_replicas gauge\n",
+        );
+        for (model_uid, epoch, draining) in pd_roles {
+            body.push_str(&format!(
+                "nebula_router_pd_role_epoch{{model_uid=\"{model_uid}\"}} {epoch}\n\
+                 nebula_router_pd_role_draining_replicas{{model_uid=\"{model_uid}\"}} {draining}\n"
+            ));
+        }
+    }
+
     // Per-model counters
     body.push_str(
         "# HELP nebula_route_total Per-model request count.\n# TYPE nebula_route_total counter\n",

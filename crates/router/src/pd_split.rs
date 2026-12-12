@@ -258,6 +258,15 @@ impl Router {
     /// Cheap enough for the request path (a handful of replicas per model),
     /// and only consulted when the strategy is not prefix_affinity.
     pub fn model_has_role_pools(&self, model_uid: &str) -> bool {
+        if let Some(tbl) = self.pd_roles.get(model_uid) {
+            if tbl
+                .worker_weights
+                .values()
+                .any(|w| (w.p_weight > 0) != (w.d_weight > 0) || w.draining_decode)
+            {
+                return true;
+            }
+        }
         self.endpoints
             .iter()
             .any(|e| e.key().0 == model_uid && e.value().role != ReplicaRole::Mixed)
