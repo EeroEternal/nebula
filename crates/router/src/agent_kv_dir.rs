@@ -329,17 +329,22 @@ mod tests {
 
     #[tokio::test]
     async fn router_observe_agent_branch_turn_dispatches_zstep_retention_http() {
-        use axum::{routing::post, Json, Router as AxumRouter};
+        use axum::{http::HeaderMap, routing::post, Json, Router as AxumRouter};
         use std::sync::{Arc, Mutex};
 
-        let received: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let received: Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let rec_clone = Arc::clone(&received);
         let app = AxumRouter::new().route(
             "/admin/kv/retention",
-            post(move |Json(payload): Json<serde_json::Value>| {
+            post(move |headers: HeaderMap, Json(payload): Json<serde_json::Value>| {
                 let rec = Arc::clone(&rec_clone);
                 async move {
-                    rec.lock().expect("lock").push(payload);
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    rec.lock().expect("lock").push((auth, payload));
                     Json(serde_json::json!({"affected_hashes": 1, "active_branches": 1, "tracked_hashes": 1, "pinned_roots": 0}))
                 }
             }),
@@ -361,7 +366,7 @@ mod tests {
         let mut h3 = [0u8; 32];
         h3[31] = 0x33;
 
-        // Turn 1: acquire [h1, h2]
+        // Turn 1: acquire [h1, h2] with forwarded Bearer auth
         let t1 = router.observe_agent_branch_turn(
             Some("t1"),
             "sess-e2e",
@@ -369,8 +374,15 @@ mod tests {
             false,
             &base_url,
             &[h1, h2],
+            Some("Bearer test-secret"),
         );
         assert!(!t1.compacted);
+        for _ in 0..40 {
+            if received.lock().expect("lock").len() >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
 
         // Turn 2: compaction -> replaces h2 with h3 while keeping root h1!
         let t2 = router.observe_agent_branch_turn(
@@ -380,10 +392,11 @@ mod tests {
             false,
             &base_url,
             &[h1, h3],
+            Some("Bearer test-secret"),
         );
         assert!(t2.compacted);
 
-        // Wait briefly for background async HTTP dispatches (expected: 1 acq + 1 rel + 1 acq = 3).
+        // Wait briefly for background sequential HTTP dispatches (1 acq + 1 rel + 1 acq = 3).
         for _ in 0..40 {
             if received.lock().expect("lock").len() >= 3 {
                 break;
@@ -392,15 +405,30 @@ mod tests {
         }
         let msgs = received.lock().expect("lock").clone();
         assert_eq!(msgs.len(), 3, "expected 3 retention calls, got {msgs:?}");
-        let release_msg = msgs
+        // Verify auth forwarding on every call AND strict release-before-acquire ordering on turn 2!
+        assert!(msgs
             .iter()
-            .find(|m| m["op"] == "branch_release")
-            .expect("must dispatch branch_release on compaction");
-        assert_eq!(release_msg["branch_id"], "t1:sess-e2e:b0");
+            .all(|(auth, _)| auth.as_deref() == Some("Bearer test-secret")));
+        assert_eq!(msgs[0].1["op"], "branch_acquire");
+        assert_eq!(msgs[1].1["op"], "branch_release");
+        assert_eq!(msgs[1].1["branch_id"], "t1:sess-e2e:b0");
         assert_eq!(
-            release_msg["block_hashes"],
+            msgs[1].1["block_hashes"],
             serde_json::json!(["0000000000000022"])
         );
+        assert_eq!(msgs[2].1["op"], "branch_acquire");
+        assert_eq!(
+            msgs[2].1["block_hashes"],
+            serde_json::json!(["0000000000000011", "0000000000000033"])
+        );
+        // Wait for counter update right after response returns.
+        for _ in 0..20 {
+            if router.agent_retention_sync_stats().0 >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(router.agent_retention_sync_stats(), (3, 0));
         srv.abort();
     }
 }

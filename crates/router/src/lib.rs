@@ -170,6 +170,9 @@ pub struct Router {
     prefix_index: Arc<kv_events::PrefixIndex>,
     agent_branch_dir: agent_kv_dir::AgentBranchDir,
     agent_retention_sync: bool,
+    agent_retention_api_key: Option<String>,
+    agent_retention_sync_ok_total: AtomicU64,
+    agent_retention_sync_failed_total: AtomicU64,
     min_pull_tokens: usize,
     prefix_hasher: Arc<prompt_hash::PromptHasher>,
     /// Bounded semaphore guarding `spawn_blocking` JSON-parse + BPE tokenization so
@@ -436,6 +439,12 @@ impl Router {
                     )
                 })
                 .unwrap_or(false),
+            agent_retention_api_key: std::env::var("NEBULA_AGENT_RETENTION_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            agent_retention_sync_ok_total: AtomicU64::new(0),
+            agent_retention_sync_failed_total: AtomicU64::new(0),
             min_pull_tokens: std::env::var("NEBULA_MIN_PULL_TOKENS")
                 .ok()
                 .and_then(|v| v.trim().parse::<usize>().ok())
@@ -488,6 +497,29 @@ impl Router {
         &self.agent_branch_dir
     }
 
+    /// True when background retention sync (`POST /admin/kv/retention`) is enabled.
+    pub fn agent_retention_sync_enabled(&self) -> bool {
+        self.agent_retention_sync
+    }
+
+    /// `(ok, failed)` counters for background `POST /admin/kv/retention` dispatches.
+    pub fn agent_retention_sync_stats(&self) -> (u64, u64) {
+        (
+            self.agent_retention_sync_ok_total.load(Ordering::Relaxed),
+            self.agent_retention_sync_failed_total
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    /// True when the active routing strategy consumes prefix block hashes.
+    #[inline]
+    pub fn strategy_uses_prefix_hashes(&self) -> bool {
+        matches!(
+            self.strategy_name(),
+            "prefix_affinity" | "predicted_ttft" | "prefix_cache_aware"
+        )
+    }
+
     /// Return estimated L2-cached prefix tokens on `replica_id` when they exceed
     /// `NEBULA_MIN_PULL_TOKENS` (default 512), emitted as `x-nebula-kv-pull-hint`.
     pub fn l2_pull_hint_tokens(
@@ -510,7 +542,8 @@ impl Router {
     }
 
     /// Observe one turn of an Agent branch and asynchronously sync `branch_release`
-    /// (on compaction / finish) and `branch_acquire` to `zstep` `POST /admin/kv/retention`.
+    /// followed sequentially by `branch_acquire` to `zstep` `POST /admin/kv/retention`.
+    #[allow(clippy::too_many_arguments)]
     pub fn observe_agent_branch_turn(
         self: &Arc<Self>,
         tenant_id: Option<&str>,
@@ -519,6 +552,7 @@ impl Router {
         branch_finish: bool,
         target_endpoint: &str,
         prefix_hashes: &[[u8; 32]],
+        forwarded_authorization: Option<&str>,
     ) -> agent_kv_dir::BranchTransition {
         let external_u64: Vec<u64> = prefix_hashes
             .iter()
@@ -533,45 +567,93 @@ impl Router {
             &external_u64,
             now_ms(),
         );
-        if self.agent_retention_sync {
+        if self.agent_retention_sync
+            && (transition.release.is_some() || transition.acquire.is_some())
+        {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                if let Some(ref rel) = transition.release {
-                    let client = self.http_client.clone();
-                    let url = format!("{}/admin/kv/retention", rel.endpoint_base_url);
-                    let body = serde_json::json!({
-                        "op": "branch_release",
-                        "branch_id": rel.branch_key,
-                        "block_hashes": agent_kv_dir::format_external_hashes_hex(&rel.block_hashes),
+                let router = Arc::clone(self);
+                let rel_opt = transition.release.clone();
+                let acq_opt = transition.acquire.clone();
+                let auth_header: Option<String> = self
+                    .agent_retention_api_key
+                    .as_ref()
+                    .map(|k| format!("Bearer {k}"))
+                    .or_else(|| {
+                        forwarded_authorization
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
                     });
-                    handle.spawn(async move {
-                        let _ = client
+                // Execute `branch_release` strictly before `branch_acquire` inside one task
+                // so network jitter can never reorder compaction releases behind new acquires.
+                handle.spawn(async move {
+                    let mut calls: Vec<(&'static str, String, serde_json::Value)> =
+                        Vec::with_capacity(2);
+                    if let Some(rel) = rel_opt {
+                        calls.push((
+                            "branch_release",
+                            format!("{}/admin/kv/retention", rel.endpoint_base_url),
+                            serde_json::json!({
+                                "op": "branch_release",
+                                "branch_id": rel.branch_key,
+                                "block_hashes": agent_kv_dir::format_external_hashes_hex(&rel.block_hashes),
+                            }),
+                        ));
+                    }
+                    if let Some(acq) = acq_opt {
+                        calls.push((
+                            "branch_acquire",
+                            format!("{}/admin/kv/retention", acq.endpoint_base_url),
+                            serde_json::json!({
+                                "op": "branch_acquire",
+                                "branch_id": acq.branch_key,
+                                "block_hashes": agent_kv_dir::format_external_hashes_hex(&acq.block_hashes),
+                                "ttl_ms": acq.ttl_ms,
+                            }),
+                        ));
+                    }
+                    for (op_name, url, body) in calls {
+                        let mut req = router
+                            .http_client
                             .post(&url)
                             .header(common::HEADER_INTERNAL_AUTH, "1")
                             .json(&body)
-                            .timeout(Duration::from_millis(2_000))
-                            .send()
-                            .await;
-                    });
-                }
-                if let Some(ref acq) = transition.acquire {
-                    let client = self.http_client.clone();
-                    let url = format!("{}/admin/kv/retention", acq.endpoint_base_url);
-                    let body = serde_json::json!({
-                        "op": "branch_acquire",
-                        "branch_id": acq.branch_key,
-                        "block_hashes": agent_kv_dir::format_external_hashes_hex(&acq.block_hashes),
-                        "ttl_ms": acq.ttl_ms,
-                    });
-                    handle.spawn(async move {
-                        let _ = client
-                            .post(&url)
-                            .header(common::HEADER_INTERNAL_AUTH, "1")
-                            .json(&body)
-                            .timeout(Duration::from_millis(2_000))
-                            .send()
-                            .await;
-                    });
-                }
+                            .timeout(Duration::from_millis(2_000));
+                        if let Some(ref auth) = auth_header {
+                            req = req.header(reqwest::header::AUTHORIZATION, auth);
+                        }
+                        match req.send().await {
+                            Ok(resp) if resp.status().is_success() => {
+                                router
+                                    .agent_retention_sync_ok_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(resp) => {
+                                let status = resp.status();
+                                router
+                                    .agent_retention_sync_failed_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    op = op_name,
+                                    url = %url,
+                                    status = %status,
+                                    "agent KV retention sync rejected by engine"
+                                );
+                            }
+                            Err(err) => {
+                                router
+                                    .agent_retention_sync_failed_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(
+                                    op = op_name,
+                                    url = %url,
+                                    error = %err,
+                                    "agent KV retention sync request failed"
+                                );
+                            }
+                        }
+                    }
+                });
             }
         }
         transition
@@ -1008,8 +1090,23 @@ impl Router {
         tenant_id: Option<&str>,
         session_id: Option<&str>,
     ) -> (Option<Vec<[u8; 32]>>, bool) {
+        self.body_route_hints_with_agent(model_uid, body, tenant_id, session_id, false)
+            .await
+    }
+
+    /// Route hints with an optional `force_prefix_hash` override (used when Agent branch
+    /// lifecycle headers are present so compaction detection & retention sync remain active
+    /// even under `least_pending` on non-PD replicated deployments).
+    pub async fn body_route_hints_with_agent(
+        &self,
+        model_uid: &str,
+        body: &[u8],
+        tenant_id: Option<&str>,
+        session_id: Option<&str>,
+        force_prefix_hash: bool,
+    ) -> (Option<Vec<[u8; 32]>>, bool) {
         let has_roles = self.model_has_role_pools(model_uid);
-        if self.strategy_name() != "prefix_affinity" && !has_roles {
+        if !self.strategy_uses_prefix_hashes() && !has_roles && !force_prefix_hash {
             return (None, false);
         }
         let model_name = self
@@ -2766,6 +2863,70 @@ mod plan_version_tests {
         // Replicated model → hashing stays off for non-affinity strategies.
         router.upsert_endpoint(ready_ep("m2", 0, 1));
         assert!(!router.model_has_role_pools("m2"));
+    }
+
+    #[tokio::test]
+    async fn predicted_ttft_and_agent_headers_compute_prefix_hashes_on_replicated_model() {
+        let tk_json = br#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>": 0, "user": 1, "hello": 2, "world": 3, "assistant": 4},
+                "unk_token": "<unk>"
+            }
+        }"#;
+        let repeated = vec!["hello"; 32].join(" ");
+        let body = serde_json::json!({ "model": "m-rep", "prompt": repeated })
+            .to_string()
+            .into_bytes();
+
+        // 1. PredictedTtft on a replicated (non-PD) model MUST compute non-empty prefix hashes!
+        let r_ttft = Router::with_strategy(Box::new(strategy::PredictedTtft));
+        r_ttft.prefix_hasher.seed_for_test(
+            "m-rep",
+            tokenizers::Tokenizer::from_bytes(tk_json).expect("tk"),
+            "{% for m in messages %}{{ m.role }} {{ m.content }} {% endfor %}assistant",
+        );
+        r_ttft.upsert_endpoint(ready_ep("m-rep", 0, 1));
+        assert!(!r_ttft.model_has_role_pools("m-rep"));
+        assert!(r_ttft.strategy_uses_prefix_hashes());
+        let (hashes_ttft, _) = r_ttft
+            .body_route_hints("m-rep", &body, Some("t1"), Some("s1"))
+            .await;
+        assert_eq!(
+            hashes_ttft.as_ref().map(Vec::len),
+            Some(2),
+            "predicted_ttft must hash 32 tokens into 2x16-token blocks on replicated deployments"
+        );
+
+        // 2. LeastPending skips hashing by default, but computes hashes when force_prefix_hash=true
+        //    (Agent branch lifecycle headers present).
+        let r_lp = Router::with_strategy(Box::new(strategy::LeastPending));
+        r_lp.prefix_hasher.seed_for_test(
+            "m-rep",
+            tokenizers::Tokenizer::from_bytes(tk_json).expect("tk"),
+            "{% for m in messages %}{{ m.role }} {{ m.content }} {% endfor %}assistant",
+        );
+        r_lp.upsert_endpoint(ready_ep("m-rep", 0, 1));
+        let (hashes_default, _) = r_lp
+            .body_route_hints_with_agent("m-rep", &body, Some("t1"), Some("s1"), false)
+            .await;
+        assert!(hashes_default.is_none());
+        let (hashes_agent, _) = r_lp
+            .body_route_hints_with_agent("m-rep", &body, Some("t1"), Some("s1"), true)
+            .await;
+        assert_eq!(
+            hashes_agent.as_ref().map(Vec::len),
+            Some(2),
+            "agent branch headers must enable prefix hashing even under least_pending"
+        );
     }
 
     /// Both controller response shapes must yield the matched-token count

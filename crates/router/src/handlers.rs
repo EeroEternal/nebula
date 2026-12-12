@@ -180,18 +180,28 @@ pub async fn proxy_chat_completions(
         })
         .unwrap_or(false);
 
-    // P1c: hash the prompt's prefix blocks so the prefix_affinity / predicted_ttft strategy
-    // can route to the replica that already holds the KV. No-op unless the
-    // strategy is active; chat bodies are not hashed (template gap — falls
-    // back visibly via the strategy fallback counters).
+    let agent_branch_active = agent_session_id.is_some()
+        && (agent_branch_id.is_some()
+            || agent_branch_finish
+            || headers.contains_key(common::HEADER_AGENT_SESSION_ID));
+    let force_prefix_hash = agent_branch_active && st.router.agent_retention_sync_enabled();
+    let forwarded_authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    // P1c / Phase 2: hash the prompt's prefix blocks when the active strategy consumes
+    // prefix hashes (`prefix_affinity`, `predicted_ttft`, `prefix_cache_aware`), when the
+    // model uses `pd_split` role pools, or when Agent branch retention headers are present.
     let (mut prefix_hashes_owned, pd_warm) = match body_bytes.as_deref() {
         Some(b) => {
             st.router
-                .body_route_hints(
+                .body_route_hints_with_agent(
                     &model_uid,
                     b,
                     ctx.tenant_id.as_deref(),
                     ctx.session_id.as_deref(),
+                    force_prefix_hash,
                 )
                 .await
         }
@@ -272,11 +282,8 @@ pub async fn proxy_chat_completions(
         let l2_pull_hint = prefix_hashes_owned
             .as_deref()
             .and_then(|hs| st.router.l2_pull_hint_tokens(&model_uid, ep.replica_id, hs));
-        if let Some(ref sid) = agent_session_id {
-            if agent_branch_id.is_some()
-                || agent_branch_finish
-                || headers.contains_key(common::HEADER_AGENT_SESSION_ID)
-            {
+        if agent_branch_active {
+            if let Some(ref sid) = agent_session_id {
                 st.router.observe_agent_branch_turn(
                     ctx.tenant_id.as_deref(),
                     sid,
@@ -284,6 +291,7 @@ pub async fn proxy_chat_completions(
                     agent_branch_finish,
                     base,
                     prefix_hashes_owned.as_deref().unwrap_or(&[]),
+                    forwarded_authorization.as_deref(),
                 );
             }
         }
