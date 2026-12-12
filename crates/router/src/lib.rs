@@ -209,6 +209,9 @@ pub struct Router {
     /// Phase 3: lightweight online TTFT/TPOT predictor for homogeneous pools
     /// (`NEBULA_LATENCY_PREDICTOR=1`), falling back cleanly to heuristics when cold.
     latency_predictor: latency_predictor::OnlineLatencyPredictor,
+    /// Phase 3 (Dynamic Symmetric P/D): CAS-versioned per-model P/D role weights
+    /// synced from `/pd_roles/{deployment_id}` for zero-restart role flips and late-binding Decode.
+    pd_roles: DashMap<String, common::PdRoleTable>,
     /// Batch 6.4 (Account): prefill tokens the chosen replica already held, per model.
     /// `matched_blocks * block_size` for the replica that actually served the request, so this is
     /// the conservative form of the ROI numerator - it only counts cache hits we routed to.
@@ -468,6 +471,7 @@ impl Router {
             pd_lockstep_revision: std::sync::atomic::AtomicBool::new(pd_lockstep_revision),
             pd_lockstep_fail_closed_total: AtomicU64::new(0),
             latency_predictor: latency_predictor::OnlineLatencyPredictor::default(),
+            pd_roles: DashMap::new(),
             pd_warm_cache: DashMap::new(),
             pd_warm_tokens_by_prefix: DashMap::new(),
             pd_lookup_total: AtomicU64::new(0),
@@ -509,6 +513,129 @@ impl Router {
             self.agent_retention_sync_failed_total
                 .load(Ordering::Relaxed),
         )
+    }
+
+    /// Upsert the CAS-versioned dynamic P/D role table for a model/deployment.
+    pub fn upsert_pd_roles(&self, model_uid: impl Into<String>, table: common::PdRoleTable) {
+        self.pd_roles.insert(model_uid.into(), table);
+    }
+
+    /// Read the active dynamic P/D role table for `model_uid`, if configured.
+    pub fn pd_roles_for(&self, model_uid: &str) -> Option<common::PdRoleTable> {
+        self.pd_roles.get(model_uid).map(|r| r.value().clone())
+    }
+
+    /// Late-binding Decode replica selection (`POST /internal/pd/select-decode`).
+    ///
+    /// Called after a Prefill replica begins its first chunk so the freshest Decode
+    /// queue depth and free KV occupancy decide the Decode target without pre-binding
+    /// across long Prefill queues. Respects dynamic `PdRoleTable` `D -> P` drain flags
+    /// and never selects a draining or prefill-only replica.
+    pub fn select_late_decode(
+        &self,
+        model_uid: &str,
+        prompt_tokens: usize,
+        exclude_replica_id: Option<u32>,
+    ) -> Result<(EndpointInfo, Option<f64>, u64), RouteError> {
+        let now = now_ms();
+        let role_table = self.pd_roles.get(model_uid).map(|r| r.value().clone());
+
+        let mut ready_candidates: Vec<EndpointInfo> = self
+            .endpoints
+            .iter()
+            .filter(|e| e.key().0 == model_uid && e.value().status == EndpointStatus::Ready)
+            .map(|e| e.value().clone())
+            .collect();
+
+        if ready_candidates.is_empty() {
+            return Err(RouteError::NoEndpoint);
+        }
+
+        // Filter to Decode-capable replicas: prefer dynamic PdRoleTable when present,
+        // otherwise fall back to static EndpointInfo.role (!= Prefill).
+        let eligible: Vec<EndpointInfo> = if let Some(ref tbl) = role_table {
+            ready_candidates
+                .drain(..)
+                .filter(|ep| {
+                    tbl.worker_weights
+                        .get(&ep.replica_id)
+                        .map(|w| w.accepts_decode())
+                        .unwrap_or(false)
+                })
+                .collect()
+        } else {
+            let decode_pool: Vec<EndpointInfo> = ready_candidates
+                .iter()
+                .filter(|ep| ep.role != ReplicaRole::Prefill)
+                .cloned()
+                .collect();
+            if decode_pool.is_empty() {
+                ready_candidates
+            } else {
+                decode_pool
+            }
+        };
+
+        // Avoid co-locating with the Prefill replica when another Decode replica exists.
+        let filtered: Vec<EndpointInfo> = if let Some(excl) = exclude_replica_id {
+            let non_self: Vec<EndpointInfo> = eligible
+                .iter()
+                .filter(|ep| ep.replica_id != excl)
+                .cloned()
+                .collect();
+            if non_self.is_empty() {
+                eligible
+            } else {
+                non_self
+            }
+        } else {
+            eligible
+        };
+
+        if filtered.is_empty() {
+            return Err(RouteError::NoEndpoint);
+        }
+
+        let mut saw_any_circuit_ok = false;
+        let mut best: Option<(f64, u32, EndpointInfo, Option<f64>, u64)> = None;
+        let prompt_pressure = (prompt_tokens as f64 / 32_768.0).min(2.0);
+
+        for ep in filtered {
+            if self.is_endpoint_circuit_open(model_uid, ep.replica_id) {
+                continue;
+            }
+            saw_any_circuit_ok = true;
+            let stats = self.stats.get(&(model_uid.to_string(), ep.replica_id));
+            let fresh_stats = stats
+                .as_deref()
+                .filter(|s| now.saturating_sub(s.last_updated_ms) <= self.stats_max_age_ms);
+            let kv_usage = fresh_stats.and_then(|s| s.kv_cache_usage);
+            if kv_usage.is_some_and(|u| u >= KV_CACHE_OVERLOAD_THRESHOLD) {
+                continue;
+            }
+            let pending = fresh_stats
+                .map(|s| s.pending_requests.saturating_add(s.waiting_requests.unwrap_or(0)))
+                .unwrap_or(0);
+            let kv_penalty = kv_usage.unwrap_or(0.0) * (4.0 + prompt_pressure);
+            let score = pending as f64 + kv_penalty;
+
+            let replace = match &best {
+                None => true,
+                Some((best_score, best_rid, _, _, _)) => {
+                    score < *best_score - 1e-9
+                        || ((score - *best_score).abs() <= 1e-9 && ep.replica_id < *best_rid)
+                }
+            };
+            if replace {
+                best = Some((score, ep.replica_id, ep, kv_usage, pending));
+            }
+        }
+
+        match best {
+            Some((_, _, ep, kv_usage, pending)) => Ok((ep, kv_usage, pending)),
+            None if saw_any_circuit_ok => Err(RouteError::Overloaded),
+            None => Err(RouteError::NoEndpoint),
+        }
     }
 
     /// True when the active routing strategy consumes prefix block hashes.
@@ -4658,5 +4785,78 @@ mod session_and_prefix_consolidation_tests {
         });
         let spilled = router.route(&ctx, "m1", None, false).unwrap();
         assert_eq!(spilled.replica_id, 1);
+    }
+
+    #[test]
+    fn select_late_decode_respects_dynamic_pd_drain_and_picks_lowest_load_decode() {
+        let router = Router::new();
+        let now = now_ms();
+        for rid in 0..4 {
+            router.upsert_endpoint(ready_ep("dsv41", rid));
+        }
+
+        // Initial dynamic role table: R0=P, R1=D, R2=D, R3=D.
+        let mut init = std::collections::BTreeMap::new();
+        init.insert(0, common::WorkerPdWeight::prefill_only());
+        init.insert(1, common::WorkerPdWeight::decode_only());
+        init.insert(2, common::WorkerPdWeight::decode_only());
+        init.insert(3, common::WorkerPdWeight::decode_only());
+        let mut tbl = common::PdRoleTable::new("dsv41", init, true, now);
+
+        // Transition R1 from D -> P via CAS (R1 enters non-destructive draining_decode).
+        let mut desired = tbl.worker_weights.clone();
+        desired.insert(1, common::WorkerPdWeight::prefill_only());
+        tbl.apply_cas(1, desired, now + 10).expect("cas ok");
+        router.upsert_pd_roles("dsv41", tbl);
+
+        // R1 has 0 load (but is draining D -> P so MUST be excluded);
+        // R2 is busier (pending=5, kv=0.60); R3 is lightest (pending=1, kv=0.20).
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 1,
+            last_updated_ms: now,
+            pending_requests: 0,
+            kv_cache_usage: Some(0.05),
+            ..Default::default()
+        });
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 2,
+            last_updated_ms: now,
+            pending_requests: 5,
+            kv_cache_usage: Some(0.60),
+            ..Default::default()
+        });
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 3,
+            last_updated_ms: now,
+            pending_requests: 1,
+            kv_cache_usage: Some(0.20),
+            ..Default::default()
+        });
+
+        let (ep, kv, pending) = router
+            .select_late_decode("dsv41", 16_384, Some(0))
+            .expect("decode replica selected");
+        assert_eq!(ep.replica_id, 3);
+        assert_eq!(pending, 1);
+        assert_eq!(kv, Some(0.20));
+
+        // Overload both eligible Decode replicas (R2, R3) -> must fail closed with Overloaded.
+        for rid in [2, 3] {
+            router.upsert_stats(EndpointStats {
+                model_uid: "dsv41".into(),
+                replica_id: rid,
+                last_updated_ms: now,
+                pending_requests: 1,
+                kv_cache_usage: Some(0.98),
+                ..Default::default()
+            });
+        }
+        assert!(matches!(
+            router.select_late_decode("dsv41", 16_384, Some(0)),
+            Err(RouteError::Overloaded)
+        ));
     }
 }

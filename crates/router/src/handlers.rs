@@ -5,10 +5,12 @@ use axum::{
     extract::State,
     http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode},
     response::{IntoResponse, Response},
+    Json,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::header::HeaderMap as ReqwestHeaderMap;
+use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::ReceiverStream;
 
 use common::{ExecutionContext, UpstreamRequest, UpstreamResponse};
@@ -17,6 +19,80 @@ use crate::state::AppState;
 
 pub async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "ok")
+}
+
+/// Request payload for late-binding Decode replica selection (`POST /internal/pd/select-decode`).
+#[derive(Debug, Deserialize)]
+pub struct LateDecodeSelectRequest {
+    #[serde(default)]
+    pub model_uid: Option<String>,
+    #[serde(default)]
+    pub prompt_tokens: usize,
+    #[serde(default)]
+    pub prefill_replica_id: Option<u32>,
+}
+
+/// Response payload naming the freshest Decode replica selected after Prefill started.
+#[derive(Debug, Serialize)]
+pub struct LateDecodeSelectResponse {
+    pub model_uid: String,
+    pub replica_id: u32,
+    pub node_id: String,
+    pub base_url: Option<String>,
+    pub kv_cache_usage: Option<f64>,
+    pub pending_requests: u64,
+    pub pd_epoch: Option<u64>,
+}
+
+pub async fn internal_pd_select_decode(
+    State(st): State<AppState>,
+    Json(req): Json<LateDecodeSelectRequest>,
+) -> Response {
+    let model_uid = req
+        .model_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(st.model_uid.as_str())
+        .to_string();
+
+    match st
+        .router
+        .select_late_decode(&model_uid, req.prompt_tokens, req.prefill_replica_id)
+    {
+        Ok((ep, kv_cache_usage, pending_requests)) => {
+            let pd_epoch = st.router.pd_roles_for(&model_uid).map(|t| t.epoch);
+            (
+                StatusCode::OK,
+                Json(LateDecodeSelectResponse {
+                    model_uid,
+                    replica_id: ep.replica_id,
+                    node_id: ep.node_id,
+                    base_url: ep.base_url,
+                    kv_cache_usage,
+                    pending_requests,
+                    pd_epoch,
+                }),
+            )
+                .into_response()
+        }
+        Err(crate::RouteError::Overloaded) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "all decode replicas overloaded",
+                "model_uid": model_uid,
+            })),
+        )
+            .into_response(),
+        Err(crate::RouteError::NoEndpoint) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "no ready decode replica available",
+                "model_uid": model_uid,
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub fn build_execution_context(headers: &HeaderMap) -> ExecutionContext {
