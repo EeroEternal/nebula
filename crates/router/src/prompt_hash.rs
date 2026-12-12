@@ -229,21 +229,25 @@ fn py_str_method(
 
 /// Built-in fallback template for `--tokenizer-mode deepseek_v41` when a repackaged
 /// model directory omits `chat_template` in `tokenizer_config.json`.
+///
+/// Matches the canonical `DeepSeek-V4.1/encoding/encoding.py` and `zstep` `zs-tokenizer`
+/// wire format (`<｜System｜>`, `<｜User｜>`, `<｜Assistant｜></think>...<｜end▁of▁sentence｜>`),
+/// ensuring byte-for-byte prefix hash parity across single-turn and multi-turn Agent traces.
 const DEEPSEEK_V41_FALLBACK_TEMPLATE: &str = r#"{{- bos_token if bos_token is defined else '<｜begin▁of▁sentence｜>' -}}
 {%- for message in messages -%}
-{%- if message['role'] == 'system' and loop.first -%}
-{{- message['content'] -}}
+{%- if message['role'] == 'system' -%}
+{{- '<｜System｜>' + message['content'] -}}
 {%- elif message['role'] == 'user' -%}
 {{- '<｜User｜>' + message['content'] -}}
 {%- elif message['role'] == 'assistant' -%}
-{{- '<｜Assistant｜>' + message['content'] + (eos_token if eos_token is defined else '<｜end▁of▁sentence｜>') -}}
+{{- '<｜Assistant｜></think>' + message['content'] + (eos_token if eos_token is defined else '<｜end▁of▁sentence｜>') -}}
 {%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}
-{%- if thinking is defined and not thinking -%}
-{{- '<｜Assistant｜></think>' -}}
+{%- if (thinking is defined and thinking) or (enable_thinking is defined and enable_thinking) -%}
+{{- '<｜Assistant｜><think>' -}}
 {%- else -%}
-{{- '<｜Assistant｜><think>\n' -}}
+{{- '<｜Assistant｜></think>' -}}
 {%- endif -%}
 {%- endif -%}"#;
 
@@ -460,8 +464,11 @@ impl PromptHasher {
             Some("<|im_end|>"),
             Some("<|im_start|>"),
             Some("<｜end▁of▁sentence｜>"),
+            Some("<｜System｜>"),
             Some("<｜User｜>"),
             Some("<｜Assistant｜>"),
+            Some("<think>"),
+            Some("</think>"),
         ];
         let decoder_added = tk.get_added_tokens_decoder();
         for cand in candidates.into_iter().flatten() {
@@ -911,12 +918,36 @@ mod tests {
         )
         .expect("compile deepseek_v41 template");
 
-        // Default thinking=true -> opens `<think>\n`
+        // Default chat mode (`thinking` omitted) matches `DeepSeek-V4.1/encoding/encoding.py`
+        // and `zstep` `zs-tokenizer`: `<｜System｜>` + multi-turn `<｜Assistant｜></think>...<｜end▁of▁sentence｜>`.
+        let body_multi = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "U1"},
+                {"role": "assistant", "content": "A1"},
+                {"role": "user", "content": "U2"}
+            ]
+        });
+        let ctx_multi = build_chat_render_context(&cached, &body_multi).unwrap();
+        let out_multi = cached
+            .env
+            .get_template("chat")
+            .unwrap()
+            .render(ctx_multi)
+            .unwrap();
+        assert_eq!(
+            out_multi,
+            "<｜begin▁of▁sentence｜><｜System｜>SYS<｜User｜>U1<｜Assistant｜></think>A1<｜end▁of▁sentence｜><｜User｜>U2<｜Assistant｜></think>"
+        );
+
+        // Explicit `chat_template_kwargs: {"thinking": true}` opens `<think>`, while
+        // `{"thinking": false}` closes `</think>` — preserving exact `<｜System｜>` prefix parity.
         let body_think = serde_json::json!({
             "messages": [
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": "13*17?"}
-            ]
+            ],
+            "chat_template_kwargs": {"thinking": true}
         });
         let ctx_think = build_chat_render_context(&cached, &body_think).unwrap();
         let out_think = cached
@@ -927,11 +958,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             out_think,
-            "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>13*17?<｜Assistant｜><think>\n"
+            "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜User｜>13*17?<｜Assistant｜><think>"
         );
 
-        // Per-request `chat_template_kwargs: {"thinking": false}` -> closes `</think>`,
-        // while preserving the exact `<｜begin▁of▁sentence｜>` token-0 alignment on the prefix.
         let body_no_think = serde_json::json!({
             "messages": [
                 {"role": "system", "content": "You are a helpful assistant."},
@@ -948,7 +977,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             out_no_think,
-            "<｜begin▁of▁sentence｜>You are a helpful assistant.<｜User｜>13*17?<｜Assistant｜></think>"
+            "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜User｜>13*17?<｜Assistant｜></think>"
         );
 
         // AddedToken object extraction (`{"content": "..."}`) matches string form.
