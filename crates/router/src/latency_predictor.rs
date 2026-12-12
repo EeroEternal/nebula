@@ -59,11 +59,74 @@ struct Sample {
     tpot_ms: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RooflinePrefillSample {
+    /// Total uncached prefill tokens executed in the step ($\sum t_{\text{uc}}$).
+    pub sum_t_uc: f64,
+    /// Attention quadratic work term $\sum (t_{\text{uc}} t_c + t_{\text{uc}}(t_{\text{uc}}+1)/2)$.
+    pub sum_quad: f64,
+    /// Restored/L2-fetched tokens in the step ($\sum t_{\text{rst}}$).
+    pub sum_t_rst: f64,
+    /// Measured GPU step latency in milliseconds.
+    pub step_ms: f64,
+}
+
+impl RooflinePrefillSample {
+    pub fn from_single_seq(t_uc: f64, t_c: f64, t_rst: f64, step_ms: f64) -> Self {
+        let quad = t_uc * t_c + 0.5 * t_uc * (t_uc + 1.0);
+        Self {
+            sum_t_uc: t_uc,
+            sum_quad: quad,
+            sum_t_rst: t_rst,
+            step_ms,
+        }
+    }
+
+    fn feature_vec(&self) -> [f64; 4] {
+        [
+            1.0,
+            self.sum_t_uc.max(0.0) / 1_000.0,
+            self.sum_quad.max(0.0) / 1_000_000.0,
+            self.sum_t_rst.max(0.0) / 1_000.0,
+        ]
+    }
+}
+
+/// MoE + speculative decode step observation for physics-based Roofline NNLS:
+/// $T_D^{\text{iter}}(B) = d_0 + d_1 [1 - (1 - k/E)^{t_{\text{fwd}} B}] + d_2 B$.
+#[derive(Debug, Clone, Copy)]
+pub struct RooflineDecodeSample {
+    pub batch_size: f64,
+    /// Active experts per token divided by total routed experts (`k / E`, e.g. `8/256`).
+    pub expert_activation_ratio: f64,
+    /// Forward tokens per sequence per step (`1.0` standard decode, `1 + K` speculative verify).
+    pub tokens_per_seq: f64,
+    pub step_ms: f64,
+}
+
+impl RooflineDecodeSample {
+    fn feature_vec(&self) -> [f64; 3] {
+        let b = self.batch_size.max(0.0);
+        let p = self.expert_activation_ratio.clamp(0.0, 1.0);
+        let t_fwd = self.tokens_per_seq.max(1.0);
+        let moe_occ = if p <= 0.0 || b <= 0.0 {
+            0.0
+        } else {
+            1.0 - (1.0 - p).powf(t_fwd * b)
+        };
+        [1.0, moe_occ, b]
+    }
+}
+
 #[derive(Default)]
 struct ModelPredictorState {
     buckets: HashMap<(u8, u8), VecDeque<Sample>>,
     ttft_weights: Option<[f64; 5]>,
     tpot_weights: Option<[f64; 4]>,
+    roofline_prefill_samples: VecDeque<RooflinePrefillSample>,
+    roofline_decode_samples: VecDeque<RooflineDecodeSample>,
+    roofline_prefill_weights: Option<[f64; 4]>,
+    roofline_decode_weights: Option<[f64; 3]>,
     samples_since_retrain: usize,
     total_samples: usize,
 }
@@ -201,6 +264,153 @@ impl OnlineLatencyPredictor {
             .get(model_uid)
             .map(|s| s.buckets.len())
             .unwrap_or(0)
+    }
+
+    /// Record a physics-based Prefill step observation and refit non-negative Roofline NNLS
+    /// coefficients (`c0, c1, c2, c3 >= 0`).
+    pub fn record_roofline_prefill_step(&self, model_uid: &str, sample: RooflinePrefillSample) {
+        if !self.is_enabled() || !sample.step_ms.is_finite() || sample.step_ms < 0.0 {
+            return;
+        }
+        let mut map = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let st = map.entry(model_uid.to_string()).or_default();
+        if st.roofline_prefill_samples.len() >= DEFAULT_BUCKET_CAP * 4 {
+            st.roofline_prefill_samples.pop_front();
+        }
+        st.roofline_prefill_samples.push_back(sample);
+        if st.roofline_prefill_samples.len() >= self.min_samples {
+            let rows: Vec<([f64; 4], f64)> = st
+                .roofline_prefill_samples
+                .iter()
+                .map(|s| (s.feature_vec(), s.step_ms))
+                .collect();
+            st.roofline_prefill_weights = fit_nnls::<4>(&rows, 1e-4, 200);
+        }
+    }
+
+    /// Record a physics-based MoE Decode step observation and refit non-negative Roofline NNLS
+    /// coefficients (`d0, d1, d2 >= 0`).
+    pub fn record_roofline_decode_step(&self, model_uid: &str, sample: RooflineDecodeSample) {
+        if !self.is_enabled() || !sample.step_ms.is_finite() || sample.step_ms < 0.0 {
+            return;
+        }
+        let mut map = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let st = map.entry(model_uid.to_string()).or_default();
+        if st.roofline_decode_samples.len() >= DEFAULT_BUCKET_CAP * 4 {
+            st.roofline_decode_samples.pop_front();
+        }
+        st.roofline_decode_samples.push_back(sample);
+        if st.roofline_decode_samples.len() >= self.min_samples {
+            let rows: Vec<([f64; 3], f64)> = st
+                .roofline_decode_samples
+                .iter()
+                .map(|s| (s.feature_vec(), s.step_ms))
+                .collect();
+            st.roofline_decode_weights = fit_nnls::<3>(&rows, 1e-4, 200);
+        }
+    }
+
+    pub fn predict_roofline_prefill_ms(
+        &self,
+        model_uid: &str,
+        sample: &RooflinePrefillSample,
+    ) -> Option<f64> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let map = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let w = map.get(model_uid)?.roofline_prefill_weights?;
+        let x = sample.feature_vec();
+        let pred: f64 = w.iter().zip(x.iter()).map(|(wi, xi)| wi * xi).sum();
+        pred.is_finite().then(|| pred.max(0.0))
+    }
+
+    pub fn predict_roofline_decode_ms(
+        &self,
+        model_uid: &str,
+        sample: &RooflineDecodeSample,
+    ) -> Option<f64> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let map = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let w = map.get(model_uid)?.roofline_decode_weights?;
+        let x = sample.feature_vec();
+        let pred: f64 = w.iter().zip(x.iter()).map(|(wi, xi)| wi * xi).sum();
+        pred.is_finite().then(|| pred.max(0.0))
+    }
+
+    pub fn roofline_prefill_weights(&self, model_uid: &str) -> Option<[f64; 4]> {
+        self.models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_uid)?
+            .roofline_prefill_weights
+    }
+
+    pub fn roofline_decode_weights(&self, model_uid: &str) -> Option<[f64; 3]> {
+        self.models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(model_uid)?
+            .roofline_decode_weights
+    }
+}
+
+/// Non-Negative Least Squares (`min_{w >= 0} ||X w - y||^2 + lambda ||w||^2`) via
+/// cyclic projected Gauss-Seidel coordinate descent. Always returns strictly non-negative,
+/// finite physical Roofline coefficients (`w[i] >= 0.0`).
+#[allow(clippy::needless_range_loop)]
+fn fit_nnls<const D: usize>(
+    rows: &[([f64; D], f64)],
+    lambda: f64,
+    max_iters: usize,
+) -> Option<[f64; D]> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut g = [[0.0_f64; D]; D];
+    let mut b = [0.0_f64; D];
+    for (x, y) in rows {
+        for i in 0..D {
+            b[i] += x[i] * y;
+            for j in 0..D {
+                g[i][j] += x[i] * x[j];
+            }
+        }
+    }
+    for i in 0..D {
+        g[i][i] += if i == 0 { 1e-8 } else { lambda };
+    }
+    let mut w = [0.0_f64; D];
+    for _ in 0..max_iters {
+        let mut max_delta = 0.0_f64;
+        for i in 0..D {
+            let diag = g[i][i];
+            if diag <= 1e-12 {
+                continue;
+            }
+            let mut dot = 0.0_f64;
+            for j in 0..D {
+                if j != i {
+                    dot += g[i][j] * w[j];
+                }
+            }
+            let updated = ((b[i] - dot) / diag).max(0.0);
+            let delta = (updated - w[i]).abs();
+            if delta > max_delta {
+                max_delta = delta;
+            }
+            w[i] = updated;
+        }
+        if max_delta < 1e-9 {
+            break;
+        }
+    }
+    if w.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        Some(w)
+    } else {
+        None
     }
 }
 
@@ -357,5 +567,75 @@ mod tests {
             );
         }
         assert_eq!(pred.bucket_count("m1"), 2);
+    }
+
+    #[test]
+    fn roofline_nnls_fits_prefill_and_moe_decode_within_five_percent_and_non_negative() {
+        let pred = OnlineLatencyPredictor::new(true);
+        // True Prefill Roofline: T_P = 3.5 + 12.0*(t_uc/1e3) + 0.45*(quad/1e6) + 1.8*(t_rst/1e3)
+        for i in 0..24 {
+            let t_uc = 512.0 + (i as f64) * 256.0;
+            let t_c = ((i % 6) as f64) * 2048.0;
+            let t_rst = ((i % 4) as f64) * 512.0;
+            let quad = t_uc * t_c + 0.5 * t_uc * (t_uc + 1.0);
+            let true_ms = 3.5 + 12.0 * (t_uc / 1_000.0) + 0.45 * (quad / 1_000_000.0) + 1.8 * (t_rst / 1_000.0);
+            pred.record_roofline_prefill_step(
+                "dsv41",
+                RooflinePrefillSample {
+                    sum_t_uc: t_uc,
+                    sum_quad: quad,
+                    sum_t_rst: t_rst,
+                    step_ms: true_ms,
+                },
+            );
+        }
+        let pw = pred.roofline_prefill_weights("dsv41").expect("prefill nnls");
+        assert!(pw.iter().all(|&c| c >= 0.0), "all weights must be >= 0: {pw:?}");
+        let probe_p = RooflinePrefillSample::from_single_seq(4096.0, 8192.0, 1024.0, 0.0);
+        let expected_p = 3.5
+            + 12.0 * (probe_p.sum_t_uc / 1_000.0)
+            + 0.45 * (probe_p.sum_quad / 1_000_000.0)
+            + 1.8 * (probe_p.sum_t_rst / 1_000.0);
+        let got_p = pred
+            .predict_roofline_prefill_ms("dsv41", &probe_p)
+            .expect("pred p");
+        let rel_err_p = (got_p - expected_p).abs() / expected_p;
+        assert!(
+            rel_err_p < 0.05,
+            "prefill roofline rel_err={rel_err_p:.4} (got={got_p:.3}, expected={expected_p:.3})"
+        );
+
+        // True MoE Decode Roofline: T_D(B) = 1.2 + 8.5 * [1 - (1 - 8/256)^(4*B)] + 0.18 * B
+        for i in 1..=20 {
+            let b = (i * 2) as f64;
+            let occ = 1.0 - (1.0 - 8.0 / 256.0_f64).powf(4.0 * b);
+            let true_ms = 1.2 + 8.5 * occ + 0.18 * b;
+            pred.record_roofline_decode_step(
+                "dsv41",
+                RooflineDecodeSample {
+                    batch_size: b,
+                    expert_activation_ratio: 8.0 / 256.0,
+                    tokens_per_seq: 4.0,
+                    step_ms: true_ms,
+                },
+            );
+        }
+        let dw = pred.roofline_decode_weights("dsv41").expect("decode nnls");
+        assert!(dw.iter().all(|&d| d >= 0.0), "all decode weights >= 0: {dw:?}");
+        let probe_d = RooflineDecodeSample {
+            batch_size: 16.0,
+            expert_activation_ratio: 8.0 / 256.0,
+            tokens_per_seq: 4.0,
+            step_ms: 0.0,
+        };
+        let expected_d = 1.2 + 8.5 * (1.0 - (1.0 - 8.0 / 256.0_f64).powf(64.0)) + 0.18 * 16.0;
+        let got_d = pred
+            .predict_roofline_decode_ms("dsv41", &probe_d)
+            .expect("pred d");
+        let rel_err_d = (got_d - expected_d).abs() / expected_d;
+        assert!(
+            rel_err_d < 0.05,
+            "decode roofline rel_err={rel_err_d:.4} (got={got_d:.3}, expected={expected_d:.3})"
+        );
     }
 }

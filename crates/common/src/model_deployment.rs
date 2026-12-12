@@ -33,6 +33,93 @@ pub enum DeploymentTopology {
     PdSplit,
 }
 
+/// Unified Shared Host DRAM L2 pool specification (`Phase 2`, `EvolvingInfra` style).
+///
+/// Allows deployments to declare a cluster-wide shared L2 segment pool (backed by Nebula's
+/// native `crates/kv` or Mooncake GPUDirect RDMA) with explicit high-watermark eviction and
+/// soft-pin TTL defaults. Uses exact integer percentages so `PlacementAssignment` retains `Eq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SharedL2PoolSpec {
+    /// Backend identifier (e.g. `"nebula_kv"` or `"mooncake_rdma"`).
+    #[serde(default = "default_shared_l2_backend")]
+    pub backend: String,
+    /// Per-node shared L2 host DRAM segment size in GiB.
+    #[serde(default = "default_shared_l2_segment_gb")]
+    pub segment_gb_per_node: u32,
+    /// Optional head-node segment size in GiB (`0` = same as `segment_gb_per_node`).
+    #[serde(default)]
+    pub head_segment_gb: u32,
+    /// Allocation strategy across pool segments (default `"free_ratio_first"`).
+    #[serde(default = "default_shared_l2_alloc_strategy")]
+    pub allocation_strategy: String,
+    /// Eviction trigger watermark percentage in `1..=99` (default `85` = 0.85).
+    #[serde(default = "default_shared_l2_evict_watermark_pct")]
+    pub eviction_high_watermark_pct: u8,
+    /// Fraction of segment reclaimed per eviction pass in `1..=50` (default `5` = 0.05).
+    #[serde(default = "default_shared_l2_evict_ratio_pct")]
+    pub eviction_ratio_pct: u8,
+    /// Client liveness TTL in seconds (default `600`).
+    #[serde(default = "default_shared_l2_client_ttl_secs")]
+    pub client_ttl_secs: u64,
+    /// Active branch lease TTL in milliseconds (default `60_000`).
+    #[serde(default = "default_shared_l2_lease_ttl_ms")]
+    pub lease_ttl_ms: u64,
+    /// Shared-root soft-pin TTL in milliseconds (default `3_600_000`).
+    #[serde(default = "default_shared_l2_soft_pin_ttl_ms")]
+    pub soft_pin_ttl_ms: u64,
+}
+
+impl SharedL2PoolSpec {
+    pub fn eviction_high_watermark(&self) -> f64 {
+        (self.eviction_high_watermark_pct.clamp(1, 99) as f64) / 100.0
+    }
+
+    pub fn eviction_ratio(&self) -> f64 {
+        (self.eviction_ratio_pct.clamp(1, 50) as f64) / 100.0
+    }
+}
+
+impl Default for SharedL2PoolSpec {
+    fn default() -> Self {
+        Self {
+            backend: default_shared_l2_backend(),
+            segment_gb_per_node: default_shared_l2_segment_gb(),
+            head_segment_gb: 0,
+            allocation_strategy: default_shared_l2_alloc_strategy(),
+            eviction_high_watermark_pct: default_shared_l2_evict_watermark_pct(),
+            eviction_ratio_pct: default_shared_l2_evict_ratio_pct(),
+            client_ttl_secs: default_shared_l2_client_ttl_secs(),
+            lease_ttl_ms: default_shared_l2_lease_ttl_ms(),
+            soft_pin_ttl_ms: default_shared_l2_soft_pin_ttl_ms(),
+        }
+    }
+}
+
+fn default_shared_l2_backend() -> String {
+    "nebula_kv".to_string()
+}
+fn default_shared_l2_segment_gb() -> u32 {
+    64
+}
+fn default_shared_l2_alloc_strategy() -> String {
+    "free_ratio_first".to_string()
+}
+fn default_shared_l2_evict_watermark_pct() -> u8 {
+    85
+}
+fn default_shared_l2_evict_ratio_pct() -> u8 {
+    5
+}
+fn default_shared_l2_client_ttl_secs() -> u64 {
+    600
+}
+fn default_shared_l2_lease_ttl_ms() -> u64 {
+    60_000
+}
+fn default_shared_l2_soft_pin_ttl_ms() -> u64 {
+    3_600_000
+}
+
 /// Shared-KV orchestration params for replicated prefix sharing (e.g. multi-replica
 /// `zstep`/`vllm`/`sglang`) and `pd_split` topologies, backed by Nebula's native
 /// Rust KV Cache Manager (`crates/kv`, `nebula serve kv`).
@@ -69,6 +156,10 @@ pub struct KvSharingSpec {
     /// Host DRAM reserved for Tool-Pause pinned prefixes, inside the declared L1 tier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_budget_gb: Option<u32>,
+
+    /// Optional cluster-wide Unified Shared Host DRAM L2 pool specification (Phase 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_l2: Option<SharedL2PoolSpec>,
 }
 
 /// Default `pin_timeout_sec` for Nebula KV pin leases.
@@ -1151,6 +1242,7 @@ mod tests {
             local_disk_size_gb: Some(512),
             pin_timeout_sec: None,
             pin_budget_gb: None,
+            shared_l2: None,
         };
         let env = kv_sharing_env(ReplicaRole::Decode, &kv);
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
@@ -1242,6 +1334,7 @@ mod tests {
             local_disk_size_gb: Some(64),
             pin_timeout_sec: None,
             pin_budget_gb: None,
+            shared_l2: None,
         });
         assert!(validate_pd_split(&ok, Some("vllm")).is_ok());
 
@@ -1254,6 +1347,7 @@ mod tests {
             local_disk_size_gb: Some(128),
             pin_timeout_sec: None,
             pin_budget_gb: None,
+            shared_l2: None,
         });
         assert!(validate_pd_split(&nvme_only, Some("vllm")).is_ok());
         let env = kv_sharing_env(ReplicaRole::Prefill, nvme_only.kv_sharing.as_ref().unwrap());

@@ -42,6 +42,10 @@ pub struct TieredPrefixMatch {
     pub best_l2: Option<(u32, usize)>,
     /// Deepest prefix depth (blocks) available across GPU L1 + Host DRAM L2 on any single replica.
     pub max_total_blocks: usize,
+    /// Per-replica matched GPU L1 prefix depths (blocks).
+    pub gpu_matches: std::collections::HashMap<u32, usize>,
+    /// Per-replica matched Host DRAM / Shared L2 prefix depths (blocks).
+    pub l2_matches: std::collections::HashMap<u32, usize>,
 }
 
 #[inline]
@@ -895,16 +899,22 @@ impl PrefixIndex {
         }
 
         let best_gpu = gpu_depth
-            .into_iter()
+            .iter()
+            .map(|(&r, &d)| (r, d))
             .max_by(|(ra, da), (rb, db)| da.cmp(db).then_with(|| rb.cmp(ra)));
         let best_l2 = l2_depth
-            .into_iter()
+            .iter()
+            .map(|(&r, &d)| (r, d))
             .max_by(|(ra, da), (rb, db)| da.cmp(db).then_with(|| rb.cmp(ra)));
         let max_total_blocks = total_depth.into_values().max().unwrap_or(0);
+        let gpu_matches: std::collections::HashMap<u32, usize> = gpu_depth.into_iter().collect();
+        let l2_matches: std::collections::HashMap<u32, usize> = l2_depth.into_iter().collect();
         TieredPrefixMatch {
             best_gpu,
             best_l2,
             max_total_blocks,
+            gpu_matches,
+            l2_matches,
         }
     }
 

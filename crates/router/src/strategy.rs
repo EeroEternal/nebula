@@ -182,6 +182,10 @@ pub fn select_bounded_rendezvous(
 pub struct SelectionCtx<'a> {
     pub prefix_owner: Option<u32>,
     pub prefix_matches: Option<&'a std::collections::HashMap<u32, usize>>,
+    /// Per-replica Host DRAM / Shared L2 matched prefix block counts (`medium = "L2"`).
+    pub l2_matches: Option<&'a std::collections::HashMap<u32, usize>>,
+    /// Total tokenized prompt length in tokens (`0` when unknown).
+    pub prompt_tokens: usize,
     pub block_size: usize,
     /// Optional 64-bit seed derived from the shared prefix root block (or session/hint)
     /// to pack cold bursts and reconverge fragmented multi-owners onto `max_owners` nodes.
@@ -200,6 +204,8 @@ impl SelectionCtx<'_> {
         Self {
             prefix_owner: None,
             prefix_matches: None,
+            l2_matches: None,
+            prompt_tokens: 0,
             block_size: 16,
             prefix_key_seed: None,
             active_preemptions: None,
@@ -650,6 +656,124 @@ impl RoutingStrategy for PrefixAffinity {
     }
 }
 
+// ---------------------------------------------------------------------------
+// PredictedTtft (Phase 2) — EvolvingInfra tiered L1/L2 predicted-TTFT router:
+//   cost(P) = backlog(P) + uncached(P)
+//           + R * max(0, tau_fetch(fetched_P) - backlog(P) / R)
+//           + lambda * fetched(P)
+// Balances HBM L1 hits, Host/Shared L2 fetch latency (overlapping with backlog),
+// and dynamic copy_price (capped at 32.0) to eliminate hot-replica TTFT spikes.
+// ---------------------------------------------------------------------------
+
+const DEFAULT_PREFILL_RATE_TOK_S: f64 = 16_000.0;
+const DEFAULT_L2_FETCH_RATE_TOK_S: f64 = 120_000.0;
+const DEFAULT_TOKENS_PER_WAITING_REQ: f64 = 2_048.0;
+const DEFAULT_TOKENS_PER_RUNNING_REQ: f64 = 512.0;
+const MAX_AUTO_COPY_PRICE: f64 = 32.0;
+
+pub struct PredictedTtft;
+
+impl RoutingStrategy for PredictedTtft {
+    fn select(&self, ctx: &SelectionCtx<'_>, candidates: &[Candidate]) -> Option<Selection> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let block_tokens = ctx.tokens_per_block();
+        let max_gpu_toks = ctx
+            .prefix_matches
+            .and_then(|m| m.values().copied().max())
+            .unwrap_or(0) as f64
+            * block_tokens;
+        let max_l2_toks = ctx
+            .l2_matches
+            .and_then(|m| m.values().copied().max())
+            .unwrap_or(0) as f64
+            * block_tokens;
+        let prompt_tokens = (ctx.prompt_tokens as f64)
+            .max(max_gpu_toks + max_l2_toks)
+            .max(block_tokens);
+
+        let any_signal = max_gpu_toks > 0.0 || max_l2_toks > 0.0;
+        let total_pending: f64 = candidates
+            .iter()
+            .map(|c| c.stats.map(|s| s.pending_requests).unwrap_or(0) as f64)
+            .sum();
+        let avg_pending = total_pending / (candidates.len() as f64).max(1.0);
+        // Adaptive copy_price (`lambda`): low under idle cluster to favor L2 locality,
+        // rises with queue congestion (capped at 32.0) to shed load onto cooler replicas.
+        let copy_price = (0.05 + 0.25 * avg_pending).min(MAX_AUTO_COPY_PRICE);
+
+        let mut best_idx = 0usize;
+        let mut best_cost = f64::INFINITY;
+
+        for (i, c) in candidates.iter().enumerate() {
+            let rid = c.endpoint.replica_id;
+            let gpu_toks = ctx
+                .prefix_matches
+                .and_then(|m| m.get(&rid).copied())
+                .unwrap_or(0) as f64
+                * block_tokens;
+            let raw_l2_toks = ctx
+                .l2_matches
+                .and_then(|m| m.get(&rid).copied())
+                .unwrap_or(0) as f64
+                * block_tokens;
+            let fetched_l2_toks = raw_l2_toks.min((prompt_tokens - gpu_toks).max(0.0));
+            let uncached_toks = (prompt_tokens - gpu_toks - fetched_l2_toks).max(0.0);
+
+            let pending = c.stats.map(|s| s.pending_requests).unwrap_or(0) as f64
+                + ctx.cold_start_penalty_for(rid);
+            let waiting = c
+                .stats
+                .and_then(|s| s.waiting_requests)
+                .map(|w| w as f64)
+                .unwrap_or(pending);
+            let running = c
+                .stats
+                .and_then(|s| s.running_requests)
+                .map(|r| r as f64)
+                .unwrap_or((pending - waiting).max(0.0));
+
+            let backlog_toks =
+                waiting * DEFAULT_TOKENS_PER_WAITING_REQ + running * DEFAULT_TOKENS_PER_RUNNING_REQ;
+            let tau_fetch_s = fetched_l2_toks / DEFAULT_L2_FETCH_RATE_TOK_S;
+            let backlog_s = backlog_toks / DEFAULT_PREFILL_RATE_TOK_S;
+            let exposed_fetch_toks =
+                DEFAULT_PREFILL_RATE_TOK_S * (tau_fetch_s - backlog_s).max(0.0);
+            let kv_usage = c.stats.and_then(|s| s.kv_cache_usage).unwrap_or(0.0);
+            let preempt_pen = if ctx.active_preemptions.is_some_and(|s| s.contains(&rid)) {
+                DEFAULT_TOKENS_PER_WAITING_REQ * 2.0
+            } else {
+                0.0
+            };
+
+            let cost = backlog_toks
+                + uncached_toks
+                + exposed_fetch_toks
+                + copy_price * fetched_l2_toks
+                + kv_usage * 512.0
+                + preempt_pen;
+
+            if cost < best_cost - 1e-6
+                || ((cost - best_cost).abs() <= 1e-6
+                    && candidate_is_lighter(ctx, c, &candidates[best_idx]))
+            {
+                best_cost = cost;
+                best_idx = i;
+            }
+        }
+
+        Some(Selection {
+            index: best_idx,
+            fallback_reason: (!any_signal).then_some("no_signal"),
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        "predicted_ttft"
+    }
+}
+
 /// Parse a strategy name string into a boxed strategy.
 pub fn parse_strategy(name: &str) -> Result<Box<dyn RoutingStrategy>, String> {
     match name {
@@ -658,8 +782,9 @@ pub fn parse_strategy(name: &str) -> Result<Box<dyn RoutingStrategy>, String> {
         "least_kv_cache" => Ok(Box::new(LeastKvCache)),
         "prefix_cache_aware" => Ok(Box::new(PrefixCacheAware)),
         "prefix_affinity" => Ok(Box::new(PrefixAffinity)),
+        "predicted_ttft" => Ok(Box::new(PredictedTtft)),
         other => Err(format!(
-            "unknown routing strategy '{}', available: least_pending, power_of_two, p2c, least_kv_cache, prefix_cache_aware, prefix_affinity",
+            "unknown routing strategy '{}', available: least_pending, power_of_two, p2c, least_kv_cache, prefix_cache_aware, prefix_affinity, predicted_ttft",
             other
         )),
     }
@@ -1237,6 +1362,93 @@ mod tests {
         assert!(
             seen.len() >= 4,
             "cold_fallback_p2c should distribute unmatched requests, only hit {seen:?}"
+        );
+    }
+
+    #[test]
+    fn predicted_ttft_balances_gpu_l2_locality_and_hot_replica_backlog() {
+        let strat = parse_strategy("predicted_ttft").expect("parse predicted_ttft");
+        assert_eq!(strat.name(), "predicted_ttft");
+
+        let eps = [make_ep("m1", 0), make_ep("m1", 1), make_ep("m1", 2)];
+        // Case 1: Idle cluster — GPU hit on r0 beats L2 hit on r1 beats cold r2.
+        let idle = [
+            EndpointStats {
+                pending_requests: 0,
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 0,
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 0,
+                ..Default::default()
+            },
+        ];
+        let cands_idle: Vec<Candidate> = (0..3)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&idle[i]),
+            })
+            .collect();
+        let mut gpu = std::collections::HashMap::new();
+        gpu.insert(0u32, 32usize); // 32 * 128 = 4096 GPU tokens
+        let mut l2 = std::collections::HashMap::new();
+        l2.insert(1u32, 32usize); // 32 * 128 = 4096 L2 tokens
+        let sel1 = strat
+            .select(
+                &SelectionCtx {
+                    prefix_matches: Some(&gpu),
+                    l2_matches: Some(&l2),
+                    prompt_tokens: 4096,
+                    block_size: 128,
+                    ..SelectionCtx::none()
+                },
+                &cands_idle,
+            )
+            .expect("sel1");
+        assert_eq!(sel1.index, 0, "idle GPU L1 hit must win over L2 and cold");
+
+        // Case 2: r0 (GPU) is heavily congested (8 waiting), r1 (L2) is idle -> r1 beats both r0 & cold r2!
+        let congested = [
+            EndpointStats {
+                pending_requests: 8,
+                waiting_requests: Some(8),
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 0,
+                waiting_requests: Some(0),
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 0,
+                waiting_requests: Some(0),
+                ..Default::default()
+            },
+        ];
+        let cands_cong: Vec<Candidate> = (0..3)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&congested[i]),
+            })
+            .collect();
+        let sel2 = strat
+            .select(
+                &SelectionCtx {
+                    prefix_matches: Some(&gpu),
+                    l2_matches: Some(&l2),
+                    prompt_tokens: 4096,
+                    block_size: 128,
+                    ..SelectionCtx::none()
+                },
+                &cands_cong,
+            )
+            .expect("sel2");
+        assert_eq!(
+            sel2.index, 1,
+            "idle L2 replica must win when GPU owner is heavily congested"
         );
     }
 }

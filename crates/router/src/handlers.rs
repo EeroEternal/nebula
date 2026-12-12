@@ -156,18 +156,52 @@ pub async fn proxy_chat_completions(
         }
     }
 
-    // P1c: hash the prompt's prefix blocks so the prefix_affinity strategy
-    // can route to the replica that already holds the KV. No-op unless the
-    // strategy is active; chat bodies are not hashed (template gap — falls
-    // back visibly via the strategy fallback counters).
+    let agent_session_id = headers
+        .get(common::HEADER_AGENT_SESSION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| ctx.session_id.clone());
+    let agent_branch_id = headers
+        .get(common::HEADER_AGENT_BRANCH_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let agent_branch_finish = headers
+        .get(common::HEADER_AGENT_BRANCH_FINISH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false);
+
+    let agent_branch_active = agent_session_id.is_some()
+        && (agent_branch_id.is_some()
+            || agent_branch_finish
+            || headers.contains_key(common::HEADER_AGENT_SESSION_ID));
+    let force_prefix_hash = agent_branch_active && st.router.agent_retention_sync_enabled();
+    let forwarded_authorization = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    // P1c / Phase 2: hash the prompt's prefix blocks when the active strategy consumes
+    // prefix hashes (`prefix_affinity`, `predicted_ttft`, `prefix_cache_aware`), when the
+    // model uses `pd_split` role pools, or when Agent branch retention headers are present.
     let (mut prefix_hashes_owned, pd_warm) = match body_bytes.as_deref() {
         Some(b) => {
             st.router
-                .body_route_hints(
+                .body_route_hints_with_agent(
                     &model_uid,
                     b,
                     ctx.tenant_id.as_deref(),
                     ctx.session_id.as_deref(),
+                    force_prefix_hash,
                 )
                 .await
         }
@@ -211,11 +245,6 @@ pub async fn proxy_chat_completions(
             ),
             (None, None) => st.router.route(&ctx, &model_uid, prefix_hashes, pd_warm),
         };
-        if attempt + 1 >= max_attempts {
-            // Release prefix hash buffer before awaiting long upstream/SSE streaming.
-            prefix_hashes_owned = None;
-        }
-
         let ep = match ep {
             Ok(ep) => ep,
             Err(crate::RouteError::Overloaded) => {
@@ -248,12 +277,40 @@ pub async fn proxy_chat_completions(
             }
         };
 
+        // Phase 2: track Agent branch lifecycle (compaction auto-detection + retention sync)
+        // and compute optional L2 pull hint before releasing `prefix_hashes_owned`.
+        let l2_pull_hint = prefix_hashes_owned
+            .as_deref()
+            .and_then(|hs| st.router.l2_pull_hint_tokens(&model_uid, ep.replica_id, hs));
+        if agent_branch_active {
+            if let Some(ref sid) = agent_session_id {
+                st.router.observe_agent_branch_turn(
+                    ctx.tenant_id.as_deref(),
+                    sid,
+                    agent_branch_id.as_deref(),
+                    agent_branch_finish,
+                    base,
+                    prefix_hashes_owned.as_deref().unwrap_or(&[]),
+                    forwarded_authorization.as_deref(),
+                );
+            }
+        }
+        if attempt + 1 >= max_attempts {
+            // Release prefix hash buffer before awaiting long upstream/SSE streaming.
+            prefix_hashes_owned = None;
+        }
+
         let mut req_headers = to_reqwest_headers(&headers);
         common::telemetry::inject_trace_context(&mut req_headers);
         req_headers.insert(
             common::HEADER_INTERNAL_AUTH,
             reqwest::header::HeaderValue::from_static("1"),
         );
+        if let Some(pull_tokens) = l2_pull_hint {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(&pull_tokens.to_string()) {
+                req_headers.insert(common::HEADER_NEBULA_KV_PULL_HINT, val);
+            }
+        }
 
         let url = format!("{base}{uri_path}{uri_query}");
         let mut upstream_request = UpstreamRequest {
