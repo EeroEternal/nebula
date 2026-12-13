@@ -5410,7 +5410,8 @@ mod session_and_prefix_consolidation_tests {
 
     #[test]
     fn replica_inflight_guard_overlays_pending_and_waiting_immediately() {
-        let router = Router::with_strategy(crate::strategy::parse_strategy("predicted_ttft").unwrap());
+        let router =
+            Router::with_strategy(crate::strategy::parse_strategy("predicted_ttft").unwrap());
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -5428,7 +5429,9 @@ mod session_and_prefix_consolidation_tests {
         let g1 = router.acquire_replica_inflight("dsv41", 0);
         let g2 = router.acquire_replica_inflight("dsv41", 0);
         let g3 = router.acquire_replica_inflight("dsv41", 0);
-        let eff = router.get_effective_stats("dsv41", 0).expect("effective stats");
+        let eff = router
+            .get_effective_stats("dsv41", 0)
+            .expect("effective stats");
         assert_eq!(eff.pending_requests, 3);
         assert_eq!(eff.waiting_requests, Some(2));
         assert_eq!(eff.running_requests, Some(1));
