@@ -290,7 +290,7 @@ pub async fn proxy_chat_completions(
     let commit_deadline = std::time::Instant::now() + common::first_byte_total_budget();
     let mut retried_before_first_byte = 0u32;
 
-    let (_selected_ep, status, resp_headers, body) = loop {
+    let (_selected_ep, status, resp_headers, body, _inflight_guard) = loop {
         let prefix_hashes = prefix_hashes_owned.as_deref();
         let ep = match (plan_version, excluded_endpoint.as_ref()) {
             (Some(pv), Some((exclude_model_uid, exclude_replica_id))) => {
@@ -347,6 +347,10 @@ pub async fn proxy_chat_completions(
                     .into_response();
             }
         };
+
+        let inflight_guard = st
+            .router
+            .acquire_replica_inflight(&ep.model_uid, ep.replica_id);
 
         // Phase 2: track Agent branch lifecycle (compaction auto-detection + retention sync)
         // and compute optional L2 pull hint before releasing `prefix_hashes_owned`.
@@ -448,7 +452,13 @@ pub async fn proxy_chat_completions(
                             .retry_success_total
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    break (ep, status, resp_headers, UpstreamBody::Whole(resp));
+                    break (
+                        ep,
+                        status,
+                        resp_headers,
+                        UpstreamBody::Whole(resp),
+                        inflight_guard,
+                    );
                 }
 
                 // SSE: nothing has been sent to the client yet. Wait for the first byte
@@ -487,6 +497,7 @@ pub async fn proxy_chat_completions(
                             UpstreamBody::Streamed {
                                 rest: Box::pin(rest),
                             },
+                            inflight_guard,
                         );
                     }
                     None => {
@@ -609,7 +620,9 @@ pub async fn proxy_chat_completions(
         let model_uid_for_stream = model_uid.clone();
         let status_code = status.as_u16();
         let request_id_for_task = request_id.clone();
+        let stream_inflight_guard = _inflight_guard;
         tokio::spawn(async move {
+            let _stream_inflight_guard = stream_inflight_guard;
             let mut decode_tracker = crate::SseDecodeTracker::default();
             let mut aborted = false;
             let mut tool_pause_marked = false;
