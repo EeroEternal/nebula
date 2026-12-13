@@ -187,6 +187,10 @@ pub struct SelectionCtx<'a> {
     /// True when the model uses a cluster-wide Shared L2 KV pool (e.g. Mooncake RDMA) so any
     /// replica can pull L2 blocks published by peer replicas.
     pub shared_l2_enabled: bool,
+    /// Optional online Roofline-calibrated prefill rate (tokens/sec); falls back to default when None.
+    pub roofline_prefill_rate_tok_s: Option<f64>,
+    /// Optional online Roofline-calibrated local L2 fetch rate (tokens/sec); falls back to default when None.
+    pub roofline_l2_fetch_rate_tok_s: Option<f64>,
     /// Total tokenized prompt length in tokens (`0` when unknown).
     pub prompt_tokens: usize,
     pub block_size: usize,
@@ -209,6 +213,8 @@ impl SelectionCtx<'_> {
             prefix_matches: None,
             l2_matches: None,
             shared_l2_enabled: false,
+            roofline_prefill_rate_tok_s: None,
+            roofline_l2_fetch_rate_tok_s: None,
             prompt_tokens: 0,
             block_size: 16,
             prefix_key_seed: None,
@@ -752,13 +758,20 @@ impl RoutingStrategy for PredictedTtft {
                 .map(|r| r as f64)
                 .unwrap_or((pending - waiting).max(0.0));
 
+            let prefill_rate = ctx
+                .roofline_prefill_rate_tok_s
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(DEFAULT_PREFILL_RATE_TOK_S);
+            let local_l2_rate = ctx
+                .roofline_l2_fetch_rate_tok_s
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(DEFAULT_L2_FETCH_RATE_TOK_S);
             let backlog_toks =
                 waiting * DEFAULT_TOKENS_PER_WAITING_REQ + running * DEFAULT_TOKENS_PER_RUNNING_REQ;
-            let tau_fetch_s = local_l2_toks / DEFAULT_L2_FETCH_RATE_TOK_S
-                + remote_l2_toks / DEFAULT_REMOTE_L2_FETCH_RATE_TOK_S;
-            let backlog_s = backlog_toks / DEFAULT_PREFILL_RATE_TOK_S;
-            let exposed_fetch_toks =
-                DEFAULT_PREFILL_RATE_TOK_S * (tau_fetch_s - backlog_s).max(0.0);
+            let tau_fetch_s =
+                local_l2_toks / local_l2_rate + remote_l2_toks / DEFAULT_REMOTE_L2_FETCH_RATE_TOK_S;
+            let backlog_s = backlog_toks / prefill_rate;
+            let exposed_fetch_toks = prefill_rate * (tau_fetch_s - backlog_s).max(0.0);
             let kv_usage = c.stats.and_then(|s| s.kv_cache_usage).unwrap_or(0.0);
             let preempt_pen = if ctx.active_preemptions.is_some_and(|s| s.contains(&rid)) {
                 DEFAULT_TOKENS_PER_WAITING_REQ * 2.0

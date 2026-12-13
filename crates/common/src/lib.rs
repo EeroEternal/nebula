@@ -86,6 +86,8 @@ pub const HEADER_AGENT_BRANCH_ID: &str = "x-agent-branch-id";
 pub const HEADER_AGENT_BRANCH_FINISH: &str = "x-agent-branch-finish";
 /// Router-injected hint carrying the estimated L2 prefix tokens available for async pull.
 pub const HEADER_NEBULA_KV_PULL_HINT: &str = "x-nebula-kv-pull-hint";
+/// Router-injected late-binding Decode target (`replica_id=<id>;url=<base_url>`) for Prefill legs.
+pub const HEADER_NEBULA_DECODE_TARGET: &str = "x-nebula-decode-target";
 pub use model_request::*;
 pub use model_spec::{ModelSource, ModelSpec};
 pub use model_template::{ModelTemplate, TemplateCategory, TemplateSource};

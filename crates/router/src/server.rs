@@ -12,7 +12,8 @@ use crate::handlers::{healthz, internal_pd_select_decode, proxy_chat_completions
 use crate::metrics::{metrics_handler, track_requests};
 use crate::state::AppState;
 use crate::sync::{
-    endpoints_sync_loop, models_sync_loop, pd_roles_sync_loop, placement_sync_loop, stats_sync_loop,
+    endpoints_sync_loop, models_sync_loop, pd_roles_sync_loop, placement_sync_loop,
+    roofline_step_stats_loop, stats_sync_loop,
 };
 
 pub async fn run_from_args(raw_args: Vec<String>) -> anyhow::Result<()> {
@@ -77,6 +78,11 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         if let Err(e) = pd_roles_sync_loop(store_for_pd_roles, router_for_pd_roles).await {
             tracing::error!(error=%e, "pd_roles sync loop exited");
         }
+    });
+
+    let router_for_roofline = router.clone();
+    tokio::spawn(async move {
+        roofline_step_stats_loop(router_for_roofline).await;
     });
 
     let upstream = common::upstream_transport_from_env().unwrap_or_else(|e| {
