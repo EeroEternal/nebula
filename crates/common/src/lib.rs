@@ -75,9 +75,9 @@ pub use model_deployment::{
     hardware_family_of_platform, kv_instance_id, kv_sharing_env, max_matched_tokens,
     max_matched_tokens_for_model, merge_model_config, nebula_kv_instance_env,
     validate_kv_sharing_spec, validate_pd_split_with_context, validate_replica_specs,
-    wait_for_kv_manager, DeploymentTopology, DesiredState, KvSharingSpec, ModelDeployment,
-    ReplicaPlacementSpec, ReplicaRole, SharedL2PoolSpec, DEFAULT_KV_TIER, DEFAULT_PIN_TIMEOUT_SEC,
-    KV_CHUNK_TOKENS, PIN_TIMEOUT_SEC_RANGE,
+    wait_for_kv_manager, zstep_shared_l2_env, DeploymentTopology, DesiredState, KvSharingSpec,
+    ModelDeployment, ReplicaPlacementSpec, ReplicaRole, SharedL2PoolSpec, DEFAULT_KV_TIER,
+    DEFAULT_PIN_TIMEOUT_SEC, KV_CHUNK_TOKENS, PIN_TIMEOUT_SEC_RANGE,
 };
 
 /// Optional client/gateway headers for Agent-Adaptive KV branch lifecycle tracking (Phase 2).

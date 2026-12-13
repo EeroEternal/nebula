@@ -184,6 +184,9 @@ pub struct SelectionCtx<'a> {
     pub prefix_matches: Option<&'a std::collections::HashMap<u32, usize>>,
     /// Per-replica Host DRAM / Shared L2 matched prefix block counts (`medium = "L2"`).
     pub l2_matches: Option<&'a std::collections::HashMap<u32, usize>>,
+    /// True when the model uses a cluster-wide Shared L2 KV pool (e.g. Mooncake RDMA) so any
+    /// replica can pull L2 blocks published by peer replicas.
+    pub shared_l2_enabled: bool,
     /// Total tokenized prompt length in tokens (`0` when unknown).
     pub prompt_tokens: usize,
     pub block_size: usize,
@@ -205,6 +208,7 @@ impl SelectionCtx<'_> {
             prefix_owner: None,
             prefix_matches: None,
             l2_matches: None,
+            shared_l2_enabled: false,
             prompt_tokens: 0,
             block_size: 16,
             prefix_key_seed: None,
@@ -673,6 +677,9 @@ const MAX_AUTO_COPY_PRICE: f64 = 32.0;
 
 pub struct PredictedTtft;
 
+const DEFAULT_REMOTE_L2_FETCH_RATE_TOK_S: f64 = 80_000.0;
+const SHARED_L2_REMOTE_COPY_PRICE: f64 = 0.10;
+
 impl RoutingStrategy for PredictedTtft {
     fn select(&self, ctx: &SelectionCtx<'_>, candidates: &[Candidate]) -> Option<Selection> {
         if candidates.is_empty() {
@@ -690,7 +697,7 @@ impl RoutingStrategy for PredictedTtft {
             .unwrap_or(0) as f64
             * block_tokens;
         let prompt_tokens = (ctx.prompt_tokens as f64)
-            .max(max_gpu_toks + max_l2_toks)
+            .max(max_gpu_toks.max(max_l2_toks))
             .max(block_tokens);
 
         let any_signal = max_gpu_toks > 0.0 || max_l2_toks > 0.0;
@@ -718,8 +725,19 @@ impl RoutingStrategy for PredictedTtft {
                 .and_then(|m| m.get(&rid).copied())
                 .unwrap_or(0) as f64
                 * block_tokens;
-            let fetched_l2_toks = raw_l2_toks.min((prompt_tokens - gpu_toks).max(0.0));
-            let uncached_toks = (prompt_tokens - gpu_toks - fetched_l2_toks).max(0.0);
+            let remaining_after_gpu = (prompt_tokens - gpu_toks).max(0.0);
+            // `l2_matches` is cumulative prefix depth from block 0 (inclusive of write-through GPU L1),
+            // so subtract `gpu_toks` before counting additional local L2 tokens to fetch.
+            let local_l2_toks = (raw_l2_toks - gpu_toks).max(0.0).min(remaining_after_gpu);
+            let remote_l2_toks = if ctx.shared_l2_enabled {
+                (max_l2_toks - gpu_toks - local_l2_toks)
+                    .max(0.0)
+                    .min((remaining_after_gpu - local_l2_toks).max(0.0))
+            } else {
+                0.0
+            };
+            let fetched_l2_toks = local_l2_toks + remote_l2_toks;
+            let uncached_toks = (remaining_after_gpu - fetched_l2_toks).max(0.0);
 
             let pending = c.stats.map(|s| s.pending_requests).unwrap_or(0) as f64
                 + ctx.cold_start_penalty_for(rid);
@@ -736,7 +754,8 @@ impl RoutingStrategy for PredictedTtft {
 
             let backlog_toks =
                 waiting * DEFAULT_TOKENS_PER_WAITING_REQ + running * DEFAULT_TOKENS_PER_RUNNING_REQ;
-            let tau_fetch_s = fetched_l2_toks / DEFAULT_L2_FETCH_RATE_TOK_S;
+            let tau_fetch_s = local_l2_toks / DEFAULT_L2_FETCH_RATE_TOK_S
+                + remote_l2_toks / DEFAULT_REMOTE_L2_FETCH_RATE_TOK_S;
             let backlog_s = backlog_toks / DEFAULT_PREFILL_RATE_TOK_S;
             let exposed_fetch_toks =
                 DEFAULT_PREFILL_RATE_TOK_S * (tau_fetch_s - backlog_s).max(0.0);
@@ -750,7 +769,8 @@ impl RoutingStrategy for PredictedTtft {
             let cost = backlog_toks
                 + uncached_toks
                 + exposed_fetch_toks
-                + copy_price * fetched_l2_toks
+                + copy_price * local_l2_toks
+                + SHARED_L2_REMOTE_COPY_PRICE * remote_l2_toks
                 + kv_usage * 512.0
                 + preempt_pen;
 
@@ -1449,6 +1469,122 @@ mod tests {
         assert_eq!(
             sel2.index, 1,
             "idle L2 replica must win when GPU owner is heavily congested"
+        );
+    }
+
+    #[test]
+    fn predicted_ttft_shared_l2_sheds_congested_gpu_owner_onto_idle_peer() {
+        let strat = parse_strategy("predicted_ttft").expect("parse predicted_ttft");
+        let eps = [make_ep("m1", 0), make_ep("m1", 1)];
+        // r0 owns 16K GPU + L2 prefix, with 4 waiting requests (8,192 backlog tok); r1 is idle.
+        let stats = [
+            EndpointStats {
+                pending_requests: 4,
+                waiting_requests: Some(4),
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 0,
+                waiting_requests: Some(0),
+                ..Default::default()
+            },
+        ];
+        let cands: Vec<Candidate> = (0..2)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&stats[i]),
+            })
+            .collect();
+        let mut gpu = std::collections::HashMap::new();
+        gpu.insert(0u32, 128usize); // 16,384 tokens on r0 GPU
+        let mut l2 = std::collections::HashMap::new();
+        l2.insert(0u32, 128usize); // 16,384 tokens published to Shared L2 by r0
+
+        // Without Shared L2, r1 sees 16,384 uncached tokens (> r0's 12*512 backlog), staying on r0.
+        let sel_local = strat
+            .select(
+                &SelectionCtx {
+                    prefix_matches: Some(&gpu),
+                    l2_matches: Some(&l2),
+                    shared_l2_enabled: false,
+                    prompt_tokens: 16_384,
+                    block_size: 128,
+                    ..SelectionCtx::none()
+                },
+                &cands,
+            )
+            .expect("sel_local");
+        assert_eq!(sel_local.index, 0);
+
+        // With Shared L2 enabled, r1 can RDMA-pull the 16,384 tokens from Shared L2, shedding r0's backlog!
+        let sel_shared = strat
+            .select(
+                &SelectionCtx {
+                    prefix_matches: Some(&gpu),
+                    l2_matches: Some(&l2),
+                    shared_l2_enabled: true,
+                    prompt_tokens: 16_384,
+                    block_size: 128,
+                    ..SelectionCtx::none()
+                },
+                &cands,
+            )
+            .expect("sel_shared");
+        assert_eq!(
+            sel_shared.index, 1,
+            "idle peer must absorb overflow via Shared L2 RDMA pull"
+        );
+    }
+
+    #[test]
+    fn predicted_ttft_write_through_l2_does_not_double_count_or_penalize_gpu_owner() {
+        let strat = parse_strategy("predicted_ttft").expect("parse predicted_ttft");
+        let eps = [make_ep("m1", 0), make_ep("m1", 1)];
+        // Both replicas have moderate backlog so `copy_price` is elevated (~2.05).
+        // r0 holds the first 8K of a 16K prompt in BOTH GPU L1 and write-through local L2
+        // (same 0..8K prefix); r1 holds 0 blocks. r0 must NOT be penalized for "fetching"
+        // the 8K it already holds in GPU HBM!
+        let stats = [
+            EndpointStats {
+                pending_requests: 8,
+                waiting_requests: Some(2),
+                running_requests: Some(6),
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 8,
+                waiting_requests: Some(2),
+                running_requests: Some(6),
+                ..Default::default()
+            },
+        ];
+        let cands: Vec<Candidate> = (0..2)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&stats[i]),
+            })
+            .collect();
+        let mut gpu = std::collections::HashMap::new();
+        gpu.insert(0u32, 64usize); // 8,192 tokens in r0 GPU L1
+        let mut l2 = std::collections::HashMap::new();
+        l2.insert(0u32, 64usize); // Same 8,192 tokens in r0 write-through L2
+
+        let sel = strat
+            .select(
+                &SelectionCtx {
+                    prefix_matches: Some(&gpu),
+                    l2_matches: Some(&l2),
+                    shared_l2_enabled: false,
+                    prompt_tokens: 16_384,
+                    block_size: 128,
+                    ..SelectionCtx::none()
+                },
+                &cands,
+            )
+            .expect("sel");
+        assert_eq!(
+            sel.index, 0,
+            "r0 already holds 0..8K in GPU HBM and must beat cold r1 without fake L2 copy penalty"
         );
     }
 }

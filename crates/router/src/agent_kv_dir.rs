@@ -100,8 +100,15 @@ impl AgentBranchDir {
     }
 
     /// Canonical tenant-scoped branch identifier: `{tenant}:{session}:{branch}`.
-    pub fn branch_key(tenant_id: Option<&str>, session_id: &str, branch_id: Option<&str>) -> String {
-        let t = tenant_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("_");
+    pub fn branch_key(
+        tenant_id: Option<&str>,
+        session_id: &str,
+        branch_id: Option<&str>,
+    ) -> String {
+        let t = tenant_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("_");
         let s = session_id.trim();
         let b = branch_id
             .map(str::trim)
@@ -275,7 +282,15 @@ mod tests {
         let ep = "http://127.0.0.1:8000";
 
         // Turn 1: initial path [10, 20, 30]
-        let t1 = dir.observe_turn(Some("t1"), "sess-1", Some("b0"), false, ep, &[10, 20, 30], 1_000);
+        let t1 = dir.observe_turn(
+            Some("t1"),
+            "sess-1",
+            Some("b0"),
+            false,
+            ep,
+            &[10, 20, 30],
+            1_000,
+        );
         assert!(!t1.compacted);
         assert_eq!(t1.version, 1);
         assert!(t1.release.is_none());
@@ -299,7 +314,15 @@ mod tests {
         assert!(t2.release.is_none());
 
         // Turn 3: context compaction replaces [20, 30, 40] with summary [99] while keeping root [10]!
-        let t3 = dir.observe_turn(Some("t1"), "sess-1", Some("b0"), false, ep, &[10, 99], 3_000);
+        let t3 = dir.observe_turn(
+            Some("t1"),
+            "sess-1",
+            Some("b0"),
+            false,
+            ep,
+            &[10, 99],
+            3_000,
+        );
         assert!(t3.compacted);
         assert_eq!(t3.version, 2);
         assert_eq!(dir.compactions_total(), 1);
@@ -310,7 +333,10 @@ mod tests {
         // Turn 4: explicit branch finish releases remaining [10, 99] and removes branch entry.
         let t4 = dir.observe_turn(Some("t1"), "sess-1", Some("b0"), true, ep, &[], 4_000);
         assert!(t4.finished);
-        assert_eq!(t4.release.expect("finish release").block_hashes, vec![10, 99]);
+        assert_eq!(
+            t4.release.expect("finish release").block_hashes,
+            vec![10, 99]
+        );
         assert!(t4.acquire.is_none());
         assert_eq!(dir.active_branches(), 0);
     }
@@ -318,7 +344,15 @@ mod tests {
     #[test]
     fn ttl_expiry_reaps_abandoned_branches() {
         let dir = AgentBranchDir::new(5_000);
-        dir.observe_turn(None, "s1", None, false, "http://127.0.0.1:8001", &[1, 2], 10_000);
+        dir.observe_turn(
+            None,
+            "s1",
+            None,
+            false,
+            "http://127.0.0.1:8001",
+            &[1, 2],
+            10_000,
+        );
         assert_eq!(dir.active_branches(), 1);
         assert!(dir.reap_expired(14_999).is_empty());
         let reaped = dir.reap_expired(15_000);
@@ -332,8 +366,8 @@ mod tests {
         use axum::{http::HeaderMap, routing::post, Json, Router as AxumRouter};
         use std::sync::{Arc, Mutex};
 
-        let received: Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type RecordedRetentionCall = (Option<String>, serde_json::Value);
+        let received: Arc<Mutex<Vec<RecordedRetentionCall>>> = Arc::new(Mutex::new(Vec::new()));
         let rec_clone = Arc::clone(&received);
         let app = AxumRouter::new().route(
             "/admin/kv/retention",
@@ -378,7 +412,7 @@ mod tests {
         );
         assert!(!t1.compacted);
         for _ in 0..40 {
-            if received.lock().expect("lock").len() >= 1 {
+            if !received.lock().expect("lock").is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -251,7 +251,8 @@ impl PdAutoRebalancer {
                     .get(&(model_uid.to_string(), *rid))
                     .map(|s| s.running_requests.unwrap_or(s.pending_requests))
                     .unwrap_or(0);
-                if table.is_drain_complete(*rid, inflight, now_ms) && table.finish_drain(*rid, now_ms)
+                if table.is_drain_complete(*rid, inflight, now_ms)
+                    && table.finish_drain(*rid, now_ms)
                 {
                     finished_ids.push(*rid);
                 }
@@ -264,7 +265,9 @@ impl PdAutoRebalancer {
                 match store.compare_and_swap(&meta_key, meta_rev, bytes).await {
                     Ok((true, _)) => {
                         for rid in finished_ids {
-                            metrics.pd_drain_completed_total.fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .pd_drain_completed_total
+                                .fetch_add(1, Ordering::Relaxed);
                             if let Some(ep) = endpoints.get(&rid) {
                                 self.push_zstep_pd_role(
                                     ep,
@@ -467,7 +470,9 @@ impl PdAutoRebalancer {
                     st.planner.record_switch(now_ms);
                     st.slices.clear();
                 }
-                metrics.pd_role_switches_total.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .pd_role_switches_total
+                    .fetch_add(1, Ordering::Relaxed);
                 info!(
                     model_uid,
                     from_p = decision.from_prefill,

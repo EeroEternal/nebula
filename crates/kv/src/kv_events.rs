@@ -494,24 +494,24 @@ impl PrefixIndex {
             .collect();
         for k in keys {
             let l2_keys: Vec<(String, Vec<u8>)> = self
-            .l2_map
-            .iter()
-            .filter(|e| e.key().0 == model_uid)
-            .map(|e| e.key().clone())
-            .collect();
-        for k in l2_keys {
-            if reset_gen == 0 {
-                self.l2_map.remove(&k);
-            } else {
-                self.l2_map.remove_if_mut(&k, |_, owners| {
-                    owners.retain(|_, &mut (_, e_epoch, e_gen)| {
-                        e_epoch == epoch && e_gen > reset_gen
+                .l2_map
+                .iter()
+                .filter(|e| e.key().0 == model_uid)
+                .map(|e| e.key().clone())
+                .collect();
+            for k in l2_keys {
+                if reset_gen == 0 {
+                    self.l2_map.remove(&k);
+                } else {
+                    self.l2_map.remove_if_mut(&k, |_, owners| {
+                        owners.retain(|_, &mut (_, e_epoch, e_gen)| {
+                            e_epoch == epoch && e_gen > reset_gen
+                        });
+                        owners.is_empty()
                     });
-                    owners.is_empty()
-                });
+                }
             }
-        }
-        if reset_gen == 0 {
+            if reset_gen == 0 {
                 self.map.remove(&k);
             } else {
                 self.map.remove_if_mut(&k, |_, owners| {
