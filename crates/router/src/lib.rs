@@ -107,6 +107,17 @@ impl std::fmt::Display for RouteError {
     }
 }
 
+#[derive(Debug)]
+pub struct ReplicaInflightGuard {
+    counter: Arc<AtomicU64>,
+}
+
+impl Drop for ReplicaInflightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Router {
     endpoints: DashMap<(String, u32), EndpointInfo>,
     stats: DashMap<(String, u32), EndpointStats>,
@@ -216,6 +227,10 @@ pub struct Router {
     shared_l2_models: DashMap<String, bool>,
     /// Global default for Shared L2 routing (`NEBULA_SHARED_L2_ENABLED=1`).
     shared_l2_default: bool,
+    /// Per-replica local in-flight request counter (`(model_uid, replica_id) -> count`).
+    /// Overlaid immediately onto scraped `/stats/` so concurrent bursts do not pile onto
+    /// a single replica during the stats scrape interval.
+    replica_inflight: DashMap<(String, u32), Arc<AtomicU64>>,
     /// Batch 6.4 (Account): prefill tokens the chosen replica already held, per model.
     /// `matched_blocks * block_size` for the replica that actually served the request, so this is
     /// the conservative form of the ROI numerator - it only counts cache hits we routed to.
@@ -489,6 +504,7 @@ impl Router {
                     .as_str(),
                 "1" | "true" | "yes" | "on"
             ),
+            replica_inflight: DashMap::new(),
             pd_warm_cache: DashMap::new(),
             pd_warm_tokens_by_prefix: DashMap::new(),
             pd_lookup_total: AtomicU64::new(0),
@@ -1870,6 +1886,60 @@ impl Router {
         Some(stats)
     }
 
+    /// Increment local in-flight count for `(model_uid, replica_id)` and return an RAII
+    /// guard that decrements it on response completion, retry, or client disconnect.
+    pub fn acquire_replica_inflight(
+        &self,
+        model_uid: &str,
+        replica_id: u32,
+    ) -> ReplicaInflightGuard {
+        let counter = self
+            .replica_inflight
+            .entry((model_uid.to_string(), replica_id))
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .value()
+            .clone();
+        counter.fetch_add(1, Ordering::Relaxed);
+        ReplicaInflightGuard { counter }
+    }
+
+    pub fn replica_inflight_count(&self, model_uid: &str, replica_id: u32) -> u64 {
+        self.replica_inflight
+            .get(&(model_uid.to_string(), replica_id))
+            .map(|c| c.value().load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    fn get_effective_stats(&self, model_uid: &str, replica_id: u32) -> Option<EndpointStats> {
+        let fresh = self.get_fresh_stats(model_uid, replica_id);
+        let inflight = self.replica_inflight_count(model_uid, replica_id);
+        if inflight == 0 {
+            return fresh;
+        }
+        match fresh {
+            Some(mut st) => {
+                if inflight > st.pending_requests {
+                    let unscraped_delta = inflight - st.pending_requests;
+                    st.pending_requests = inflight;
+                    st.waiting_requests = Some(
+                        st.waiting_requests
+                            .unwrap_or(0)
+                            .saturating_add(unscraped_delta),
+                    );
+                }
+                Some(st)
+            }
+            None => Some(EndpointStats {
+                model_uid: model_uid.to_string(),
+                replica_id,
+                pending_requests: inflight,
+                waiting_requests: Some(inflight),
+                running_requests: Some(0),
+                ..Default::default()
+            }),
+        }
+    }
+
     fn route_internal(
         &self,
         ctx: &ExecutionContext,
@@ -2092,7 +2162,7 @@ impl Router {
 
         let stats_snapshot: Vec<Option<EndpointStats>> = filtered
             .iter()
-            .map(|ep| self.get_fresh_stats(&ep.model_uid, ep.replica_id))
+            .map(|ep| self.get_effective_stats(&ep.model_uid, ep.replica_id))
             .collect();
 
         let mut candidates_data: Vec<(EndpointInfo, Option<EndpointStats>)> =
@@ -5336,5 +5406,42 @@ mod session_and_prefix_consolidation_tests {
         // replace_all_pd_roles retains updated tables and removes dropped models cleanly.
         router.replace_all_pd_roles(Vec::new());
         assert!(router.pd_roles_for("dsv41").is_none());
+    }
+
+    #[test]
+    fn replica_inflight_guard_overlays_pending_and_waiting_immediately() {
+        let router =
+            Router::with_strategy(crate::strategy::parse_strategy("predicted_ttft").unwrap());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 0,
+            last_updated_ms: now,
+            pending_requests: 1,
+            waiting_requests: Some(0),
+            running_requests: Some(1),
+            ..Default::default()
+        });
+
+        let g1 = router.acquire_replica_inflight("dsv41", 0);
+        let g2 = router.acquire_replica_inflight("dsv41", 0);
+        let g3 = router.acquire_replica_inflight("dsv41", 0);
+        let eff = router
+            .get_effective_stats("dsv41", 0)
+            .expect("effective stats");
+        assert_eq!(eff.pending_requests, 3);
+        assert_eq!(eff.waiting_requests, Some(2));
+        assert_eq!(eff.running_requests, Some(1));
+
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        assert_eq!(router.replica_inflight_count("dsv41", 0), 0);
+        let eff_after = router.get_effective_stats("dsv41", 0).expect("after drop");
+        assert_eq!(eff_after.pending_requests, 1);
+        assert_eq!(eff_after.waiting_requests, Some(0));
     }
 }

@@ -707,6 +707,14 @@ impl RoutingStrategy for PredictedTtft {
             .max(block_tokens);
 
         let any_signal = max_gpu_toks > 0.0 || max_l2_toks > 0.0;
+        if !any_signal && candidates.len() > 1 {
+            if let Some(sel) = PowerOfTwoChoices.select(ctx, candidates) {
+                return Some(Selection {
+                    index: sel.index,
+                    fallback_reason: Some("no_signal"),
+                });
+            }
+        }
         let total_pending: f64 = candidates
             .iter()
             .map(|c| c.stats.map(|s| s.pending_requests).unwrap_or(0) as f64)
@@ -718,6 +726,7 @@ impl RoutingStrategy for PredictedTtft {
 
         let mut best_idx = 0usize;
         let mut best_cost = f64::INFINITY;
+        let mut ties_seen = 0usize;
 
         for (i, c) in candidates.iter().enumerate() {
             let rid = c.endpoint.replica_id;
@@ -766,8 +775,10 @@ impl RoutingStrategy for PredictedTtft {
                 .roofline_l2_fetch_rate_tok_s
                 .filter(|r| r.is_finite() && *r > 0.0)
                 .unwrap_or(DEFAULT_L2_FETCH_RATE_TOK_S);
+            let running_tok_weight =
+                (prompt_tokens * 0.15).clamp(DEFAULT_TOKENS_PER_RUNNING_REQ, 3_072.0);
             let backlog_toks =
-                waiting * DEFAULT_TOKENS_PER_WAITING_REQ + running * DEFAULT_TOKENS_PER_RUNNING_REQ;
+                waiting * DEFAULT_TOKENS_PER_WAITING_REQ + running * running_tok_weight;
             let tau_fetch_s =
                 local_l2_toks / local_l2_rate + remote_l2_toks / DEFAULT_REMOTE_L2_FETCH_RATE_TOK_S;
             let backlog_s = backlog_toks / prefill_rate;
@@ -787,12 +798,22 @@ impl RoutingStrategy for PredictedTtft {
                 + kv_usage * 512.0
                 + preempt_pen;
 
-            if cost < best_cost - 1e-6
-                || ((cost - best_cost).abs() <= 1e-6
-                    && candidate_is_lighter(ctx, c, &candidates[best_idx]))
-            {
+            if cost < best_cost - 1e-6 {
                 best_cost = cost;
                 best_idx = i;
+                ties_seen = 1;
+            } else if (cost - best_cost).abs() <= 1e-6 {
+                if candidate_is_lighter(ctx, c, &candidates[best_idx]) {
+                    best_cost = cost;
+                    best_idx = i;
+                    ties_seen = 1;
+                } else if !candidate_is_lighter(ctx, &candidates[best_idx], c) {
+                    ties_seen += 1;
+                    let pick = (P2C_COUNTER.fetch_add(1, Ordering::Relaxed) as usize) % ties_seen;
+                    if pick == 0 {
+                        best_idx = i;
+                    }
+                }
             }
         }
 
@@ -1598,6 +1619,49 @@ mod tests {
         assert_eq!(
             sel.index, 0,
             "r0 already holds 0..8K in GPU HBM and must beat cold r1 without fake L2 copy penalty"
+        );
+    }
+
+    #[test]
+    fn predicted_ttft_cold_burst_spreads_across_all_replicas_without_index0_hotspot() {
+        let strat = parse_strategy("predicted_ttft").expect("parse predicted_ttft");
+        let eps = [
+            make_ep("m1", 0),
+            make_ep("m1", 1),
+            make_ep("m1", 2),
+            make_ep("m1", 3),
+        ];
+        let idle = [
+            EndpointStats::default(),
+            EndpointStats::default(),
+            EndpointStats::default(),
+            EndpointStats::default(),
+        ];
+        let cands: Vec<Candidate> = (0..4)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&idle[i]),
+            })
+            .collect();
+        let mut counts = [0usize; 4];
+        for _ in 0..200 {
+            let sel = strat
+                .select(
+                    &SelectionCtx {
+                        shared_l2_enabled: true,
+                        prompt_tokens: 16_384,
+                        block_size: 128,
+                        ..SelectionCtx::none()
+                    },
+                    &cands,
+                )
+                .expect("cold sel");
+            assert_eq!(sel.fallback_reason, Some("no_signal"));
+            counts[sel.index] += 1;
+        }
+        assert!(
+            counts.iter().all(|&c| c > 10),
+            "cold burst must spread across all 4 replicas instead of piling onto index 0: {counts:?}"
         );
     }
 }
