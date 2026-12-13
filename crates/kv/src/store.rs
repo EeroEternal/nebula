@@ -609,6 +609,12 @@ impl TieredKvStore {
     /// Fetch a shared KV chunk for `(model_uid, chunk_hash)` written by *any* replica
     /// of the same model (enables cross-replica prefix sharing for replicated engines
     /// such as `zstep`, `vllm`, and `sglang`).
+    /// Fast O(1) existence check across L1 DRAM and L2 NVMe for shared cross-replica chunks.
+    pub fn has_shared(&self, model_uid: &str, chunk_hash: &str) -> bool {
+        let blob_key = BlobKey::new(model_uid, chunk_hash);
+        self.l1.contains_key(&blob_key) || self.l2.contains_key(&blob_key)
+    }
+
     pub fn get_shared(&self, model_uid: &str, chunk_hash: &str) -> Option<(Bytes, KvChunkMeta)> {
         let blob_key = BlobKey::new(model_uid, chunk_hash);
         let first_holder = self

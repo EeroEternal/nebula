@@ -323,6 +323,7 @@ pub fn validate_replica_specs(replicas: u32, specs: &[ReplicaPlacementSpec]) -> 
 pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String)> {
     let normalized = spec.backend.trim().to_ascii_lowercase();
     let zstep_backend = match normalized.as_str() {
+        "nebula_kv" | "nebula" => "nebula_kv",
         "mooncake" | "mooncake_rdma" => "mooncake",
         "file_mock" => "file_mock",
         _ => return Vec::new(),
@@ -331,7 +332,9 @@ pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String
         ("ZSTEP_SHARED_L2_BACKEND", zstep_backend.to_string()),
         (
             "ZSTEP_SHARED_L2_PROTOCOL",
-            if spec.protocol.trim().is_empty() {
+            if zstep_backend == "nebula_kv" {
+                "http".to_string()
+            } else if spec.protocol.trim().is_empty() {
                 "rdma".to_string()
             } else {
                 spec.protocol.trim().to_ascii_lowercase()
@@ -1485,9 +1488,17 @@ mod tests {
         };
         assert!(validate_kv_sharing_spec(&standalone).is_ok());
 
-        // Non-standalone backend (nebula_kv) or absent shared_l2 still requires http(s) remote_url.
+        // Standalone nebula_kv Shared L2 with master_addr also validates with empty remote_url.
         standalone.shared_l2 = Some(SharedL2PoolSpec {
             backend: "nebula_kv".into(),
+            master_addr: Some("http://10.0.0.1:9000".into()),
+            ..SharedL2PoolSpec::default()
+        });
+        assert!(validate_kv_sharing_spec(&standalone).is_ok());
+
+        // Unknown backend or absent shared_l2 still requires http(s) remote_url.
+        standalone.shared_l2 = Some(SharedL2PoolSpec {
+            backend: "unknown_backend".into(),
             ..SharedL2PoolSpec::default()
         });
         assert!(validate_kv_sharing_spec(&standalone).is_err());

@@ -217,6 +217,137 @@ async fn get_shared_chunk(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct BatchKeysRequest {
+    keys: Vec<String>,
+}
+
+/// Batch existence probe for cross-node Shared L2 (`POST /v1/kv/shared/:model_uid/exists`).
+async fn batch_exists_shared(
+    State(mgr): State<Arc<NebulaKvManager>>,
+    Path(model_uid): Path<String>,
+    Json(req): Json<BatchKeysRequest>,
+) -> impl IntoResponse {
+    let exists: Vec<bool> = req
+        .keys
+        .iter()
+        .map(|k| mgr.has_shared_chunk(&model_uid, k))
+        .collect();
+    Json(serde_json::json!({ "exists": exists }))
+}
+
+/// Batch binary PUT for cross-node Shared L2 (`POST /v1/kv/shared/:model_uid/batch_put`).
+///
+/// Wire format (little-endian):
+/// `[u32 count]` followed by `count` records of
+/// `[u16 key_len][key utf8 bytes][u32 data_len][raw data bytes]`.
+async fn batch_put_shared(
+    State(mgr): State<Arc<NebulaKvManager>>,
+    Path(model_uid): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> impl IntoResponse {
+    let instance_id = headers
+        .get("x-nebula-instance-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("shared")
+        .to_string();
+    let buf = body.as_ref();
+    if buf.len() < 4 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "truncated batch_put header"})),
+        )
+            .into_response();
+    }
+    let count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let mut cursor = 4usize;
+    let mut stored = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        if cursor + 2 > buf.len() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "truncated key_len in batch_put"})),
+            )
+                .into_response();
+        }
+        let key_len = u16::from_le_bytes([buf[cursor], buf[cursor + 1]]) as usize;
+        cursor += 2;
+        if cursor + key_len + 4 > buf.len() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "truncated key/data_len in batch_put"})),
+            )
+                .into_response();
+        }
+        let Ok(key) = std::str::from_utf8(&buf[cursor..cursor + key_len]) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "non-UTF8 key in batch_put"})),
+            )
+                .into_response();
+        };
+        cursor += key_len;
+        let data_len = u32::from_le_bytes([
+            buf[cursor],
+            buf[cursor + 1],
+            buf[cursor + 2],
+            buf[cursor + 3],
+        ]) as usize;
+        cursor += 4;
+        if cursor + data_len > buf.len() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "truncated payload in batch_put"})),
+            )
+                .into_response();
+        }
+        let slice = body.slice(cursor..cursor + data_len);
+        cursor += data_len;
+        let ok = mgr
+            .put_chunk(&model_uid, &instance_id, key, slice, None, None)
+            .is_ok();
+        stored.push(ok);
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "stored": stored })),
+    )
+        .into_response()
+}
+
+/// Batch binary GET for cross-node Shared L2 (`POST /v1/kv/shared/:model_uid/batch_get`).
+///
+/// Response wire format (little-endian `application/octet-stream`):
+/// `[u32 count]` followed by `count` records of
+/// `[u8 found (0|1)][u32 data_len][raw data bytes]`.
+async fn batch_get_shared(
+    State(mgr): State<Arc<NebulaKvManager>>,
+    Path(model_uid): Path<String>,
+    Json(req): Json<BatchKeysRequest>,
+) -> impl IntoResponse {
+    let mut out = Vec::with_capacity(4 + req.keys.len() * 5);
+    out.extend_from_slice(&(req.keys.len() as u32).to_le_bytes());
+    for key in &req.keys {
+        if let Some((bytes, _meta)) = mgr.get_shared_chunk(&model_uid, key) {
+            out.push(1u8);
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        } else {
+            out.push(0u8);
+            out.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    (
+        StatusCode::OK,
+        [("content-type", "application/octet-stream")],
+        Bytes::from(out),
+    )
+        .into_response()
+}
+
 /// Build the Axum router for [`NebulaKvManager`].
 pub fn build_router(manager: Arc<NebulaKvManager>) -> Router {
     Router::new()
@@ -238,6 +369,12 @@ pub fn build_router(manager: Arc<NebulaKvManager>) -> Router {
                 .head(head_chunk)
                 .delete(delete_chunk),
         )
+        .route("/v1/kv/shared/:model_uid/exists", post(batch_exists_shared))
+        .route(
+            "/v1/kv/shared/:model_uid/batch_put",
+            post(batch_put_shared).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route("/v1/kv/shared/:model_uid/batch_get", post(batch_get_shared))
         .route(
             "/v1/kv/shared/:model_uid/:chunk_hash",
             get(get_shared_chunk),
@@ -284,4 +421,91 @@ pub async fn serve(
     tracing::info!(%listen, "nebula kv cache manager listening");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_l2_batch_put_exists_and_get_roundtrip() {
+        let mgr = Arc::new(NebulaKvManager::new(KvStoreConfig::default()).expect("mgr"));
+        let app = build_router(mgr);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}/v1/kv/shared/dsv41");
+
+        // Build binary batch_put payload with 2 chunks.
+        let mut put_body = Vec::new();
+        put_body.extend_from_slice(&2u32.to_le_bytes());
+        for (k, v) in [
+            ("blk_a", b"hello-kv-1".as_slice()),
+            ("blk_b", b"world-kv-2".as_slice()),
+        ] {
+            put_body.extend_from_slice(&(k.len() as u16).to_le_bytes());
+            put_body.extend_from_slice(k.as_bytes());
+            put_body.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            put_body.extend_from_slice(v);
+        }
+        let put_resp = client
+            .post(format!("{base}/batch_put"))
+            .header("content-type", "application/octet-stream")
+            .header("x-nebula-instance-id", "replica-0")
+            .body(put_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
+        let put_json: serde_json::Value = put_resp.json().await.unwrap();
+        assert_eq!(put_json["stored"], serde_json::json!([true, true]));
+
+        // Probe batch exists for [blk_a, missing, blk_b].
+        let exists_resp = client
+            .post(format!("{base}/exists"))
+            .json(&serde_json::json!({"keys": ["blk_a", "missing", "blk_b"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(exists_resp.status(), reqwest::StatusCode::OK);
+        let exists_json: serde_json::Value = exists_resp.json().await.unwrap();
+        assert_eq!(
+            exists_json["exists"],
+            serde_json::json!([true, false, true])
+        );
+
+        // Batch GET [blk_a, missing, blk_b].
+        let get_resp = client
+            .post(format!("{base}/batch_get"))
+            .json(&serde_json::json!({"keys": ["blk_a", "missing", "blk_b"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+        let raw = get_resp.bytes().await.unwrap();
+        let count = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        assert_eq!(count, 3);
+        let mut cur = 4usize;
+        let mut results: Vec<Option<Vec<u8>>> = Vec::new();
+        for _ in 0..count {
+            let found = raw[cur] != 0;
+            let len = u32::from_le_bytes([raw[cur + 1], raw[cur + 2], raw[cur + 3], raw[cur + 4]])
+                as usize;
+            cur += 5;
+            if found {
+                results.push(Some(raw[cur..cur + len].to_vec()));
+                cur += len;
+            } else {
+                results.push(None);
+            }
+        }
+        assert_eq!(cur, raw.len());
+        assert_eq!(results[0].as_deref(), Some(b"hello-kv-1".as_slice()));
+        assert_eq!(results[1], None);
+        assert_eq!(results[2].as_deref(), Some(b"world-kv-2".as_slice()));
+        srv.abort();
+    }
 }
