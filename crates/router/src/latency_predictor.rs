@@ -118,6 +118,13 @@ impl RooflineDecodeSample {
     }
 }
 
+/// Online Roofline-calibrated bandwidth and prefill compute rates derived from fitted NNLS weights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RooflineCalibration {
+    pub prefill_rate_tok_s: f64,
+    pub l2_fetch_rate_tok_s: Option<f64>,
+}
+
 #[derive(Default)]
 struct ModelPredictorState {
     buckets: HashMap<(u8, u8), VecDeque<Sample>>,
@@ -354,6 +361,23 @@ impl OnlineLatencyPredictor {
             .unwrap_or_else(|e| e.into_inner())
             .get(model_uid)?
             .roofline_decode_weights
+    }
+
+    /// Derive hardware-calibrated prefill compute rate and L2 restore bandwidth (tokens/sec)
+    /// from the fitted Roofline NNLS prefill weights `[c0, c1 (ms/1K uncached), c2, c3 (ms/1K restored)]`.
+    pub fn roofline_calibration(&self, model_uid: &str) -> Option<RooflineCalibration> {
+        let w = self.roofline_prefill_weights(model_uid)?;
+        if !w[1].is_finite() || w[1] <= 1e-3 {
+            return None;
+        }
+        // w[1] is ms per 1,000 uncached tokens -> tok/s = 1_000_000 / w[1].
+        let prefill_rate_tok_s = (1_000_000.0 / w[1]).clamp(1_000.0, 500_000.0);
+        let l2_fetch_rate_tok_s = (w[3].is_finite() && w[3] > 1e-3)
+            .then(|| (1_000_000.0 / w[3]).clamp(5_000.0, 500_000.0));
+        Some(RooflineCalibration {
+            prefill_rate_tok_s,
+            l2_fetch_rate_tok_s,
+        })
     }
 }
 
@@ -599,6 +623,14 @@ mod tests {
             pw.iter().all(|&c| c >= 0.0),
             "all weights must be >= 0: {pw:?}"
         );
+        let cal = pred.roofline_calibration("dsv41").expect("calibration");
+        // True c1 = 12.0 ms/1K tok -> ~83,333 tok/s; c3 = 1.8 ms/1K tok -> ~555K clamped to 500K.
+        assert!(
+            (cal.prefill_rate_tok_s - 83_333.3).abs() / 83_333.3 < 0.15,
+            "unexpected calibrated prefill_rate_tok_s={}",
+            cal.prefill_rate_tok_s
+        );
+        assert!(cal.l2_fetch_rate_tok_s.is_some());
         let probe_p = RooflinePrefillSample::from_single_seq(4096.0, 8192.0, 1024.0, 0.0);
         let expected_p = 3.5
             + 12.0 * (probe_p.sum_t_uc / 1_000.0)

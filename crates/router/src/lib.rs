@@ -542,12 +542,15 @@ impl Router {
         self.pd_roles.remove(model_uid);
     }
 
-    /// Replace all cached dynamic P/D role tables from a full MetaStore snapshot.
+    /// Replace all cached dynamic P/D role tables from a full MetaStore snapshot
+    /// without momentarily clearing active tables during watch resyncs.
     pub fn replace_all_pd_roles(&self, tables: Vec<(String, common::PdRoleTable)>) {
-        self.pd_roles.clear();
+        let keep: std::collections::HashSet<String> =
+            tables.iter().map(|(uid, _)| uid.clone()).collect();
         for (model_uid, table) in tables {
             self.pd_roles.insert(model_uid, table);
         }
+        self.pd_roles.retain(|uid, _| keep.contains(uid));
     }
 
     /// Read the active dynamic P/D role table for `model_uid`, if configured.
@@ -722,6 +725,61 @@ impl Router {
 
     pub fn clear_model_shared_l2(&self, model_uid: &str) {
         self.shared_l2_models.remove(model_uid);
+    }
+
+    /// Snapshot Ready endpoints for lightweight background Roofline step-stats scraping.
+    pub fn ready_endpoints_snapshot(&self) -> Vec<EndpointInfo> {
+        self.endpoints
+            .iter()
+            .filter(|e| e.value().status == EndpointStatus::Ready)
+            .map(|e| e.value().clone())
+            .collect()
+    }
+
+    /// Feed scraped `zstep` `GET /admin/step-stats` Roofline samples into the online
+    /// `RooflineNnls` predictor so `PredictedTtft` auto-calibrates per-hardware rates.
+    pub fn ingest_roofline_step_samples(
+        &self,
+        model_uid: &str,
+        prefill_samples: &[latency_predictor::RooflinePrefillSample],
+        decode_samples: &[latency_predictor::RooflineDecodeSample],
+    ) {
+        for &s in prefill_samples {
+            self.latency_predictor
+                .record_roofline_prefill_step(model_uid, s);
+        }
+        for &s in decode_samples {
+            self.latency_predictor
+                .record_roofline_decode_step(model_uid, s);
+        }
+    }
+
+    /// Compute optional `x-nebula-decode-target` header for Late-Binding Decode when
+    /// `pd_roles.late_decode == true` and the request is dispatched to a Prefill replica.
+    pub fn late_decode_target_header(
+        &self,
+        model_uid: &str,
+        prompt_tokens: usize,
+        prefill_replica_id: u32,
+    ) -> Option<String> {
+        let tbl = self.pd_roles.get(model_uid)?;
+        if !tbl.late_decode {
+            return None;
+        }
+        drop(tbl);
+        let (ep, _, _) = self
+            .select_late_decode(model_uid, prompt_tokens, Some(prefill_replica_id))
+            .ok()?;
+        let base = ep.base_url.as_deref().unwrap_or("");
+        if base.is_empty() {
+            Some(format!("replica_id={}", ep.replica_id))
+        } else {
+            Some(format!(
+                "replica_id={};url={}",
+                ep.replica_id,
+                base.trim_end_matches('/')
+            ))
+        }
     }
 
     pub fn is_shared_l2_enabled(&self, model_uid: &str) -> bool {
@@ -2443,11 +2501,14 @@ impl Router {
         let prompt_tokens_est = prefix_hashes
             .map(|hs| hs.len().saturating_mul(block_size))
             .unwrap_or(0);
+        let roofline_cal = self.latency_predictor.roofline_calibration(model_uid);
         let sel_ctx = SelectionCtx {
             prefix_owner,
             prefix_matches: scoped_prefix_matches.as_ref(),
             l2_matches: scoped_l2_matches.as_ref(),
             shared_l2_enabled,
+            roofline_prefill_rate_tok_s: roofline_cal.map(|c| c.prefill_rate_tok_s),
+            roofline_l2_fetch_rate_tok_s: roofline_cal.and_then(|c| c.l2_fetch_rate_tok_s),
             prompt_tokens: prompt_tokens_est,
             block_size,
             prefix_key_seed,
@@ -5232,5 +5293,48 @@ mod session_and_prefix_consolidation_tests {
             0,
             "shared_l2_enabled must preserve cluster-wide L2 signal when publisher r0 is excluded"
         );
+    }
+
+    #[test]
+    fn late_decode_target_header_picks_freshest_decode_when_late_decode_enabled() {
+        let router = Router::new();
+        let now = now_ms();
+        for rid in 0..3u32 {
+            let mut ep = ready_ep("dsv41", rid);
+            ep.base_url = Some(format!("http://127.0.0.1:{}", 8000 + rid));
+            router.upsert_endpoint(ep);
+        }
+        let mut weights = std::collections::BTreeMap::new();
+        weights.insert(0, common::WorkerPdWeight::prefill_only());
+        weights.insert(1, common::WorkerPdWeight::decode_only());
+        weights.insert(2, common::WorkerPdWeight::decode_only());
+        let tbl = common::PdRoleTable::new("dsv41", weights, true, now);
+        router.upsert_pd_roles("dsv41", tbl);
+
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 1,
+            last_updated_ms: now,
+            pending_requests: 6,
+            kv_cache_usage: Some(0.7),
+            ..Default::default()
+        });
+        router.upsert_stats(EndpointStats {
+            model_uid: "dsv41".into(),
+            replica_id: 2,
+            last_updated_ms: now,
+            pending_requests: 0,
+            kv_cache_usage: Some(0.1),
+            ..Default::default()
+        });
+
+        let hdr = router
+            .late_decode_target_header("dsv41", 8192, 0)
+            .expect("late decode header");
+        assert_eq!(hdr, "replica_id=2;url=http://127.0.0.1:8002");
+
+        // replace_all_pd_roles retains updated tables and removes dropped models cleanly.
+        router.replace_all_pd_roles(Vec::new());
+        assert!(router.pd_roles_for("dsv41").is_none());
     }
 }

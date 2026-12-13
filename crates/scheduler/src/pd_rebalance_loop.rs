@@ -247,10 +247,13 @@ impl PdAutoRebalancer {
         if !draining_ids.is_empty() {
             let mut finished_ids = Vec::new();
             for rid in &draining_ids {
+                // Conservative when `/stats/` has not reported yet: treat missing stats as
+                // 1 in-flight decode so drain waits for either an explicit 0-inflight report
+                // or `drain_timeout_secs` instead of completing prematurely.
                 let inflight = stats_by_key
                     .get(&(model_uid.to_string(), *rid))
                     .map(|s| s.running_requests.unwrap_or(s.pending_requests))
-                    .unwrap_or(0);
+                    .unwrap_or(1);
                 if table.is_drain_complete(*rid, inflight, now_ms)
                     && table.finish_drain(*rid, now_ms)
                 {
@@ -749,9 +752,31 @@ mod tests {
         assert_eq!(after_switch.epoch, 2);
         assert!(after_switch.worker_weights[&1].draining_decode);
 
-        // Next tick observes 0 inflight decode on R1 -> automatically finishes drain & notifies zstep.
+        // Missing stats for R1 must keep R1 draining conservatively (until timeout or explicit 0-inflight).
         rebalancer
             .tick_once(&store, &metrics, &leader, 14_000)
+            .await;
+        assert_eq!(metrics.pd_drain_completed_total.load(Ordering::Relaxed), 0);
+
+        // Once R1 reports 0 inflight decode in `/stats/`, drain completes & notifies zstep.
+        let zero_stat = EndpointStats {
+            model_uid: model.to_string(),
+            replica_id: 1,
+            last_updated_ms: 14_500,
+            pending_requests: 0,
+            running_requests: Some(0),
+            ..Default::default()
+        };
+        store
+            .put(
+                &format!("/stats/{model}/1"),
+                serde_json::to_vec(&zero_stat).unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+        rebalancer
+            .tick_once(&store, &metrics, &leader, 15_000)
             .await;
         assert_eq!(metrics.pd_drain_completed_total.load(Ordering::Relaxed), 1);
         let (raw2, _) = store.get(&pd_roles_meta_key(model)).await.unwrap().unwrap();

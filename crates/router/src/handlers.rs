@@ -353,6 +353,19 @@ pub async fn proxy_chat_completions(
         let l2_pull_hint = prefix_hashes_owned
             .as_deref()
             .and_then(|hs| st.router.l2_pull_hint_header(&model_uid, ep.replica_id, hs));
+        let late_decode_target = if ep.role == common::ReplicaRole::Prefill {
+            let prompt_tokens = prefix_hashes_owned
+                .as_deref()
+                .map(|hs| {
+                    hs.len()
+                        .saturating_mul(st.router.effective_block_size(&model_uid))
+                })
+                .unwrap_or(0);
+            st.router
+                .late_decode_target_header(&model_uid, prompt_tokens, ep.replica_id)
+        } else {
+            None
+        };
         if agent_branch_active {
             if let Some(ref sid) = agent_session_id {
                 st.router.observe_agent_branch_turn(
@@ -380,6 +393,11 @@ pub async fn proxy_chat_completions(
         if let Some(ref pull_hint) = l2_pull_hint {
             if let Ok(val) = reqwest::header::HeaderValue::from_str(pull_hint) {
                 req_headers.insert(common::HEADER_NEBULA_KV_PULL_HINT, val);
+            }
+        }
+        if let Some(ref decode_target) = late_decode_target {
+            if let Ok(val) = reqwest::header::HeaderValue::from_str(decode_target) {
+                req_headers.insert(common::HEADER_NEBULA_DECODE_TARGET, val);
             }
         }
 

@@ -324,3 +324,112 @@ pub async fn pd_roles_sync_loop(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct StepStatsScrapePayload {
+    #[serde(default)]
+    samples: Vec<StepStatsScrapeSample>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct StepStatsScrapeSample {
+    #[serde(default)]
+    ts_ms: u64,
+    #[serde(default)]
+    is_decode: bool,
+    #[serde(default)]
+    batch_size: u32,
+    #[serde(default)]
+    uncached_tokens: u32,
+    #[serde(default)]
+    cached_tokens: u32,
+    #[serde(default)]
+    restored_tokens: u32,
+    #[serde(default)]
+    step_ms: f64,
+}
+
+/// Background Roofline NNLS calibration loop: periodically scrapes `GET /admin/step-stats`
+/// from Ready `zstep` endpoints and feeds new samples into `OnlineLatencyPredictor` so
+/// `PredictedTtft` uses hardware-calibrated prefill & L2 fetch rates.
+pub async fn roofline_step_stats_loop(router: Arc<crate::Router>) {
+    let interval_secs = std::env::var("NEBULA_ROOFLINE_SCRAPE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 2)
+        .unwrap_or(15);
+    let api_key = std::env::var("NEBULA_AGENT_RETENTION_API_KEY")
+        .or_else(|_| std::env::var("NEBULA_ZSTEP_API_KEY"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_default();
+    let mut last_ts_by_ep: std::collections::HashMap<(String, u32), u64> =
+        std::collections::HashMap::new();
+
+    loop {
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        if router.strategy_name() != "predicted_ttft" {
+            continue;
+        }
+        let eps = router.ready_endpoints_snapshot();
+        for ep in eps {
+            let Some(base) = ep.base_url.as_deref() else {
+                continue;
+            };
+            let url = format!("{}/admin/step-stats", base.trim_end_matches('/'));
+            let mut req = http.get(&url);
+            if let Some(ref key) = api_key {
+                req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"));
+            }
+            let Ok(resp) = req.send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(payload) = resp.json::<StepStatsScrapePayload>().await else {
+                continue;
+            };
+            let ep_key = (ep.model_uid.clone(), ep.replica_id);
+            let last_seen = last_ts_by_ep.get(&ep_key).copied().unwrap_or(0);
+            let mut max_ts = last_seen;
+            let mut prefill_samples = Vec::new();
+            let mut decode_samples = Vec::new();
+            for s in payload.samples {
+                if s.ts_ms <= last_seen || !s.step_ms.is_finite() || s.step_ms <= 0.0 {
+                    continue;
+                }
+                max_ts = max_ts.max(s.ts_ms);
+                if s.is_decode {
+                    decode_samples.push(crate::latency_predictor::RooflineDecodeSample {
+                        batch_size: s.batch_size.max(1) as f64,
+                        expert_activation_ratio: 8.0 / 256.0,
+                        tokens_per_seq: 1.0,
+                        step_ms: s.step_ms,
+                    });
+                } else if s.uncached_tokens > 0 || s.restored_tokens > 0 {
+                    prefill_samples.push(
+                        crate::latency_predictor::RooflinePrefillSample::from_single_seq(
+                            s.uncached_tokens as f64,
+                            s.cached_tokens as f64,
+                            s.restored_tokens as f64,
+                            s.step_ms,
+                        ),
+                    );
+                }
+            }
+            if max_ts > last_seen {
+                last_ts_by_ep.insert(ep_key, max_ts);
+                router.ingest_roofline_step_samples(
+                    &ep.model_uid,
+                    &prefill_samples,
+                    &decode_samples,
+                );
+            }
+        }
+    }
+}
