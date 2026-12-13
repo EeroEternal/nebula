@@ -24,9 +24,9 @@ pub mod strategy;
 pub mod sync;
 mod tool_pause;
 
+use pd_split::PD_WARM_CACHE_MS;
 #[cfg(test)]
 use pd_split::{lookup_matched_tokens_for_router, warm_cache_key, PD_WARM_CACHE_MAX_ENTRIES};
-use pd_split::PD_WARM_CACHE_MS;
 pub use sse::{response_has_tool_calls, sse_error_frame, ToolCallScanner};
 #[cfg(test)]
 use tool_pause::pin_prefix_len;
@@ -295,7 +295,11 @@ fn extract_body_hints_single_pass(
                     .iter()
                     .filter_map(|x| x.as_u64().map(|n| n as u32))
                     .collect();
-                if ids.is_empty() { None } else { Some(ids) }
+                if ids.is_empty() {
+                    None
+                } else {
+                    Some(ids)
+                }
             }
             _ => None,
         },
@@ -676,7 +680,10 @@ impl Router {
                 continue;
             }
             let pending = fresh_stats
-                .map(|s| s.pending_requests.saturating_add(s.waiting_requests.unwrap_or(0)))
+                .map(|s| {
+                    s.pending_requests
+                        .saturating_add(s.waiting_requests.unwrap_or(0))
+                })
                 .unwrap_or(0);
             let kv_penalty = kv_usage.unwrap_or(0.0) * (4.0 + prompt_pressure);
             let score = pending as f64 + kv_penalty;
@@ -2225,7 +2232,8 @@ impl Router {
                     stage = ?want,
                     "pd_split role pool empty; falling back to all candidates"
                 );
-            } else if want == ReplicaRole::Prefill && is_short_prompt && any_prefix_owner.is_none() {
+            } else if want == ReplicaRole::Prefill && is_short_prompt && any_prefix_owner.is_none()
+            {
                 // Only bypass to Decode replicas with fresh stats (`s.is_some()`)
                 // whose pending_requests == 0 or <= min_prefill_pending:
                 // never treat missing stats as `pending_requests = 0` or include

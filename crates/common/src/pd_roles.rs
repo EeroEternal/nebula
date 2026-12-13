@@ -285,7 +285,10 @@ mod tests {
         let r1 = tbl.worker_weights[&1];
         assert!(r1.draining_decode);
         assert!(!r1.accepts_decode());
-        assert!(!r1.accepts_prefill(), "must finish draining before accepting P");
+        assert!(
+            !r1.accepts_prefill(),
+            "must finish draining before accepting P"
+        );
 
         // Still draining while inflight > 0 and below 30s timeout.
         assert!(!tbl.is_drain_complete(1, 3, 15_000));

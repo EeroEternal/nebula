@@ -248,12 +248,7 @@ pub async fn proxy_chat_completions(
     let agent_branch_finish = headers
         .get(common::HEADER_AGENT_BRANCH_FINISH)
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        })
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
 
     let agent_branch_active = agent_session_id.is_some()

@@ -1071,7 +1071,11 @@ mod tests {
             .unwrap()
             .render(ctx2)
             .unwrap();
-        let raw_ids2 = tk.encode(rendered2.as_str(), false).unwrap().get_ids().to_vec();
+        let raw_ids2 = tk
+            .encode(rendered2.as_str(), false)
+            .unwrap()
+            .get_ids()
+            .to_vec();
         assert_eq!(ids2, raw_ids2);
         assert!(ids2.len() > ids1.len());
     }

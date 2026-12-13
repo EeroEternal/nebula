@@ -578,7 +578,10 @@ mod tests {
             let t_c = ((i % 6) as f64) * 2048.0;
             let t_rst = ((i % 4) as f64) * 512.0;
             let quad = t_uc * t_c + 0.5 * t_uc * (t_uc + 1.0);
-            let true_ms = 3.5 + 12.0 * (t_uc / 1_000.0) + 0.45 * (quad / 1_000_000.0) + 1.8 * (t_rst / 1_000.0);
+            let true_ms = 3.5
+                + 12.0 * (t_uc / 1_000.0)
+                + 0.45 * (quad / 1_000_000.0)
+                + 1.8 * (t_rst / 1_000.0);
             pred.record_roofline_prefill_step(
                 "dsv41",
                 RooflinePrefillSample {
@@ -589,8 +592,13 @@ mod tests {
                 },
             );
         }
-        let pw = pred.roofline_prefill_weights("dsv41").expect("prefill nnls");
-        assert!(pw.iter().all(|&c| c >= 0.0), "all weights must be >= 0: {pw:?}");
+        let pw = pred
+            .roofline_prefill_weights("dsv41")
+            .expect("prefill nnls");
+        assert!(
+            pw.iter().all(|&c| c >= 0.0),
+            "all weights must be >= 0: {pw:?}"
+        );
         let probe_p = RooflinePrefillSample::from_single_seq(4096.0, 8192.0, 1024.0, 0.0);
         let expected_p = 3.5
             + 12.0 * (probe_p.sum_t_uc / 1_000.0)
@@ -621,7 +629,10 @@ mod tests {
             );
         }
         let dw = pred.roofline_decode_weights("dsv41").expect("decode nnls");
-        assert!(dw.iter().all(|&d| d >= 0.0), "all decode weights >= 0: {dw:?}");
+        assert!(
+            dw.iter().all(|&d| d >= 0.0),
+            "all decode weights >= 0: {dw:?}"
+        );
         let probe_d = RooflineDecodeSample {
             batch_size: 16.0,
             expert_activation_ratio: 8.0 / 256.0,
