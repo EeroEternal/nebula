@@ -332,7 +332,8 @@ mod tests {
         use axum::{http::HeaderMap, routing::post, Json, Router as AxumRouter};
         use std::sync::{Arc, Mutex};
 
-        let received: Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>> =
+        type RecordedRetentionCall = (Option<String>, serde_json::Value);
+        let received: Arc<Mutex<Vec<RecordedRetentionCall>>> =
             Arc::new(Mutex::new(Vec::new()));
         let rec_clone = Arc::clone(&received);
         let app = AxumRouter::new().route(
@@ -378,7 +379,7 @@ mod tests {
         );
         assert!(!t1.compacted);
         for _ in 0..40 {
-            if received.lock().expect("lock").len() >= 1 {
+            if !received.lock().expect("lock").is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

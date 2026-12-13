@@ -2322,14 +2322,13 @@ impl Router {
             .iter()
             .map(|(ep, _)| ep.replica_id)
             .collect();
-        let allowed_slice: Vec<u32> = allowed_ids.iter().copied().collect();
         let scoped_tiered = prefix_hashes.and_then(|hs| {
             if hs.is_empty() {
                 None
             } else {
                 Some(
                     self.prefix_index
-                        .lookup_tiered(model_uid, hs, Some(&allowed_slice)),
+                        .lookup_tiered(model_uid, hs, Some(&allowed_ids)),
                 )
             }
         });
