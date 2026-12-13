@@ -57,6 +57,15 @@ pub async fn endpoints_sync_loop(
     }
 }
 
+fn placement_has_shared_l2(plan: &PlacementPlan) -> bool {
+    plan.assignments.iter().any(|a| {
+        a.kv_sharing
+            .as_ref()
+            .and_then(|kv| kv.shared_l2.as_ref())
+            .is_some_and(|s| !common::zstep_shared_l2_env(s).is_empty())
+    })
+}
+
 pub async fn placement_sync_loop(
     store: MetaStoreHandle,
     router: Arc<crate::Router>,
@@ -75,6 +84,11 @@ pub async fn placement_sync_loop(
         for (_k, v, _rev) in items {
             if let Ok(plan) = serde_json::from_slice::<PlacementPlan>(&v) {
                 router.set_model_mapping(&plan.model_uid, &plan.model_name);
+                if placement_has_shared_l2(&plan) {
+                    router.set_model_shared_l2(&plan.model_uid, true);
+                } else {
+                    router.clear_model_shared_l2(&plan.model_uid);
+                }
                 versions.push((plan.model_uid, plan.version));
             }
         }
@@ -96,6 +110,11 @@ pub async fn placement_sync_loop(
                         continue;
                     };
                     router.set_model_mapping(&plan.model_uid, &plan.model_name);
+                    if placement_has_shared_l2(&plan) {
+                        router.set_model_shared_l2(&plan.model_uid, true);
+                    } else {
+                        router.clear_model_shared_l2(&plan.model_uid);
+                    }
                     router.set_plan_version(&plan.model_uid, plan.version);
                 }
                 None => {
@@ -107,6 +126,7 @@ pub async fn placement_sync_loop(
                         .to_string();
                     if !model_uid.is_empty() {
                         router.clear_plan_version(&model_uid);
+                        router.clear_model_shared_l2(&model_uid);
                     }
                 }
             }

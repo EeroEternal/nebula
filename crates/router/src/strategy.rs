@@ -726,7 +726,9 @@ impl RoutingStrategy for PredictedTtft {
                 .unwrap_or(0) as f64
                 * block_tokens;
             let remaining_after_gpu = (prompt_tokens - gpu_toks).max(0.0);
-            let local_l2_toks = raw_l2_toks.min(remaining_after_gpu);
+            // `l2_matches` is cumulative prefix depth from block 0 (inclusive of write-through GPU L1),
+            // so subtract `gpu_toks` before counting additional local L2 tokens to fetch.
+            let local_l2_toks = (raw_l2_toks - gpu_toks).max(0.0).min(remaining_after_gpu);
             let remote_l2_toks = if ctx.shared_l2_enabled {
                 (max_l2_toks - gpu_toks - local_l2_toks)
                     .max(0.0)
@@ -1531,6 +1533,58 @@ mod tests {
         assert_eq!(
             sel_shared.index, 1,
             "idle peer must absorb overflow via Shared L2 RDMA pull"
+        );
+    }
+
+    #[test]
+    fn predicted_ttft_write_through_l2_does_not_double_count_or_penalize_gpu_owner() {
+        let strat = parse_strategy("predicted_ttft").expect("parse predicted_ttft");
+        let eps = [make_ep("m1", 0), make_ep("m1", 1)];
+        // Both replicas have moderate backlog so `copy_price` is elevated (~2.05).
+        // r0 holds the first 8K of a 16K prompt in BOTH GPU L1 and write-through local L2
+        // (same 0..8K prefix); r1 holds 0 blocks. r0 must NOT be penalized for "fetching"
+        // the 8K it already holds in GPU HBM!
+        let stats = [
+            EndpointStats {
+                pending_requests: 8,
+                waiting_requests: Some(2),
+                running_requests: Some(6),
+                ..Default::default()
+            },
+            EndpointStats {
+                pending_requests: 8,
+                waiting_requests: Some(2),
+                running_requests: Some(6),
+                ..Default::default()
+            },
+        ];
+        let cands: Vec<Candidate> = (0..2)
+            .map(|i| Candidate {
+                endpoint: &eps[i],
+                stats: Some(&stats[i]),
+            })
+            .collect();
+        let mut gpu = std::collections::HashMap::new();
+        gpu.insert(0u32, 64usize); // 8,192 tokens in r0 GPU L1
+        let mut l2 = std::collections::HashMap::new();
+        l2.insert(0u32, 64usize); // Same 8,192 tokens in r0 write-through L2
+
+        let sel = strat
+            .select(
+                &SelectionCtx {
+                    prefix_matches: Some(&gpu),
+                    l2_matches: Some(&l2),
+                    shared_l2_enabled: false,
+                    prompt_tokens: 16_384,
+                    block_size: 128,
+                    ..SelectionCtx::none()
+                },
+                &cands,
+            )
+            .expect("sel");
+        assert_eq!(
+            sel.index, 0,
+            "r0 already holds 0..8K in GPU HBM and must beat cold r1 without fake L2 copy penalty"
         );
     }
 }

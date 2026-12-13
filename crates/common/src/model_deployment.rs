@@ -647,7 +647,18 @@ pub fn hardware_family_of_platform(platform: &str) -> String {
 /// deployments such as multi-replica `zstep` and `PdSplit` deployments).
 pub fn validate_kv_sharing_spec(kv: &KvSharingSpec) -> Result<(), String> {
     let url = kv.remote_url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let has_standalone_shared_l2 = kv
+        .shared_l2
+        .as_ref()
+        .is_some_and(|s| !zstep_shared_l2_env(s).is_empty());
+    if url.is_empty() {
+        if !has_standalone_shared_l2 {
+            return Err(
+                "kv_sharing.remote_url must start with http:// or https:// (pointing to `nebula serve kv`, or declare a standalone shared_l2 backend such as `mooncake_rdma`)"
+                    .into(),
+            );
+        }
+    } else if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(format!(
             "kv_sharing.remote_url must start with http:// or https:// (pointing to `nebula serve kv`, got '{}')",
             kv.remote_url
@@ -1453,5 +1464,35 @@ mod tests {
             effective_replica_image(&d, Some("spec/img:1"), 1),
             Some("rep/img:3")
         );
+    }
+
+    #[test]
+    fn validate_kv_sharing_allows_empty_remote_url_only_for_standalone_shared_l2() {
+        let mut standalone = KvSharingSpec {
+            remote_url: String::new(),
+            serde: "naive".into(),
+            local_cpu_size_gb: None,
+            local_disk_path: None,
+            local_disk_size_gb: None,
+            pin_timeout_sec: None,
+            pin_budget_gb: None,
+            shared_l2: Some(SharedL2PoolSpec {
+                backend: "mooncake_rdma".into(),
+                master_addr: Some("10.0.0.1:50051".into()),
+                metadata_server: Some("http://10.0.0.1:8080/metadata".into()),
+                ..SharedL2PoolSpec::default()
+            }),
+        };
+        assert!(validate_kv_sharing_spec(&standalone).is_ok());
+
+        // Non-standalone backend (nebula_kv) or absent shared_l2 still requires http(s) remote_url.
+        standalone.shared_l2 = Some(SharedL2PoolSpec {
+            backend: "nebula_kv".into(),
+            ..SharedL2PoolSpec::default()
+        });
+        assert!(validate_kv_sharing_spec(&standalone).is_err());
+
+        standalone.shared_l2 = None;
+        assert!(validate_kv_sharing_spec(&standalone).is_err());
     }
 }

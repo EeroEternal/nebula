@@ -713,6 +713,10 @@ impl Router {
         self.shared_l2_models.insert(model_uid.into(), enabled);
     }
 
+    pub fn clear_model_shared_l2(&self, model_uid: &str) {
+        self.shared_l2_models.remove(model_uid);
+    }
+
     pub fn is_shared_l2_enabled(&self, model_uid: &str) -> bool {
         self.shared_l2_models
             .get(model_uid)
@@ -748,8 +752,10 @@ impl Router {
         let tiered = self
             .prefix_index
             .lookup_tiered(model_uid, prefix_hashes, Some(&allowed));
+        let local_gpu_blocks = tiered.gpu_matches.get(&replica_id).copied().unwrap_or(0);
         let l2_blocks = tiered.l2_matches.get(&replica_id).copied().unwrap_or(0);
-        let l2_tokens = l2_blocks.saturating_mul(bs);
+        let pull_blocks = l2_blocks.saturating_sub(local_gpu_blocks);
+        let l2_tokens = pull_blocks.saturating_mul(bs);
         (l2_tokens >= self.min_pull_tokens).then_some(l2_tokens)
     }
 
@@ -2327,13 +2333,31 @@ impl Router {
                 )
             }
         });
+        let shared_l2_enabled = self.is_shared_l2_enabled(model_uid);
         let scoped_prefix_owner = scoped_tiered.as_ref().and_then(|t| {
             t.best_gpu
                 .map(|(r, _)| r)
                 .or_else(|| t.best_l2.map(|(r, _)| r))
         });
         let scoped_prefix_matches = scoped_tiered.as_ref().map(|t| t.gpu_matches.clone());
-        let scoped_l2_matches = scoped_tiered.as_ref().map(|t| t.l2_matches.clone());
+        // When cross-node Shared L2 is enabled, use unscoped cluster-wide `l2_matches` so
+        // `PredictedTtft` still sees Shared L2 blocks published by peers outside `allowed_slice`
+        // (e.g. Prefill replicas during `pd_split`, draining replicas, or retry-excluded owners).
+        let scoped_l2_matches = if shared_l2_enabled {
+            prefix_hashes.and_then(|hs| {
+                if hs.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.prefix_index
+                            .lookup_tiered(model_uid, hs, None)
+                            .l2_matches,
+                    )
+                }
+            })
+        } else {
+            scoped_tiered.as_ref().map(|t| t.l2_matches.clone())
+        };
         let prefix_owner = if is_pd_split {
             scoped_prefix_owner
         } else {
@@ -2416,7 +2440,7 @@ impl Router {
             prefix_owner,
             prefix_matches: scoped_prefix_matches.as_ref(),
             l2_matches: scoped_l2_matches.as_ref(),
-            shared_l2_enabled: self.is_shared_l2_enabled(model_uid),
+            shared_l2_enabled,
             prompt_tokens: prompt_tokens_est,
             block_size,
             prefix_key_seed,
@@ -5178,6 +5202,28 @@ mod session_and_prefix_consolidation_tests {
         assert_eq!(
             router.l2_pull_hint_header("dsv41", 1, &hashes).as_deref(),
             Some("tokens=4096;source=shared_l2")
+        );
+
+        // Even when replica 0 is excluded (e.g. retry or circuit-open), route_excluding
+        // must still see replica 0's cluster-wide Shared L2 blocks instead of falling back
+        // to `no_signal`.
+        router.upsert_endpoint(ready_ep("dsv41", 0));
+        router.upsert_endpoint(ready_ep("dsv41", 1));
+        router.upsert_endpoint(ready_ep("dsv41", 2));
+        let ep = router
+            .route_excluding(
+                &ExecutionContext::default(),
+                "dsv41",
+                ("dsv41", 0),
+                Some(&hashes),
+                false,
+            )
+            .expect("route excluding r0");
+        assert!(matches!(ep.replica_id, 1 | 2));
+        assert_eq!(
+            router.strategy_fallback_total("predicted_ttft", "no_signal"),
+            0,
+            "shared_l2_enabled must preserve cluster-wide L2 signal when publisher r0 is excluded"
         );
     }
 }
