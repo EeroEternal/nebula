@@ -121,6 +121,11 @@ impl NebulaKvManager {
             .or_else(|| self.store.get_shared(model_uid, chunk_hash))
     }
 
+    /// Fast O(1) check whether any replica holds `chunk_hash` for `model_uid` in L1 or L2.
+    pub fn has_shared_chunk(&self, model_uid: &str, chunk_hash: &str) -> bool {
+        self.store.has_shared(model_uid, chunk_hash)
+    }
+
     /// Retrieve raw KV tensor bytes for `(model_uid, chunk_hash)` from any
     /// replica of `model_uid` (model-scoped shared prefix retrieval).
     pub fn get_shared_chunk(
