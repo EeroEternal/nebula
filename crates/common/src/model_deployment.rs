@@ -650,14 +650,17 @@ pub fn hardware_family_of_platform(platform: &str) -> String {
 /// deployments such as multi-replica `zstep` and `PdSplit` deployments).
 pub fn validate_kv_sharing_spec(kv: &KvSharingSpec) -> Result<(), String> {
     let url = kv.remote_url.trim();
-    let has_standalone_shared_l2 = kv
-        .shared_l2
-        .as_ref()
-        .is_some_and(|s| !zstep_shared_l2_env(s).is_empty());
+    let has_standalone_shared_l2 = kv.shared_l2.as_ref().is_some_and(|s| {
+        let env = zstep_shared_l2_env(s);
+        !env.is_empty()
+            && env
+                .iter()
+                .any(|(k, v)| *k == "ZSTEP_SHARED_L2_MASTER" && !v.is_empty())
+    });
     if url.is_empty() {
         if !has_standalone_shared_l2 {
             return Err(
-                "kv_sharing.remote_url must start with http:// or https:// (pointing to `nebula serve kv`, or declare a standalone shared_l2 backend such as `mooncake_rdma`)"
+                "kv_sharing.remote_url must start with http:// or https:// (pointing to `nebula serve kv`, or declare a standalone shared_l2 backend with non-empty `master_addr`)"
                     .into(),
             );
         }
@@ -1495,6 +1498,14 @@ mod tests {
             ..SharedL2PoolSpec::default()
         });
         assert!(validate_kv_sharing_spec(&standalone).is_ok());
+
+        // Missing master_addr with empty remote_url must be rejected.
+        standalone.shared_l2 = Some(SharedL2PoolSpec {
+            backend: "nebula_kv".into(),
+            master_addr: None,
+            ..SharedL2PoolSpec::default()
+        });
+        assert!(validate_kv_sharing_spec(&standalone).is_err());
 
         // Unknown backend or absent shared_l2 still requires http(s) remote_url.
         standalone.shared_l2 = Some(SharedL2PoolSpec {

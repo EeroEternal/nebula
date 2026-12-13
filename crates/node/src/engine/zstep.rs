@@ -251,7 +251,15 @@ impl Engine for ZstepEngine {
                 ));
             }
             if let Some(shared_l2) = kv.shared_l2.as_ref() {
-                kv_envs.extend(common::zstep_shared_l2_env(shared_l2));
+                let mut l2_envs = common::zstep_shared_l2_env(shared_l2);
+                let is_nebula_kv = l2_envs
+                    .iter()
+                    .any(|(k, v)| *k == "ZSTEP_SHARED_L2_BACKEND" && v == "nebula_kv");
+                let has_master = l2_envs.iter().any(|(k, _)| *k == "ZSTEP_SHARED_L2_MASTER");
+                if is_nebula_kv && !has_master && !kv.remote_url.trim().is_empty() {
+                    l2_envs.push(("ZSTEP_SHARED_L2_MASTER", kv.remote_url.trim().to_string()));
+                }
+                kv_envs.extend(l2_envs);
             }
         }
 
