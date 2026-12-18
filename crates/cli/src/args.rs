@@ -146,6 +146,12 @@ pub enum Command {
         /// Disable Gateway bearer token auth for local dev
         #[arg(long, default_value_t = false)]
         auth_disabled: bool,
+        /// Attach one externally managed XEngine server to the in-memory stack.
+        #[arg(long, requires = "xengine_model", conflicts_with = "data_dir")]
+        xengine_url: Option<String>,
+        /// Exact --served-model-name exposed by the attached XEngine.
+        #[arg(long, requires = "xengine_url")]
+        xengine_model: Option<String>,
     },
     /// Run a lightweight streaming latency & throughput benchmark against Gateway
     Benchmark {

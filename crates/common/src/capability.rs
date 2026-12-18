@@ -91,11 +91,11 @@ pub fn static_version_support(engine_type: &str) -> Vec<EngineVersionSupport> {
             max_exclusive: None,
             known_issues: Vec::new(),
         }],
-        "zstep" => vec![EngineVersionSupport {
-            engine_type: "zstep".into(),
+        "xengine" => vec![EngineVersionSupport {
+            engine_type: "xengine".into(),
             min_inclusive: Some("0.1.0".into()),
             max_exclusive: None,
-            known_issues: vec!["tool_calling is not enabled in online serving".into()],
+            known_issues: Vec::new(),
         }],
         _ => Vec::new(),
     }
@@ -246,7 +246,7 @@ pub struct EngineCapability {
 }
 
 /// Engine types Nebula can launch as ordinary replicas today.
-pub const KNOWN_ENGINE_TYPES: &[&str] = &["vllm", "sglang", "tokenspeed", "zstep"];
+pub const KNOWN_ENGINE_TYPES: &[&str] = &["vllm", "sglang", "tokenspeed", "xengine"];
 
 /// Default engine when `engine_type` is omitted (backward compatible).
 pub const DEFAULT_ENGINE_TYPE: &str = "vllm";
@@ -278,14 +278,14 @@ pub fn static_capability(engine_type: &str) -> Option<EngineCapability> {
         "vllm" => Some(static_capability_vllm()),
         "sglang" => Some(static_capability_sglang()),
         "tokenspeed" => Some(static_capability_tokenspeed()),
-        "zstep" => Some(static_capability_zstep()),
+        "xengine" => Some(static_capability_xengine()),
         _ => None,
     }
 }
 
-pub fn static_capability_zstep() -> EngineCapability {
+pub fn static_capability_xengine() -> EngineCapability {
     EngineCapability {
-        engine_type: "zstep".into(),
+        engine_type: "xengine".into(),
         engine_version: None,
         source: CapabilitySource::StaticTable,
         quantization: None,
@@ -300,7 +300,7 @@ pub fn static_capability_zstep() -> EngineCapability {
         structured_output: Some(false),
         kv_connector: Some(false),
         grpc: Some(false),
-        tool_calling: SupportLevel::Unsupported,
+        tool_calling: SupportLevel::Supported,
         score_api: SupportLevel::Unsupported,
         topologies: vec![
             ServingTopologyKind::Standalone,
@@ -314,7 +314,7 @@ pub fn static_capability_zstep() -> EngineCapability {
             ttft: SupportLevel::Supported,
             tpot: SupportLevel::Supported,
         },
-        notes: Some("zstep native Rust/CUDA inference engine replicas".into()),
+        notes: Some("xengine native Rust/CUDA inference engine replicas".into()),
     }
 }
 
@@ -445,18 +445,20 @@ pub fn validate_model_config(
         || config.max_num_batched_tokens.is_some()
         || config.enable_chunked_prefill.is_some()
     {
-        if !matches!(engine_type, "vllm" | "zstep") {
+        if !matches!(engine_type, "vllm" | "xengine") {
             return Err(
-                "scheduler tuning fields are currently supported only for vllm and zstep".into(),
+                "scheduler tuning fields are currently supported only for vllm and xengine".into(),
             );
         }
         if config.max_num_seqs == Some(0) || config.max_num_batched_tokens == Some(0) {
             return Err("max_num_seqs and max_num_batched_tokens must be positive".into());
         }
-        if engine_type == "zstep" && config.max_num_seqs.is_some_and(|s| s > 128) {
-            return Err("zstep max_num_seqs must be in 1..=128 (decode CUDA Graph ceiling)".into());
+        if engine_type == "xengine" && config.max_num_seqs.is_some_and(|s| s > 128) {
+            return Err(
+                "xengine max_num_seqs must be in 1..=128 (decode CUDA Graph ceiling)".into(),
+            );
         }
-        if engine_type == "zstep" {
+        if engine_type == "xengine" {
             let effective_seqs = config.max_num_seqs.unwrap_or(128);
             if let Some(tokens) = config.max_num_batched_tokens {
                 if tokens < effective_seqs {
@@ -517,8 +519,8 @@ pub fn validate_model_config(
                 "engine '{engine_type}' does not support tensor parallelism"
             ));
         }
-        if engine_type == "zstep" && tp > 16 {
-            return Err("zstep tensor_parallel_size must be in 1..=16".into());
+        if engine_type == "xengine" && tp > 16 {
+            return Err("xengine tensor_parallel_size must be in 1..=16".into());
         }
     }
 
@@ -532,14 +534,14 @@ pub fn validate_model_config(
         return Err("block_size must be >= 1".into());
     }
 
-    if engine_type == "zstep" {
+    if engine_type == "xengine" {
         if let Some(ref dtype) = config.kv_cache_dtype {
             if !matches!(
                 dtype.as_str(),
                 "auto" | "fp8" | "fp8_e4m3" | "bf16" | "bfloat16"
             ) {
                 return Err(format!(
-                    "unsupported zstep kv_cache_dtype '{dtype}'; supported: auto, fp8, fp8_e4m3, bf16, bfloat16"
+                    "unsupported xengine kv_cache_dtype '{dtype}'; supported: auto, fp8, fp8_e4m3, bf16, bfloat16"
                 ));
             }
         }
@@ -551,10 +553,10 @@ pub fn validate_model_config(
         if let Some(ref mode) = config.tokenizer_mode {
             if !matches!(
                 mode.as_str(),
-                "auto" | "deepseek_v41" | "chatml" | "qwen4_moe" | "hy4_flash"
+                "auto" | "deepseek_v41" | "chatml" | "qwen4" | "hy_v4_flash" | "hy4_flash"
             ) {
                 return Err(format!(
-                    "unsupported zstep tokenizer_mode '{mode}'; supported: auto, deepseek_v41, chatml, qwen4_moe, hy4_flash"
+                    "unsupported xengine tokenizer_mode '{mode}'; supported: auto, deepseek_v41, chatml, qwen4, hy_v4_flash, hy4_flash"
                 ));
             }
         }
@@ -575,7 +577,7 @@ pub fn validate_model_config(
     if let Some(ref spec) = config.speculative_config {
         use crate::model_request::SpeculativeMethod;
 
-        if engine_type == "zstep" {
+        if engine_type == "xengine" {
             if !matches!(
                 spec.method,
                 Some(
@@ -586,13 +588,13 @@ pub fn validate_model_config(
                 )
             ) {
                 return Err(
-                    "engine 'zstep' supports speculative_config.method 'dspark', 'mtp', 'ngram', or 'dfly2'"
+                    "engine 'xengine' supports speculative_config.method 'dspark', 'mtp', 'ngram', or 'dfly2'"
                         .into(),
                 );
             }
             if spec.num_speculative_tokens.is_some_and(|k| k > 7) {
                 return Err(
-                    "zstep speculative_config.num_speculative_tokens must be in 1..=7 (spec_verify_width <= 8)"
+                    "xengine speculative_config.num_speculative_tokens must be in 1..=7 (spec_verify_width <= 8)"
                         .into(),
                 );
             }
@@ -602,7 +604,7 @@ pub fn validate_model_config(
                 .is_some_and(|s| !s.trim().is_empty())
             {
                 return Err(
-                    "zstep loads built-in DSpark/MTP/DFly2 weights from model_dir and does not accept speculative_config.draft_model"
+                    "xengine loads built-in DSpark/MTP/DFly2 weights from model_dir and does not accept speculative_config.draft_model"
                         .into(),
                 );
             }
@@ -663,7 +665,20 @@ pub fn validate_model_config(
 /// Check whether an environment variable key is on the explicit allowlist for
 /// engine runtime policy injection (e.g. Evolith `Sm120Policy` / `SailPolicy`).
 /// Rejects arbitrary process env vars (`PATH`, `LD_PRELOAD`, secrets, etc.).
-pub fn is_allowed_engine_env_key(engine_type: &str, key: &str) -> bool {
+pub fn is_allowed_engine_env_entry(
+    engine_type: &str,
+    env: &BTreeMap<String, String>,
+    key: &str,
+) -> bool {
+    if key == "PYTORCH_CUDA_ALLOC_CONF" {
+        return engine_type == "xengine"
+            && env
+                .get("XENGINE_BACKEND")
+                .is_some_and(|backend| backend == "dcu")
+            && env
+                .get(key)
+                .is_some_and(|value| value == "expandable_segments:False");
+    }
     if key.is_empty()
         || !key
             .bytes()
@@ -672,8 +687,8 @@ pub fn is_allowed_engine_env_key(engine_type: &str, key: &str) -> bool {
         return false;
     }
     match engine_type {
-        "zstep" => {
-            key.starts_with("ZSTEP_")
+        "xengine" => {
+            key.starts_with("XENGINE_")
                 || key.starts_with("FLASHINFER_")
                 || key.starts_with("PRIMS_")
                 || key.starts_with("ASCEND_")
@@ -692,7 +707,7 @@ pub fn validate_engine_extra_env(
     env: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     for (k, v) in env {
-        if !is_allowed_engine_env_key(engine_type, k) {
+        if !is_allowed_engine_env_entry(engine_type, env, k) {
             return Err(format!(
                 "extra_env key '{k}' is not allowlisted for engine '{engine_type}'"
             ));
@@ -885,33 +900,53 @@ mod tests {
             SupportLevel::Supported
         );
 
-        let zs = static_capability_zstep();
-        assert_eq!(zs.source, CapabilitySource::StaticTable);
+        let xe = static_capability_xengine();
+        assert_eq!(xe.source, CapabilitySource::StaticTable);
         assert_eq!(
-            zs.observability.prefix_cache_hit_rate,
+            xe.observability.prefix_cache_hit_rate,
             SupportLevel::Supported
         );
-        assert_eq!(zs.observability.ttft, SupportLevel::Supported);
-        assert_eq!(zs.observability.tpot, SupportLevel::Supported);
-        assert_eq!(zs.tool_calling, SupportLevel::Unsupported);
+        assert_eq!(xe.observability.ttft, SupportLevel::Supported);
+        assert_eq!(xe.observability.tpot, SupportLevel::Supported);
+        assert_eq!(xe.tool_calling, SupportLevel::Supported);
         assert_eq!(
-            tool_calling_for_engine(Some("zstep")),
-            SupportLevel::Unsupported
+            tool_calling_for_engine(Some("xengine")),
+            SupportLevel::Supported
         );
         assert_eq!(
-            zs.native_low_precision_paths.get(&QuantFormat::Fp8),
+            xe.native_low_precision_paths.get(&QuantFormat::Fp8),
             Some(&SupportLevel::Supported)
         );
         assert_eq!(
-            zs.native_low_precision_paths.get(&QuantFormat::W4A4),
+            xe.native_low_precision_paths.get(&QuantFormat::W4A4),
             Some(&SupportLevel::Supported)
         );
     }
 
     #[test]
-    fn zstep_validates_scheduler_bounds_and_rejects_unsupported_knobs() {
-        assert_eq!(validate_engine_type(Some("zstep")).unwrap(), "zstep");
-        assert!(validate_engine_version("zstep", Some("0.1.0")).is_ok());
+    fn dcu_allocator_policy_is_bound_to_backend_and_exact_setting() {
+        let mut env = BTreeMap::from([
+            ("XENGINE_BACKEND".into(), "dcu".into()),
+            (
+                "PYTORCH_CUDA_ALLOC_CONF".into(),
+                "expandable_segments:False".into(),
+            ),
+        ]);
+        assert!(validate_engine_extra_env("xengine", &env).is_ok());
+        env.insert("XENGINE_BACKEND".into(), "cuda".into());
+        assert!(validate_engine_extra_env("xengine", &env).is_err());
+        env.insert("XENGINE_BACKEND".into(), "dcu".into());
+        env.insert(
+            "PYTORCH_CUDA_ALLOC_CONF".into(),
+            "expandable_segments:True".into(),
+        );
+        assert!(validate_engine_extra_env("xengine", &env).is_err());
+    }
+
+    #[test]
+    fn xengine_validates_scheduler_bounds_and_rejects_unsupported_knobs() {
+        assert_eq!(validate_engine_type(Some("xengine")).unwrap(), "xengine");
+        assert!(validate_engine_version("xengine", Some("0.1.0")).is_ok());
 
         let valid = ModelConfig {
             tensor_parallel_size: Some(8),
@@ -923,13 +958,13 @@ mod tests {
             enable_prefix_caching: Some(false),
             ..Default::default()
         };
-        validate_model_config("zstep", &valid).unwrap();
+        validate_model_config("xengine", &valid).unwrap();
 
         let too_many_seqs = ModelConfig {
             max_num_seqs: Some(129),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &too_many_seqs)
+        assert!(validate_model_config("xengine", &too_many_seqs)
             .unwrap_err()
             .contains("1..=128"));
 
@@ -937,23 +972,23 @@ mod tests {
             tensor_parallel_size: Some(16),
             ..valid.clone()
         };
-        validate_model_config("zstep", &tp_16_ok).unwrap();
+        validate_model_config("xengine", &tp_16_ok).unwrap();
 
         let tp_too_large = ModelConfig {
             tensor_parallel_size: Some(17),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &tp_too_large)
+        assert!(validate_model_config("xengine", &tp_too_large)
             .unwrap_err()
             .contains("1..=16"));
 
         let prefix_on = ModelConfig {
             enable_prefix_caching: Some(true),
             max_prefill_chunk: Some(4096),
-            tokenizer_mode: Some("qwen4_moe".into()),
+            tokenizer_mode: Some("qwen4".into()),
             ..valid.clone()
         };
-        validate_model_config("zstep", &prefix_on).unwrap();
+        validate_model_config("xengine", &prefix_on).unwrap();
 
         let with_spec = ModelConfig {
             speculative_config: Some(SpeculativeConfig {
@@ -963,7 +998,7 @@ mod tests {
             }),
             ..valid.clone()
         };
-        validate_model_config("zstep", &with_spec).unwrap();
+        validate_model_config("xengine", &with_spec).unwrap();
 
         for method in [
             SpeculativeMethod::Dspark,
@@ -978,13 +1013,13 @@ mod tests {
                 }),
                 ..valid.clone()
             };
-            validate_model_config("zstep", &supported).unwrap();
+            validate_model_config("xengine", &supported).unwrap();
         }
 
         // Allowlisted Evolith Sm120Policy / SailPolicy env vars pass; arbitrary keys fail closed.
         let mut good_env = BTreeMap::new();
-        good_env.insert("ZSTEP_BACKEND".into(), "cuda".into());
-        good_env.insert("ZSTEP_SHM_ENABLE_PXB_BFP".into(), "1".into());
+        good_env.insert("XENGINE_BACKEND".into(), "cuda".into());
+        good_env.insert("XENGINE_SHM_ENABLE_PXB_BFP".into(), "1".into());
         good_env.insert("FLASHINFER_NVFP4_ATTN_LEGACY_PREPROCESS".into(), "0".into());
         good_env.insert(
             "PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING".into(),
@@ -994,7 +1029,7 @@ mod tests {
             extra_env: Some(good_env),
             ..valid.clone()
         };
-        validate_model_config("zstep", &with_env).unwrap();
+        validate_model_config("xengine", &with_env).unwrap();
 
         let mut bad_env = BTreeMap::new();
         bad_env.insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
@@ -1002,7 +1037,7 @@ mod tests {
             extra_env: Some(bad_env),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &with_bad_env)
+        assert!(validate_model_config("xengine", &with_bad_env)
             .unwrap_err()
             .contains("not allowlisted"));
 
@@ -1014,7 +1049,7 @@ mod tests {
             }),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &too_many_drafts)
+        assert!(validate_model_config("xengine", &too_many_drafts)
             .unwrap_err()
             .contains("1..=7"));
 
@@ -1026,7 +1061,7 @@ mod tests {
                 }),
                 ..valid.clone()
             };
-            assert!(validate_model_config("zstep", &rejected)
+            assert!(validate_model_config("xengine", &rejected)
                 .unwrap_err()
                 .contains("dspark', 'mtp', 'ngram', or 'dfly2"));
         }
@@ -1035,7 +1070,7 @@ mod tests {
             speculative_config: Some(SpeculativeConfig::default()),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &missing_method)
+        assert!(validate_model_config("xengine", &missing_method)
             .unwrap_err()
             .contains("dspark', 'mtp', 'ngram', or 'dfly2"));
 
@@ -1048,16 +1083,16 @@ mod tests {
             }),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &unexpected_draft_model)
+        assert!(validate_model_config("xengine", &unexpected_draft_model)
             .unwrap_err()
             .contains("draft_model"));
 
-        // Effective defaults for zstep: max_num_seqs=128, max_num_batched_tokens=4096, max_model_len=32768.
+        // Effective defaults for xengine: max_num_seqs=128, max_num_batched_tokens=4096, max_model_len=32768.
         let batch_below_default_seqs = ModelConfig {
             max_num_batched_tokens: Some(64),
             ..Default::default()
         };
-        assert!(validate_model_config("zstep", &batch_below_default_seqs)
+        assert!(validate_model_config("xengine", &batch_below_default_seqs)
             .unwrap_err()
             .contains("max_num_batched_tokens must be >= max_num_seqs"));
 
@@ -1065,7 +1100,7 @@ mod tests {
             enable_chunked_prefill: Some(false),
             ..Default::default()
         };
-        assert!(validate_model_config("zstep", &unchunked_without_budget)
+        assert!(validate_model_config("xengine", &unchunked_without_budget)
             .unwrap_err()
             .contains("without chunked prefill"));
 
@@ -1073,7 +1108,7 @@ mod tests {
             block_size: Some(0),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &zero_block)
+        assert!(validate_model_config("xengine", &zero_block)
             .unwrap_err()
             .contains("block_size"));
 
@@ -1081,7 +1116,7 @@ mod tests {
             kv_cache_dtype: Some("int4".into()),
             ..valid.clone()
         };
-        assert!(validate_model_config("zstep", &bad_dtype)
+        assert!(validate_model_config("xengine", &bad_dtype)
             .unwrap_err()
             .contains("kv_cache_dtype"));
 
@@ -1089,7 +1124,7 @@ mod tests {
             tokenizer_mode: Some("mistral".into()),
             ..valid
         };
-        assert!(validate_model_config("zstep", &bad_tok_mode)
+        assert!(validate_model_config("xengine", &bad_tok_mode)
             .unwrap_err()
             .contains("tokenizer_mode"));
     }

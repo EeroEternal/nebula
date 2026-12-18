@@ -330,8 +330,8 @@ pub fn default_compatibility_rules(now_ms: u64) -> Vec<CompatibilityRule> {
             updated_at_ms: now_ms,
         },
         CompatibilityRule {
-            id: "zstep-nvidia-cuda".into(),
-            engine_type: "zstep".into(),
+            id: "xengine-nvidia-cuda".into(),
+            engine_type: "xengine".into(),
             engine_version_min: Some("0.1.0".into()),
             engine_version_max: None,
             platforms: vec!["nvidia-cuda".into()],
@@ -339,12 +339,12 @@ pub fn default_compatibility_rules(now_ms: u64) -> Vec<CompatibilityRule> {
             min_cuda_version: Some("12.8".into()),
             verdict: CompatVerdict::Allow,
             known_issues: vec![],
-            notes: Some("Default NVIDIA SM120/Blackwell path for zstep".into()),
+            notes: Some("Default NVIDIA SM120/Blackwell path for xengine".into()),
             updated_at_ms: now_ms,
         },
         CompatibilityRule {
-            id: "zstep-ascend-npu".into(),
-            engine_type: "zstep".into(),
+            id: "xengine-ascend-npu".into(),
+            engine_type: "xengine".into(),
             engine_version_min: Some("1.3.0".into()),
             engine_version_max: None,
             platforms: vec!["ascend-npu".into(), "ascend-cann9".into()],
@@ -352,12 +352,12 @@ pub fn default_compatibility_rules(now_ms: u64) -> Vec<CompatibilityRule> {
             min_cuda_version: None,
             verdict: CompatVerdict::Allow,
             known_issues: vec![],
-            notes: Some("Ascend 910C (up to 16-Die MegaMoE MC2 / DP=2) path for zstep".into()),
+            notes: Some("Ascend 910C (up to 16-Die MegaMoE MC2 / DP=2) path for xengine".into()),
             updated_at_ms: now_ms,
         },
         CompatibilityRule {
-            id: "zstep-thead-ppu-sail".into(),
-            engine_type: "zstep".into(),
+            id: "xengine-thead-ppu-sail".into(),
+            engine_type: "xengine".into(),
             engine_version_min: Some("1.3.0".into()),
             engine_version_max: None,
             platforms: vec!["thead-ppu".into(), "ppu-zw810e".into()],
@@ -365,7 +365,7 @@ pub fn default_compatibility_rules(now_ms: u64) -> Vec<CompatibilityRule> {
             min_cuda_version: None,
             verdict: CompatVerdict::Allow,
             known_issues: vec![],
-            notes: Some("T-Head PPU-ZW810E SAIL backend path for zstep".into()),
+            notes: Some("T-Head PPU-ZW810E SAIL backend path for xengine".into()),
             updated_at_ms: now_ms,
         },
         CompatibilityRule {
@@ -510,28 +510,28 @@ mod tests {
     }
 
     #[test]
-    fn zstep_requires_cuda_12_8_and_driver_550() {
+    fn xengine_requires_cuda_12_8_and_driver_550() {
         let rules = default_compatibility_rules(0);
         let plats = vec!["nvidia-cuda".into()];
         let ok_node = node("nvidia-cuda", "570.124", "12.8");
         let ids = evaluate_compatibility(
             &rules,
             &CompatCheckInput {
-                engine_type: "zstep",
+                engine_type: "xengine",
                 engine_version: Some("0.1.0"),
                 platforms: &plats,
                 node: Some(&ok_node),
-                image_id: Some("zstep-sm120"),
+                image_id: Some("xengine-sm120"),
             },
         )
         .unwrap();
-        assert!(ids.iter().any(|id| id == "zstep-nvidia-cuda"));
+        assert!(ids.iter().any(|id| id == "xengine-nvidia-cuda"));
 
         let old_cuda_node = node("nvidia-cuda", "570.124", "12.4");
         let err = evaluate_compatibility(
             &rules,
             &CompatCheckInput {
-                engine_type: "zstep",
+                engine_type: "xengine",
                 engine_version: Some("0.1.0"),
                 platforms: &plats,
                 node: Some(&old_cuda_node),

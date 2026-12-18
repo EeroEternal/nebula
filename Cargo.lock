@@ -516,6 +516,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "common",
+ "control",
  "futures-util",
  "gateway",
  "kv",

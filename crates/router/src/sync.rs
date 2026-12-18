@@ -62,7 +62,7 @@ fn placement_has_shared_l2(plan: &PlacementPlan) -> bool {
         a.kv_sharing
             .as_ref()
             .and_then(|kv| kv.shared_l2.as_ref())
-            .is_some_and(|s| !common::zstep_shared_l2_env(s).is_empty())
+            .is_some_and(|s| !common::xengine_shared_l2_env(s).is_empty())
     })
 }
 
@@ -350,7 +350,7 @@ struct StepStatsScrapeSample {
 }
 
 /// Background Roofline NNLS calibration loop: periodically scrapes `GET /admin/step-stats`
-/// from Ready `zstep` endpoints and feeds new samples into `OnlineLatencyPredictor` so
+/// from Ready `xengine` endpoints and feeds new samples into `OnlineLatencyPredictor` so
 /// `PredictedTtft` uses hardware-calibrated prefill & L2 fetch rates.
 pub async fn roofline_step_stats_loop(router: Arc<crate::Router>) {
     let interval_secs = std::env::var("NEBULA_ROOFLINE_SCRAPE_SECS")
@@ -359,7 +359,7 @@ pub async fn roofline_step_stats_loop(router: Arc<crate::Router>) {
         .filter(|&s| s >= 2)
         .unwrap_or(15);
     let api_key = std::env::var("NEBULA_AGENT_RETENTION_API_KEY")
-        .or_else(|_| std::env::var("NEBULA_ZSTEP_API_KEY"))
+        .or_else(|_| std::env::var("NEBULA_XENGINE_API_KEY"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());

@@ -35,9 +35,9 @@ pub use benchmark::{
     RecommendRequest, RecommendResponse, WorkloadClass,
 };
 pub use capability::{
-    is_allowed_engine_env_key, parse_version_tuple, resolve_engine_type, score_api_for_engine,
+    is_allowed_engine_env_entry, parse_version_tuple, resolve_engine_type, score_api_for_engine,
     static_capability, static_capability_sglang, static_capability_tokenspeed,
-    static_capability_vllm, static_capability_zstep, static_version_support,
+    static_capability_vllm, static_capability_xengine, static_version_support,
     tool_calling_for_engine, validate_engine_and_config, validate_engine_extra_env,
     validate_engine_type, validate_engine_version, validate_model_config, CapabilitySource,
     EngineCapability, EngineVersionSupport, ObservabilityCapability, QuantFormat,
@@ -75,7 +75,7 @@ pub use model_deployment::{
     hardware_family_of_platform, kv_instance_id, kv_sharing_env, max_matched_tokens,
     max_matched_tokens_for_model, merge_model_config, nebula_kv_instance_env,
     validate_kv_sharing_spec, validate_pd_split_with_context, validate_replica_specs,
-    wait_for_kv_manager, zstep_shared_l2_env, DeploymentTopology, DesiredState, KvSharingSpec,
+    wait_for_kv_manager, xengine_shared_l2_env, DeploymentTopology, DesiredState, KvSharingSpec,
     ModelDeployment, ReplicaPlacementSpec, ReplicaRole, SharedL2PoolSpec, DEFAULT_KV_TIER,
     DEFAULT_PIN_TIMEOUT_SEC, KV_CHUNK_TOKENS, PIN_TIMEOUT_SEC_RANGE,
 };

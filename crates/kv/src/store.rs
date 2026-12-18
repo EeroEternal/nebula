@@ -608,7 +608,7 @@ impl TieredKvStore {
 
     /// Fetch a shared KV chunk for `(model_uid, chunk_hash)` written by *any* replica
     /// of the same model (enables cross-replica prefix sharing for replicated engines
-    /// such as `zstep`, `vllm`, and `sglang`).
+    /// such as `xengine`, `vllm`, and `sglang`).
     /// Fast O(1) existence check across L1 DRAM and L2 NVMe for shared cross-replica chunks.
     pub fn has_shared(&self, model_uid: &str, chunk_hash: &str) -> bool {
         let blob_key = BlobKey::new(model_uid, chunk_hash);
@@ -1245,8 +1245,8 @@ mod tests {
         })
         .unwrap();
 
-        let r0 = KvChunkKey::new("zstep-qwen", "zstep-qwen-0", "shared_h1");
-        let r1 = KvChunkKey::new("zstep-qwen", "zstep-qwen-1", "shared_h1");
+        let r0 = KvChunkKey::new("xengine-qwen", "xengine-qwen-0", "shared_h1");
+        let r1 = KvChunkKey::new("xengine-qwen", "xengine-qwen-1", "shared_h1");
 
         store
             .put(r0.clone(), Bytes::from(vec![0xAAu8; 256]), 256, None)
@@ -1261,7 +1261,7 @@ mod tests {
 
         // Clearing replica 0 detaches its reference, but replica 1 still holds the blob:
         // byte accounting remains exact (256 bytes) and replica 1 can still read it!
-        assert_eq!(store.clear_instance("zstep-qwen-0", None), 256);
+        assert_eq!(store.clear_instance("xengine-qwen-0", None), 256);
         assert_eq!(store.contains(&r0), None);
         assert_eq!(store.contains(&r1), Some(KvTier::L1Dram));
         assert_eq!(store.stats().l1_chunks, 1);
@@ -1270,7 +1270,7 @@ mod tests {
         assert_eq!(data.len(), 256);
 
         // Clearing replica 1 removes the last holder and frees physical bytes cleanly to 0.
-        assert_eq!(store.clear_instance("zstep-qwen-1", None), 256);
+        assert_eq!(store.clear_instance("xengine-qwen-1", None), 256);
         assert_eq!(store.contains(&r1), None);
         assert_eq!(store.stats().l1_chunks, 0);
         assert_eq!(store.stats().l1_bytes, 0);
@@ -1286,8 +1286,8 @@ mod tests {
             ..Default::default()
         };
 
-        let k0 = KvChunkKey::new("zstep-qwen", "zstep-qwen-0", "h_persist");
-        let k1 = KvChunkKey::new("zstep-qwen", "zstep-qwen-1", "h_persist");
+        let k0 = KvChunkKey::new("xengine-qwen", "xengine-qwen-0", "h_persist");
+        let k1 = KvChunkKey::new("xengine-qwen", "xengine-qwen-1", "h_persist");
         {
             let store1 = TieredKvStore::new(cfg.clone()).unwrap();
             store1
@@ -1308,7 +1308,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(
-                store1.pin_chunks("zstep-qwen-0", &["h_persist".into()], None, Some(120)),
+                store1.pin_chunks("xengine-qwen-0", &["h_persist".into()], None, Some(120)),
                 256
             );
             assert_eq!(store1.stats().l2_chunks, 1);
@@ -1325,7 +1325,7 @@ mod tests {
         assert_eq!(store2.contains(&k0), Some(KvTier::L2Disk));
         assert_eq!(store2.contains(&k1), Some(KvTier::L2Disk));
 
-        let (bytes, meta) = store2.get_shared("zstep-qwen", "h_persist").unwrap();
+        let (bytes, meta) = store2.get_shared("xengine-qwen", "h_persist").unwrap();
         assert_eq!(bytes.len(), 300);
         assert_eq!(bytes[0], 0x5A);
         assert_eq!(meta.tier, KvTier::L2Disk);

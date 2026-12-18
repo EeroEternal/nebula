@@ -9,7 +9,7 @@
 | 文档 | 说明 |
 |------|------|
 | [`manual/features.md`](manual/features.md) | **核心特性与能力全景（v2.1）**：单二进制全栈、MetaStore/Raft HA、多引擎与异构算力、原生 Rust KV 缓存、路由与治理 |
-| [`manual/use-cases.md`](manual/use-cases.md) | **典型应用场景与实操指南**：单机研发、双 `zstep` 前缀共享、`pd_split`、异构池化、GitOps/Evolith、Raft HA、MCP Agent 运维 |
+| [`manual/use-cases.md`](manual/use-cases.md) | **典型应用场景与实操指南**：单机研发、双 `xengine` 前缀共享、`pd_split`、异构池化、GitOps/Evolith、Raft HA、MCP Agent 运维 |
 | [`manual/positioning.md`](manual/positioning.md) | 产品定位与特性：是什么、模块说明、术语、能做什么 / 还在路上 |
 | [`manual/module.md`](manual/module.md) | 各功能模块：目录/网关/BFF/监控告警/高可用 |
 | [`manual/deployment.md`](manual/deployment.md) | 怎么安装、默认端口、常见问题 |
@@ -91,8 +91,8 @@
 | [`dev/benefit-verification.md`](dev/benefit-verification.md) | **收益验证报告（客户端口径）**：前缀亲和在冷启动与暖态过载下的 Goodput / P99 / 拒绝率实测 |
 | [`dev/queue-admission.md`](dev/queue-admission.md) | **P0-#2 设计**：引擎级有界公平队列准入（不做 AIMD） |
 | [`dev/prefix-affinity.md`](dev/prefix-affinity.md) | **P1 多副本与前缀亲和**：ZMQ KV events、`sha256_cbor` 链式哈希、`chat_template` 对齐与 `nebula-indexd` 全局索引 |
-| [`dev/engines.md`](dev/engines.md) | 多引擎对齐（vLLM / SGLang / zstep）与共享 KV 选型实测 |
+| [`dev/engines.md`](dev/engines.md) | 多引擎对齐（vLLM / SGLang / xengine）与共享 KV 选型实测 |
 | [`dev/tokenspeed.md`](dev/tokenspeed.md) | **TokenSpeed 架构剖析与 Nebula 演进对标**：Zone A/B 与 Zone C 对标、动态块粒度、远端 `/lookup` 收敛、三类注意力 KV 容量模型与持久化算子编译缓存 |
-| [`dev/zstep.md`](dev/zstep.md) | **zstep 引擎接入与跨仓接口契约**：Zone A/B vs Zone C 边界、`zs-server serve` CLI 映射、探针状态码矩阵（`/health`/`/ready`/Drain）、`429/503` 错误语义、`/metrics` 字段与 P2 KV 事件契约 |
-| [`dev/nebula-kv-connector.md`](dev/nebula-kv-connector.md) | **Nebula 原生 Rust KV Connector 协议契约**：`nebula serve kv` 环境变量注入、`sha256_cbor` 哈希对齐、跨副本共享/去重 HTTP API 与双 `zstep` 实例时序 |
+| [`dev/xengine.md`](dev/xengine.md) | XEngine 原生接入、单机外部实例、Compose 与镜像构建 |
+| [`dev/nebula-kv-connector.md`](dev/nebula-kv-connector.md) | **Nebula 原生 Rust KV Connector 协议契约**：`nebula serve kv` 环境变量注入、`sha256_cbor` 哈希对齐、跨副本共享/去重 HTTP API 与双 `xengine` 实例时序 |
 | [`dev/zstep-plan.md`](dev/zstep-plan.md) | **zstep 在线化与 Nebula 原生纳管开发计划**：零冲突模块边界、`Z1–Z4` / `N1–N2` / `ZN3` 7 切片拆解与真机合龙验收门禁 |

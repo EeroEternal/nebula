@@ -4,7 +4,7 @@
 //! - [`store::TieredKvStore`]: L1 Host DRAM + L2 Local NVMe/Disk tensor storage
 //!   with LRU eviction, pin leases, and per-tenant byte quotas.
 //! - [`manager::NebulaKvManager`]: unified prefix lookup, pin/unpin/clear
-//!   lifecycle control, and Prometheus telemetry across vLLM, SGLang, and zstep.
+//!   lifecycle control, and Prometheus telemetry across vLLM, SGLang, and xengine.
 //! - [`kv_hash`] & [`kv_events`]: engine-agnostic `sha256_cbor` prefix block
 //!   hashing and ZMQ KV-event indexing (`PrefixIndex`).
 //! - [`server`] & [`client`]: Axum HTTP/binary KV server (`nebula serve kv`)

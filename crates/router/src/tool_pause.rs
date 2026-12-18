@@ -52,6 +52,15 @@ pub(crate) fn tool_pause_pin_base_from_env() -> Option<String> {
 }
 
 impl Router {
+    /// Forget local routing and pin metadata when an embedded agent ends its branch.
+    pub fn finish_agent_session(&self, tenant_id: Option<&str>, session_id: &str) {
+        let key = session_key(tenant_id, session_id);
+        self.tool_pause_leases.remove(&key);
+        self.session_prefix_ids.remove(&key);
+        self.session_affinity.remove(&key);
+        self.session_last_seen.remove(&key);
+    }
+
     /// Record a single-use Coding Agent `Tool-Pause` session lease
     /// (`finish_reason == "tool_calls"`, Batch 5.3) scoped to `(tenant_id, session_id)`
     /// so when the same tenant's session returns within the lease window

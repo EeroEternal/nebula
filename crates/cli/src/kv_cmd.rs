@@ -18,7 +18,7 @@ pub enum KvCommand {
     },
     /// Pin prefix chunks for an instance (`{model_uid}-{replica_id}`) with a TTL lease
     Pin {
-        /// Target KV instance ID (e.g. `zstep-qwen-0`)
+        /// Target KV instance ID (e.g. `xengine-qwen-0`)
         instance_id: String,
         /// Comma-separated token IDs to pin
         #[arg(long, value_delimiter = ',', required = true)]
@@ -32,7 +32,7 @@ pub enum KvCommand {
     },
     /// Explicitly unpin prefix chunks for an instance
     Unpin {
-        /// Target KV instance ID (e.g. `zstep-qwen-0`)
+        /// Target KV instance ID (e.g. `xengine-qwen-0`)
         instance_id: String,
         /// Comma-separated token IDs to unpin
         #[arg(long, value_delimiter = ',', required = true)]
@@ -40,7 +40,7 @@ pub enum KvCommand {
     },
     /// Clear cached KV chunks for an instance (optionally restricted to one tier)
     Clear {
-        /// Target KV instance ID (e.g. `zstep-qwen-0`)
+        /// Target KV instance ID (e.g. `xengine-qwen-0`)
         instance_id: String,
         /// Optional tier filter (`L1Dram` or `L2Disk`)
         #[arg(long)]

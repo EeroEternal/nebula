@@ -2,9 +2,12 @@
 
 **Headless, CLI-first, zero-PostgreSQL, zero-etcd-required** LLM inference orchestration platform written in Rust.
 
-Nebula orchestrates black-box inference engines (**vLLM**, **SGLang**, **zstep**, **TokenSpeed**) from a single GPU workstation (`nebula up`) to 1,000–10,000+ GPU clusters (`nebula serve meta` Raft HA + Watch Fan-out Proxy + KV-aware routing & `pd_split`).
+Nebula orchestrates black-box inference engines (**vLLM**, **SGLang**, **XEngine**, **TokenSpeed**) from a single GPU workstation (`nebula up`) to 1,000–10,000+ GPU clusters (`nebula serve meta` Raft HA + Watch Fan-out Proxy + KV-aware routing & `pd_split`).
 
 ---
+
+For an externally managed XEngine, see [XEngine deployment](docs/dev/xengine.md).
+Use `nebula up --xengine-url http://xengine:8000 --xengine-model chat` on a private network with gateway authentication configured.
 
 ## Quickstart (Zero External Dependencies)
 
@@ -74,7 +77,7 @@ All 10 crates live under `crates/` with zero PostgreSQL and zero Web UI dependen
 - **CLI Manual**: [`docs/manual/cli.md`](docs/manual/cli.md)
 - **Observability & Troubleshooting**: [`docs/manual/observability.md`](docs/manual/observability.md)
 - **Pluggable MetaStore & Raft HA**: [`docs/dev/metad.md`](docs/dev/metad.md)
-- **Nebula KV Connector Spec (`zstep`/multi-engine)**: [`docs/dev/nebula-kv-connector.md`](docs/dev/nebula-kv-connector.md)
+- **Nebula KV Connector Spec (`xengine`/multi-engine)**: [`docs/dev/nebula-kv-connector.md`](docs/dev/nebula-kv-connector.md)
 - **Deployment Guide**: [`docs/manual/deployment.md`](docs/manual/deployment.md)
 - **Full Documentation Index**: [`docs/README.md`](docs/README.md)
 - **AI Agent Skills**: `.agents/skills/{deploy-nebula-cluster,operate-nebula,diagnose-nebula,tune-nebula-kv,recover-nebula-control-plane}/SKILL.md`

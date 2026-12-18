@@ -3,7 +3,7 @@ pub mod discover;
 pub mod sglang;
 pub mod tokenspeed;
 pub mod vllm;
-pub mod zstep;
+pub mod xengine;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -354,8 +354,8 @@ pub fn create_engine(
             }
             Ok(Box::new(engine))
         }
-        "zstep" => {
-            let mut engine = zstep::ZstepEngine::new(args);
+        "xengine" => {
+            let mut engine = xengine::XEngine::new(args);
             if let Some(img) = docker_image_override {
                 engine.config.docker_image = Some(img.to_string());
             }
@@ -413,10 +413,10 @@ mod create_engine_tests {
             "tokenspeed"
         );
         assert_eq!(
-            create_engine(&test_args(), Some("zstep"), None)
+            create_engine(&test_args(), Some("xengine"), None)
                 .unwrap()
                 .engine_type(),
-            "zstep"
+            "xengine"
         );
     }
 }

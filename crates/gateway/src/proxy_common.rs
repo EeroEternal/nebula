@@ -25,6 +25,8 @@ pub struct PreparedUpstream {
     pub headers: reqwest::header::HeaderMap,
     /// Execution context built from auth + headers; used by embedded routing.
     pub ctx: common::ExecutionContext,
+    agent_branch: Option<(String, bool)>,
+    pub root_session_id: Option<String>,
     /// Held for the request lifetime when multi-tenant admission is active.
     pub _conc_guard: Option<common::admission::ConcurrencyGuard>,
     /// Populated by embedded router with `(model_uid, replica_id)` so response
@@ -37,6 +39,8 @@ pub async fn prepare_upstream(
     auth: &AuthContext,
     headers: &HeaderMap,
     body_bytes: &[u8],
+    original_payload: Option<&Value>,
+    previous_session: Option<String>,
 ) -> Result<PreparedUpstream, Response> {
     let model = peek_json_model_field(body_bytes);
     if headers.contains_key(HEADER_INFERENCE_HINT) {
@@ -56,6 +60,17 @@ pub async fn prepare_upstream(
             st.metrics.record_session_extracted(src);
         }
     }
+
+    if ctx.session_id.is_none() && st.session_extract.is_fallback_enabled() {
+        if let Some(sid) = original_payload
+            .and_then(|orig| common::extract_session_id_from_json(orig, &st.session_extract))
+        {
+            ctx.session_id = Some(sid);
+            st.metrics
+                .record_session_extracted(common::SessionIdSource::BodyField);
+        }
+    }
+    ctx.session_id = ctx.session_id.or(previous_session);
 
     let _conc_guard = if st.auth.env.multi_tenant {
         if let Some(ref tenant_id) = ctx.tenant_id {
@@ -180,7 +195,12 @@ pub async fn prepare_upstream(
     common::telemetry::inject_trace_context(&mut outbound);
     let req_headers = to_reqwest_headers(&outbound);
 
+    let root_session_id = ctx.session_id.clone();
+    let agent_branch = scope_agent_branch(st.router.as_ref(), model.as_deref(), headers, &mut ctx)
+        .map_err(IntoResponse::into_response)?;
     Ok(PreparedUpstream {
+        root_session_id,
+        agent_branch,
         model,
         request_id: ctx.request_id.clone(),
         headers: req_headers,
@@ -190,33 +210,70 @@ pub async fn prepare_upstream(
     })
 }
 
+fn scope_agent_branch(
+    router: Option<&std::sync::Arc<router::Router>>,
+    model: Option<&str>,
+    headers: &HeaderMap,
+    ctx: &mut common::ExecutionContext,
+) -> Result<Option<(String, bool)>, (StatusCode, &'static str)> {
+    let mut agent_branch = None;
+    if let (Some(router), Some(model), Some(sid)) = (router, model, ctx.session_id.as_deref()) {
+        if headers.contains_key(common::HEADER_AGENT_SESSION_ID)
+            || headers.contains_key(common::HEADER_AGENT_BRANCH_ID)
+            || headers.contains_key(common::HEADER_AGENT_BRANCH_FINISH)
+        {
+            let branch = headers
+                .get(common::HEADER_AGENT_BRANCH_ID)
+                .map(|v| v.to_str().unwrap_or_default().trim())
+                .unwrap_or("main");
+            if branch.is_empty() || branch.len() > 256 || branch.chars().any(char::is_control) {
+                return Err((StatusCode::BAD_REQUEST, "invalid agent branch"));
+            }
+            // A control byte cannot occur in an inbound session header. Scope only
+            // the embedded router key, after constructing the wire headers.
+            let scoped = format!("\0{}:{model}{}:{sid}{branch}", model.len(), sid.len());
+            let finished = headers
+                .get(common::HEADER_AGENT_BRANCH_FINISH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| {
+                    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
+            use sha2::{Digest, Sha256};
+            let tenant = ctx.tenant_id.as_deref().unwrap_or_default();
+            let id = format!(
+                "{:x}",
+                Sha256::digest(format!("{}:{tenant}{scoped}", tenant.len()))
+            );
+            agent_branch = Some((id, finished));
+            if finished {
+                router.finish_agent_session(ctx.tenant_id.as_deref(), &scoped);
+                ctx.session_id = None;
+            } else {
+                ctx.session_id = Some(scoped);
+            }
+        }
+    }
+    Ok(agent_branch)
+}
+
 pub async fn prepare_upstream_from_json(
     st: &AppState,
     auth: &AuthContext,
     headers: &HeaderMap,
     chat_body: &Value,
     original_payload: Option<&Value>,
+    previous_session: Option<String>,
 ) -> Result<PreparedUpstream, Response> {
     let bytes = serde_json::to_vec(chat_body).unwrap_or_default();
-    let mut prepared = prepare_upstream(st, auth, headers, &bytes).await?;
-    // Protocol adapters (`/v1/responses`, `/v1/messages`) reshape `payload` into `chat_body`
-    // and may drop top-level `metadata` / `user` fields; check `original_payload` when still empty.
-    if prepared.ctx.session_id.is_none() && st.session_extract.is_fallback_enabled() {
-        if let Some(orig) = original_payload {
-            if let Some(sid) = common::extract_session_id_from_json(orig, &st.session_extract) {
-                if let Ok(hv) = reqwest::header::HeaderValue::from_str(&sid) {
-                    prepared.headers.insert(
-                        reqwest::header::HeaderName::from_static(common::HEADER_SESSION_ID),
-                        hv,
-                    );
-                }
-                prepared.ctx.session_id = Some(sid);
-                st.metrics
-                    .record_session_extracted(common::SessionIdSource::BodyField);
-            }
-        }
-    }
-    Ok(prepared)
+    prepare_upstream(
+        st,
+        auth,
+        headers,
+        &bytes,
+        original_payload,
+        previous_session,
+    )
+    .await
 }
 
 pub async fn post_router_path(
@@ -744,7 +801,13 @@ pub async fn forward_embedded(
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        req_headers.insert(common::HEADER_INTERNAL_AUTH, HeaderValue::from_static("1"));
+        if ep.node_id == common::endpoint::ATTACHED_XENGINE_NODE {
+            req_headers.remove(reqwest::header::AUTHORIZATION);
+            req_headers.remove(reqwest::header::COOKIE);
+            req_headers.remove("x-api-key");
+        } else {
+            req_headers.insert(common::HEADER_INTERNAL_AUTH, HeaderValue::from_static("1"));
+        }
         common::telemetry::inject_trace_context(&mut req_headers);
 
         let upstream_request = UpstreamRequest {
@@ -846,6 +909,49 @@ pub async fn forward_embedded(
                 }
 
                 router.record_endpoint_success(&ep.model_uid, ep.replica_id);
+                if resp.status().is_success()
+                    && ep.node_id == common::endpoint::ATTACHED_XENGINE_NODE
+                    && router.agent_retention_sync_enabled()
+                {
+                    if let Some((id, finished)) = &prepared.agent_branch {
+                        if *finished {
+                            router.observe_agent_branch_turn(None, id, None, true, base, &[], None);
+                        } else if router
+                            .prefix_index()
+                            .observed_block_size(&model_uid)
+                            .is_some()
+                        {
+                            // KV events can establish the engine block size during the first prefill.
+                            let (hashes, _) = router
+                                .body_route_hints_with_agent(
+                                    &model_uid,
+                                    body_bytes,
+                                    prepared.ctx.tenant_id.as_deref(),
+                                    prepared.ctx.session_id.as_deref(),
+                                    true,
+                                )
+                                .await;
+                            if let Some(hashes) = hashes {
+                                let matched = router.prefix_index().lookup_matches_in(
+                                    &model_uid,
+                                    &hashes,
+                                    Some(&[ep.replica_id]),
+                                );
+                                if let Some(&depth) = matched.get(&ep.replica_id) {
+                                    router.observe_agent_branch_turn(
+                                        None,
+                                        id,
+                                        None,
+                                        false,
+                                        base,
+                                        &hashes[..depth],
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 if attempt > 0 && prefetched.is_none() {
                     st.metrics
                         .retry_success_total
@@ -989,5 +1095,57 @@ mod tests {
             Some("5")
         );
         assert!(outbound.get(common::HEADER_INTERNAL_AUTH).is_none());
+    }
+}
+
+#[cfg(test)]
+mod agent_session_tests {
+    use super::*;
+    #[test]
+    fn previous_response_uses_raw_root_for_branch_switch_and_finish() {
+        let store = crate::responses::ResponseStateStore::default();
+        let router = router::Router::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            common::HEADER_AGENT_BRANCH_ID,
+            HeaderValue::from_static("a"),
+        );
+        let mut ctx = build_execution_context(&headers, Some("tenant"), None);
+        ctx.session_id = Some("root".into());
+        let root = ctx.session_id.clone();
+        assert!(scope_agent_branch(Some(&router), Some("model"), &headers, &mut ctx).is_ok());
+        let first = ctx.session_id.clone().expect("scoped id");
+        store.save_response(
+            Some("tenant"),
+            "prev",
+            root.as_deref(),
+            vec![serde_json::json!({"role":"user","content":"test"})],
+        );
+        router.mark_tool_pause_for_tenant(Some("tenant"), &first, "model", 0);
+        for (branch, finish) in [("b", false), ("a", true)] {
+            let (_, sid) = store
+                .rehydrate_chat_messages(Some("tenant"), "prev", &[])
+                .expect("previous response");
+            ctx.session_id = Some(sid);
+            headers.insert(
+                common::HEADER_AGENT_BRANCH_ID,
+                HeaderValue::from_static(branch),
+            );
+            if finish {
+                headers.insert(
+                    common::HEADER_AGENT_BRANCH_FINISH,
+                    HeaderValue::from_static("true"),
+                );
+            }
+            assert!(scope_agent_branch(Some(&router), Some("model"), &headers, &mut ctx).is_ok());
+            assert_ne!(ctx.session_id.as_ref(), Some(&first));
+            assert_eq!(ctx.session_id.is_none(), finish);
+            if finish {
+                assert!(!router.is_tool_continuation_for_tenant(Some("tenant"), Some(&first)));
+            } else {
+                assert!(!router
+                    .is_tool_continuation_for_tenant(Some("tenant"), ctx.session_id.as_deref()));
+            }
+        }
     }
 }

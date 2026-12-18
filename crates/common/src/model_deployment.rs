@@ -140,7 +140,7 @@ fn default_shared_l2_soft_pin_ttl_ms() -> u64 {
 }
 
 /// Shared-KV orchestration params for replicated prefix sharing (e.g. multi-replica
-/// `zstep`/`vllm`/`sglang`) and `pd_split` topologies, backed by Nebula's native
+/// `xengine`/`vllm`/`sglang`) and `pd_split` topologies, backed by Nebula's native
 /// Rust KV Cache Manager (`crates/kv`, `nebula serve kv`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct KvSharingSpec {
@@ -319,20 +319,20 @@ pub fn validate_replica_specs(replicas: u32, specs: &[ReplicaPlacementSpec]) -> 
     Ok(())
 }
 
-/// Convert a `SharedL2PoolSpec` into `zstep` worker environment variables for cross-node Shared L2.
-pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String)> {
+/// Convert a `SharedL2PoolSpec` into `xengine` worker environment variables for cross-node Shared L2.
+pub fn xengine_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String)> {
     let normalized = spec.backend.trim().to_ascii_lowercase();
-    let zstep_backend = match normalized.as_str() {
+    let xengine_backend = match normalized.as_str() {
         "nebula_kv" | "nebula" => "nebula_kv",
         "mooncake" | "mooncake_rdma" => "mooncake",
         "file_mock" => "file_mock",
         _ => return Vec::new(),
     };
     let mut env = vec![
-        ("ZSTEP_SHARED_L2_BACKEND", zstep_backend.to_string()),
+        ("XENGINE_SHARED_L2_BACKEND", xengine_backend.to_string()),
         (
-            "ZSTEP_SHARED_L2_PROTOCOL",
-            if zstep_backend == "nebula_kv" {
+            "XENGINE_SHARED_L2_PROTOCOL",
+            if xengine_backend == "nebula_kv" {
                 "http".to_string()
             } else if spec.protocol.trim().is_empty() {
                 "rdma".to_string()
@@ -341,7 +341,7 @@ pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String
             },
         ),
         (
-            "ZSTEP_SHARED_L2_SEGMENT_MB",
+            "XENGINE_SHARED_L2_SEGMENT_MB",
             (u64::from(spec.segment_gb_per_node) * 1024).to_string(),
         ),
     ];
@@ -351,7 +351,7 @@ pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        env.push(("ZSTEP_SHARED_L2_MASTER", master.to_string()));
+        env.push(("XENGINE_SHARED_L2_MASTER", master.to_string()));
     }
     if let Some(meta) = spec
         .metadata_server
@@ -359,7 +359,7 @@ pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        env.push(("ZSTEP_SHARED_L2_METADATA_SERVER", meta.to_string()));
+        env.push(("XENGINE_SHARED_L2_METADATA_SERVER", meta.to_string()));
     }
     if let Some(devs) = spec
         .rdma_devices
@@ -367,13 +367,13 @@ pub fn zstep_shared_l2_env(spec: &SharedL2PoolSpec) -> Vec<(&'static str, String
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        env.push(("ZSTEP_SHARED_L2_RDMA_DEVICES", devs.to_string()));
+        env.push(("XENGINE_SHARED_L2_RDMA_DEVICES", devs.to_string()));
     }
     env
 }
 
 /// Nebula KV Cache Manager environment variables for a replica (works across
-/// `vllm`, `sglang`, and `zstep` for both `Mixed` replicated prefix sharing/dedup
+/// `vllm`, `sglang`, and `xengine` for both `Mixed` replicated prefix sharing/dedup
 /// and `Prefill`/`Decode` `pd_split` roles).
 ///
 /// Single source of truth for BOTH execution planes (`k8s-controller` pod env
@@ -647,15 +647,15 @@ pub fn hardware_family_of_platform(platform: &str) -> String {
 }
 
 /// Validate a [`KvSharingSpec`] (used for both `Replicated` shared-prefix
-/// deployments such as multi-replica `zstep` and `PdSplit` deployments).
+/// deployments such as multi-replica `xengine` and `PdSplit` deployments).
 pub fn validate_kv_sharing_spec(kv: &KvSharingSpec) -> Result<(), String> {
     let url = kv.remote_url.trim();
     let has_standalone_shared_l2 = kv.shared_l2.as_ref().is_some_and(|s| {
-        let env = zstep_shared_l2_env(s);
+        let env = xengine_shared_l2_env(s);
         !env.is_empty()
             && env
                 .iter()
-                .any(|(k, v)| *k == "ZSTEP_SHARED_L2_MASTER" && !v.is_empty())
+                .any(|(k, v)| *k == "XENGINE_SHARED_L2_MASTER" && !v.is_empty())
     });
     if url.is_empty() {
         if !has_standalone_shared_l2 {
@@ -731,10 +731,10 @@ pub fn validate_kv_sharing_spec(kv: &KvSharingSpec) -> Result<(), String> {
 /// Rules:
 /// 1. `replicated` deployments reject explicit prefill/decode roles, but MAY
 ///    declare `kv_sharing` to enable cross-replica KV prefix sharing/dedup
-///    (supported for `vllm`, `sglang`, and `zstep`).
+///    (supported for `vllm`, `sglang`, and `xengine`).
 /// 2. `pd_split` requires `kv_sharing` (pointing to `nebula serve kv`),
 ///    explicit non-mixed roles (at least 1 prefill + 1 decode), and a supported
-///    engine (`vllm`, `sglang`, or `zstep`).
+///    engine (`vllm`, `sglang`, or `xengine`).
 /// 3. `pd_split` v1 forbids autoscaling (`min_replicas` / `max_replicas` != `replicas`).
 /// 4. `pd_split` enforces uniform KV compatibility across replicas.
 #[cfg(test)]
@@ -771,9 +771,9 @@ pub fn validate_pd_split_with_context(
         }
         DeploymentTopology::PdSplit => {
             let engine = engine_type.unwrap_or("vllm");
-            if !matches!(engine, "vllm" | "sglang" | "zstep") {
+            if !matches!(engine, "vllm" | "sglang" | "xengine") {
                 return Err(format!(
-                    "pd_split requires engine_type in [vllm, sglang, zstep]; got '{engine}'"
+                    "pd_split requires engine_type in [vllm, sglang, xengine]; got '{engine}'"
                 ));
             }
 
@@ -985,7 +985,7 @@ mod tests {
             Some("pd_split".into())
         );
 
-        // Mixed (replicated prefix sharing/dedup for zstep/vllm/sglang)
+        // Mixed (replicated prefix sharing/dedup for xengine/vllm/sglang)
         let mixed = kv_sharing_env(ReplicaRole::Mixed, &kv);
         assert_eq!(get(&mixed, "NEBULA_KV_ROLE"), Some("mixed".into()));
         assert_eq!(get(&mixed, "NEBULA_KV_SHARE_MODE"), Some("shared".into()));
@@ -1014,10 +1014,10 @@ mod tests {
 
     #[test]
     fn instance_env_matches_nebula_kv_keys() {
-        let env = nebula_kv_instance_env("zstep-qwen", 2);
+        let env = nebula_kv_instance_env("xengine-qwen", 2);
         let get = |k: &str| env.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
-        assert_eq!(get("NEBULA_KV_MODEL_UID"), Some("zstep-qwen".into()));
-        assert_eq!(get("NEBULA_KV_INSTANCE_ID"), Some("zstep-qwen-2".into()));
+        assert_eq!(get("NEBULA_KV_MODEL_UID"), Some("xengine-qwen".into()));
+        assert_eq!(get("NEBULA_KV_INSTANCE_ID"), Some("xengine-qwen-2".into()));
     }
 
     /// Wire format is the documented contract (pool.md): lowercase
@@ -1055,10 +1055,10 @@ mod tests {
     }
 
     #[test]
-    fn pd_split_valid_for_vllm_sglang_and_zstep() {
+    fn pd_split_valid_for_vllm_sglang_and_xengine() {
         assert!(validate_pd_split(&pd_dep(), Some("vllm")).is_ok());
         assert!(validate_pd_split(&pd_dep(), Some("sglang")).is_ok());
-        assert!(validate_pd_split(&pd_dep(), Some("zstep")).is_ok());
+        assert!(validate_pd_split(&pd_dep(), Some("xengine")).is_ok());
         assert!(validate_pd_split(&pd_dep(), Some("unknown-engine")).is_err());
     }
 
@@ -1109,13 +1109,13 @@ mod tests {
     }
 
     #[test]
-    fn replicated_allows_kv_sharing_for_zstep_prefix_dedup() {
+    fn replicated_allows_kv_sharing_for_xengine_prefix_dedup() {
         let d = ModelDeployment {
             topology: Some(DeploymentTopology::Replicated),
             replica_specs: None,
             ..pd_dep()
         };
-        assert!(validate_pd_split(&d, Some("zstep")).is_ok());
+        assert!(validate_pd_split(&d, Some("xengine")).is_ok());
         assert!(validate_pd_split(&d, Some("vllm")).is_ok());
     }
 

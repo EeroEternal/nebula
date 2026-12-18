@@ -1,5 +1,5 @@
 //! End-to-end HTTP integration tests for the native Rust Nebula KV Cache Manager (`crates/kv`),
-//! including cross-replica prefix sharing & deduplication for replicated `zstep` deployments.
+//! including cross-replica prefix sharing & deduplication for replicated `xengine` deployments.
 
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ async fn spawn_test_server(config: KvStoreConfig) -> String {
 }
 
 #[tokio::test]
-async fn zstep_replicated_prefix_sharing_and_deduplication_e2e() {
+async fn xengine_replicated_prefix_sharing_and_deduplication_e2e() {
     let base = spawn_test_server(KvStoreConfig {
         l1_max_bytes: 1024 * 1024,
         chunk_tokens: 16,
@@ -39,11 +39,11 @@ async fn zstep_replicated_prefix_sharing_and_deduplication_e2e() {
     let payload_0 = Bytes::from(vec![0xABu8; 4096]);
     let payload_1 = Bytes::from(vec![0xCDu8; 4096]);
 
-    // Replica 0 (zstep-qwen-0) writes both prefix chunks.
+    // Replica 0 (xengine-qwen-0) writes both prefix chunks.
     client
         .put_chunk(
-            "zstep-qwen",
-            "zstep-qwen-0",
+            "xengine-qwen",
+            "xengine-qwen-0",
             &hashes[0],
             payload_0.clone(),
             Some(16),
@@ -53,8 +53,8 @@ async fn zstep_replicated_prefix_sharing_and_deduplication_e2e() {
         .unwrap();
     client
         .put_chunk(
-            "zstep-qwen",
-            "zstep-qwen-0",
+            "xengine-qwen",
+            "xengine-qwen-0",
             &hashes[1],
             payload_1.clone(),
             Some(16),
@@ -67,11 +67,11 @@ async fn zstep_replicated_prefix_sharing_and_deduplication_e2e() {
     assert_eq!(stats_after_r0.l1_bytes, 8192);
     assert_eq!(stats_after_r0.dedup_hit_total, 0);
 
-    // Replica 1 (zstep-qwen-1) writes the same prefix chunk -> deduplicated without doubling L1 RAM.
+    // Replica 1 (xengine-qwen-1) writes the same prefix chunk -> deduplicated without doubling L1 RAM.
     client
         .put_chunk(
-            "zstep-qwen",
-            "zstep-qwen-1",
+            "xengine-qwen",
+            "xengine-qwen-1",
             &hashes[0],
             payload_0.clone(),
             Some(16),
@@ -86,38 +86,38 @@ async fn zstep_replicated_prefix_sharing_and_deduplication_e2e() {
         "deduplicated chunk must not double-count L1 memory"
     );
 
-    // Cold Replica 2 (zstep-qwen-2) reads the shared prefix chunk via both instance fallback and /shared.
+    // Cold Replica 2 (xengine-qwen-2) reads the shared prefix chunk via both instance fallback and /shared.
     let fetched_via_fallback = client
-        .get_chunk("zstep-qwen", "zstep-qwen-2", &hashes[1])
+        .get_chunk("xengine-qwen", "xengine-qwen-2", &hashes[1])
         .await
         .unwrap()
         .expect("cold replica must hit sibling's shared prefix chunk");
     assert_eq!(fetched_via_fallback, payload_1);
 
     let fetched_shared = client
-        .get_shared_chunk("zstep-qwen", &hashes[0])
+        .get_shared_chunk("xengine-qwen", &hashes[0])
         .await
         .unwrap()
         .expect("shared endpoint must return chunk");
     assert_eq!(fetched_shared, payload_0);
 
-    // Lookup reports 32 warm prefix tokens for zstep-qwen.
-    let lookup = client.lookup("zstep-qwen", &tokens).await.unwrap();
+    // Lookup reports 32 warm prefix tokens for xengine-qwen.
+    let lookup = client.lookup("xengine-qwen", &tokens).await.unwrap();
     assert_eq!(lookup.matched_tokens, 32);
-    assert!(lookup.layout_info.contains_key("zstep-qwen-0"));
+    assert!(lookup.layout_info.contains_key("xengine-qwen-0"));
 
     // Pin -> Unpin -> Clear lifecycle over HTTP.
     let pin = client
-        .pin("zstep-qwen-0", Some(KvTier::L1Dram), &tokens, Some(120))
+        .pin("xengine-qwen-0", Some(KvTier::L1Dram), &tokens, Some(120))
         .await
         .unwrap();
     assert_eq!(pin.num_tokens, 32);
 
-    let unpin = client.unpin("zstep-qwen-0", &tokens).await.unwrap();
+    let unpin = client.unpin("xengine-qwen-0", &tokens).await.unwrap();
     assert_eq!(unpin.num_tokens, 32);
 
     let cleared = client
-        .clear("zstep-qwen-0", Some(KvTier::L1Dram))
+        .clear("xengine-qwen-0", Some(KvTier::L1Dram))
         .await
         .unwrap();
     assert_eq!(cleared.num_tokens, 32);
@@ -163,8 +163,8 @@ async fn l2_persisted_chunks_survive_kv_server_restart_over_http() {
         let client1 = NebulaKvClient::new(&base1).unwrap();
         client1
             .put_chunk(
-                "zstep-qwen",
-                "zstep-qwen-0",
+                "xengine-qwen",
+                "xengine-qwen-0",
                 &hashes[0],
                 payload.clone(),
                 Some(16),
@@ -173,7 +173,7 @@ async fn l2_persisted_chunks_survive_kv_server_restart_over_http() {
             .await
             .unwrap();
         let pin = client1
-            .pin("zstep-qwen-0", Some(KvTier::L2Disk), &tokens, Some(180))
+            .pin("xengine-qwen-0", Some(KvTier::L2Disk), &tokens, Some(180))
             .await
             .unwrap();
         assert_eq!(pin.num_tokens, 16);
@@ -188,15 +188,15 @@ async fn l2_persisted_chunks_survive_kv_server_restart_over_http() {
     assert_eq!(stats.l2_bytes, 2048);
     assert_eq!(stats.pinned_chunks, 1);
 
-    let lookup = client2.lookup("zstep-qwen", &tokens).await.unwrap();
+    let lookup = client2.lookup("xengine-qwen", &tokens).await.unwrap();
     assert_eq!(lookup.matched_tokens, 16);
     assert_eq!(
-        lookup.layout_info.get("zstep-qwen-0"),
+        lookup.layout_info.get("xengine-qwen-0"),
         Some(&("L2Disk".to_string(), 16))
     );
 
     let fetched = client2
-        .get_shared_chunk("zstep-qwen", &hashes[0])
+        .get_shared_chunk("xengine-qwen", &hashes[0])
         .await
         .unwrap()
         .expect("recovered L2 chunk must be readable after restart");

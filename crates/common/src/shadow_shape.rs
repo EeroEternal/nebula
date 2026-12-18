@@ -4,7 +4,7 @@
 //! sanitized JSON object per completed inference request containing **only numeric
 //! shape telemetry** `(cached_len, uncached_len, output_len, concurrency)` — never
 //! prompt text, user IDs, API keys, or PII. Evolith consumes this JSONL directly via
-//! `evolith.zstep.shadow_calibration.synthesize_agent_verify_tiers`.
+//! `evolith.xengine.shadow_calibration.synthesize_agent_verify_tiers`.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;

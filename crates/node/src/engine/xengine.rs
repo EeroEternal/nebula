@@ -11,9 +11,9 @@ use super::{
 };
 use crate::util::now_ms;
 
-/// zstep-specific configuration extracted from Node CLI args.
+/// xengine-specific configuration extracted from Node CLI args.
 #[derive(Debug, Clone)]
-pub struct ZstepConfig {
+pub struct XEngineConfig {
     pub bin: String,
     pub cwd: String,
     pub host: String,
@@ -25,23 +25,23 @@ pub struct ZstepConfig {
     pub worker_root: Option<String>,
 }
 
-pub struct ZstepEngine {
-    pub config: ZstepConfig,
+pub struct XEngine {
+    pub config: XEngineConfig,
 }
 
-impl ZstepEngine {
+impl XEngine {
     pub fn new(args: &crate::args::Args) -> Self {
         Self {
-            config: ZstepConfig {
-                bin: args.zstep_bin.clone(),
-                cwd: args.zstep_cwd.clone(),
-                host: args.zstep_host.clone(),
-                docker_image: args.zstep_docker_image.clone(),
-                model_dir: args.zstep_model_dir.clone(),
-                tensor_parallel_size: args.zstep_tensor_parallel_size,
-                gpu_memory_utilization: args.zstep_gpu_memory_utilization,
-                max_num_seqs: args.zstep_max_num_seqs,
-                worker_root: args.zstep_worker_root.clone(),
+            config: XEngineConfig {
+                bin: args.xengine_bin.clone(),
+                cwd: args.xengine_cwd.clone(),
+                host: args.xengine_host.clone(),
+                docker_image: args.xengine_docker_image.clone(),
+                model_dir: args.xengine_model_dir.clone(),
+                tensor_parallel_size: args.xengine_tensor_parallel_size,
+                gpu_memory_utilization: args.xengine_gpu_memory_utilization,
+                max_num_seqs: args.xengine_max_num_seqs,
+                worker_root: args.xengine_worker_root.clone(),
             },
         }
     }
@@ -50,11 +50,11 @@ impl ZstepEngine {
         self.config.docker_image.is_some()
     }
 
-    /// Split `--zstep-bin` into executable + prefix args (default: `zs-server serve`).
+    /// Split `--xengine-bin` into executable + prefix args (default: `xe-server serve`).
     fn split_bin(&self) -> (String, Vec<String>) {
         let parts: Vec<&str> = self.config.bin.split_whitespace().collect();
         if parts.is_empty() {
-            return ("zs-server".into(), vec!["serve".into()]);
+            return ("xe-server".into(), vec!["serve".into()]);
         }
         let program = parts[0].to_string();
         let prefix = parts[1..].iter().map(|s| (*s).to_string()).collect();
@@ -62,15 +62,15 @@ impl ZstepEngine {
     }
 }
 
-/// Filter `ctx.extra_env` through the zstep allowlist (`ZSTEP_*`, `FLASHINFER_*`,
+/// Filter `ctx.extra_env` through the xengine allowlist (`XENGINE_*`, `FLASHINFER_*`,
 /// `PRIMS_*`, `ASCEND_*`, `HCCL_*`) and reject control-character injection.
-fn filter_zstep_extra_env(extra_env: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
+fn filter_xengine_extra_env(extra_env: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
     let Some(map) = extra_env else {
         return Vec::new();
     };
     map.iter()
         .filter(|(k, v)| {
-            common::is_allowed_engine_env_key("zstep", k)
+            common::is_allowed_engine_env_entry("xengine", map, k)
                 && !v.contains('\n')
                 && !v.contains('\r')
                 && !v.contains('\0')
@@ -79,21 +79,24 @@ fn filter_zstep_extra_env(extra_env: Option<&BTreeMap<String, String>>) -> Vec<(
         .collect()
 }
 
-/// Returns `false` when `ZSTEP_BACKEND` explicitly selects a non-CUDA hardware
+/// Returns `false` when `XENGINE_BACKEND` explicitly selects a non-CUDA hardware
 /// backend (`sail` for T-Head PPU-ZW810E, or `ascend` for Huawei Ascend NPU).
-fn is_cuda_zstep_backend(extra_env: Option<&BTreeMap<String, String>>) -> bool {
+fn is_cuda_xengine_backend(extra_env: Option<&BTreeMap<String, String>>) -> bool {
     let Some(backend) = extra_env
-        .and_then(|m| m.get("ZSTEP_BACKEND"))
+        .and_then(|m| m.get("XENGINE_BACKEND"))
         .map(|s| s.trim().to_ascii_lowercase())
     else {
         return true;
     };
-    !matches!(backend.as_str(), "sail" | "ascend" | "npu" | "ppu")
+    !matches!(
+        backend.as_str(),
+        "sail" | "ascend" | "npu" | "ppu" | "dcu" | "hip" | "bw1000"
+    )
 }
 
-/// Build `zs-server serve` CLI arguments from `EngineStartContext` and node defaults.
+/// Build `xe-server serve` CLI arguments from `EngineStartContext` and node defaults.
 fn build_launch_args(
-    cfg: &ZstepConfig,
+    cfg: &XEngineConfig,
     ctx: &EngineStartContext,
     yaml_served_model_name: Option<&str>,
     yaml_gpu_util: Option<f32>,
@@ -108,75 +111,75 @@ fn build_launch_args(
 }
 
 fn build_launch_args_with_kv_events(
-    cfg: &ZstepConfig,
+    cfg: &XEngineConfig,
     ctx: &EngineStartContext,
     yaml_served_model_name: Option<&str>,
     yaml_gpu_util: Option<f32>,
     kv_events_endpoint: Option<&str>,
 ) -> Vec<String> {
-    let mut zs_args: Vec<String> = Vec::new();
+    let mut xe_args: Vec<String> = Vec::new();
     if let Some(extra) = ctx.extra_args.as_ref() {
-        zs_args.extend(extra.clone());
+        xe_args.extend(extra.clone());
     }
-    if !zs_args.iter().any(|a| a == "--served-model-name") {
+    if !xe_args.iter().any(|a| a == "--served-model-name") {
         let served = yaml_served_model_name.unwrap_or(&ctx.model_uid);
         if !served.is_empty() {
-            zs_args.push("--served-model-name".into());
-            zs_args.push(served.to_string());
+            xe_args.push("--served-model-name".into());
+            xe_args.push(served.to_string());
         }
     }
-    // `zs-server serve` defaults `--world-size` to 8; always pin to the assigned
+    // `xe-server serve` defaults `--world-size` to 8; always pin to the assigned
     // GPU slice count when `extra_args` did not already set `--world-size`.
     let tp_size = match ctx.gpu_indices.as_ref() {
         Some(indices) if !indices.is_empty() => Some(indices.len() as u32),
         _ => cfg.tensor_parallel_size,
     };
     if let Some(tp) = tp_size {
-        if !zs_args.iter().any(|a| a == "--world-size") {
-            zs_args.push("--world-size".into());
-            zs_args.push(tp.to_string());
+        if !xe_args.iter().any(|a| a == "--world-size") {
+            xe_args.push("--world-size".into());
+            xe_args.push(tp.to_string());
         }
     }
     let gpu_util = cfg.gpu_memory_utilization.or(yaml_gpu_util);
     if let Some(v) = gpu_util {
-        if !zs_args.iter().any(|a| a == "--gpu-memory-utilization") {
-            zs_args.push("--gpu-memory-utilization".into());
-            zs_args.push(v.to_string());
+        if !xe_args.iter().any(|a| a == "--gpu-memory-utilization") {
+            xe_args.push("--gpu-memory-utilization".into());
+            xe_args.push(v.to_string());
         }
     }
     if let Some(v) = cfg.max_num_seqs {
-        if !zs_args.iter().any(|a| a == "--max-seqs") {
-            zs_args.push("--max-seqs".into());
-            zs_args.push(v.to_string());
+        if !xe_args.iter().any(|a| a == "--max-seqs") {
+            xe_args.push("--max-seqs".into());
+            xe_args.push(v.to_string());
         }
     }
     if let Some(root) = cfg.worker_root.as_deref() {
-        if !zs_args.iter().any(|a| a == "--worker-root") {
-            zs_args.push("--worker-root".into());
-            zs_args.push(root.to_string());
+        if !xe_args.iter().any(|a| a == "--worker-root") {
+            xe_args.push("--worker-root".into());
+            xe_args.push(root.to_string());
         }
     }
     if let Some(endpoint) = kv_events_endpoint.map(str::trim).filter(|s| !s.is_empty()) {
-        if !zs_args.iter().any(|a| a == "--kv-events-endpoint") {
-            zs_args.push("--kv-events-endpoint".into());
-            zs_args.push(endpoint.to_string());
+        if !xe_args.iter().any(|a| a == "--kv-events-endpoint") {
+            xe_args.push("--kv-events-endpoint".into());
+            xe_args.push(endpoint.to_string());
         }
-        if !zs_args.iter().any(|a| a == "--kv-events-topic") {
-            zs_args.push("--kv-events-topic".into());
-            zs_args.push(format!("{}/{}", ctx.model_uid, ctx.replica_id));
+        if !xe_args.iter().any(|a| a == "--kv-events-topic") {
+            xe_args.push("--kv-events-topic".into());
+            xe_args.push(format!("{}/{}", ctx.model_uid, ctx.replica_id));
         }
     }
-    zs_args
+    xe_args
 }
 
 #[async_trait]
-impl Engine for ZstepEngine {
+impl Engine for XEngine {
     fn engine_type(&self) -> &str {
-        "zstep"
+        "xengine"
     }
 
     fn capabilities(&self) -> common::EngineCapability {
-        common::static_capability_zstep()
+        common::static_capability_xengine()
     }
 
     async fn start(&self, ctx: EngineStartContext) -> anyhow::Result<EngineHandle> {
@@ -209,10 +212,10 @@ impl Engine for ZstepEngine {
             port=selected_port,
             config=%ctx.engine_config_path,
             model=%model_tag,
-            "starting zstep engine"
+            "starting xengine engine"
         );
 
-        let zs_args = build_launch_args(
+        let xe_args = build_launch_args(
             &self.config,
             &ctx,
             served_model_name.as_deref(),
@@ -230,7 +233,7 @@ impl Engine for ZstepEngine {
             });
 
         // Shared KV prefix cache & deduplication via Nebula's Rust KV Cache Manager (`crates/kv`).
-        // Enables replicated (`Mixed`) and `pd_split` zstep replicas to share warm prompt prefixes.
+        // Enables replicated (`Mixed`) and `pd_split` xengine replicas to share warm prompt prefixes.
         let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
         if let Some(kv) = ctx.kv_sharing.as_ref() {
             if !kv.remote_url.trim().is_empty() {
@@ -251,20 +254,22 @@ impl Engine for ZstepEngine {
                 ));
             }
             if let Some(shared_l2) = kv.shared_l2.as_ref() {
-                let mut l2_envs = common::zstep_shared_l2_env(shared_l2);
+                let mut l2_envs = common::xengine_shared_l2_env(shared_l2);
                 let is_nebula_kv = l2_envs
                     .iter()
-                    .any(|(k, v)| *k == "ZSTEP_SHARED_L2_BACKEND" && v == "nebula_kv");
-                let has_master = l2_envs.iter().any(|(k, _)| *k == "ZSTEP_SHARED_L2_MASTER");
+                    .any(|(k, v)| *k == "XENGINE_SHARED_L2_BACKEND" && v == "nebula_kv");
+                let has_master = l2_envs
+                    .iter()
+                    .any(|(k, _)| *k == "XENGINE_SHARED_L2_MASTER");
                 if is_nebula_kv && !has_master && !kv.remote_url.trim().is_empty() {
-                    l2_envs.push(("ZSTEP_SHARED_L2_MASTER", kv.remote_url.trim().to_string()));
+                    l2_envs.push(("XENGINE_SHARED_L2_MASTER", kv.remote_url.trim().to_string()));
                 }
                 kv_envs.extend(l2_envs);
             }
         }
 
-        let policy_envs = filter_zstep_extra_env(ctx.extra_env.as_ref());
-        let use_cuda = is_cuda_zstep_backend(ctx.extra_env.as_ref());
+        let policy_envs = filter_xengine_extra_env(ctx.extra_env.as_ref());
+        let use_cuda = is_cuda_xengine_backend(ctx.extra_env.as_ref());
 
         let mut cmd;
         let process_kind;
@@ -294,7 +299,7 @@ impl Engine for ZstepEngine {
                 use_cuda,
                 policy_env_count=policy_envs.len(),
                 model=%container_model,
-                "launching zstep via docker"
+                "launching xengine via docker"
             );
 
             cmd = Command::new("docker");
@@ -339,7 +344,7 @@ impl Engine for ZstepEngine {
                 .arg("--port")
                 .arg(selected_port.to_string());
 
-            for a in &zs_args {
+            for a in &xe_args {
                 cmd.arg(a);
             }
 
@@ -351,7 +356,7 @@ impl Engine for ZstepEngine {
                 bin=%self.config.bin,
                 use_cuda,
                 policy_env_count=policy_envs.len(),
-                "using zstep binary"
+                "using xengine binary"
             );
             cmd = Command::new(&program);
             for a in &prefix_args {
@@ -380,7 +385,7 @@ impl Engine for ZstepEngine {
                 .arg("--port")
                 .arg(selected_port.to_string());
 
-            for a in &zs_args {
+            for a in &xe_args {
                 cmd.arg(a);
             }
 
@@ -394,7 +399,7 @@ impl Engine for ZstepEngine {
             r = wait_engine_ready(&base_url, ctx.ready_timeout) => r,
             status = child.wait() => {
                 let status = status?;
-                anyhow::bail!("zstep exited early: {status}");
+                anyhow::bail!("xengine exited early: {status}");
             }
         }?;
 
@@ -451,7 +456,7 @@ impl Engine for ZstepEngine {
         let http = common::health_http_client().ok()?;
 
         // Both `/health` AND `/v1/models` must return 2xx: during `Draining`,
-        // zstep keeps `/health == 200` (so heartbeat continues scraping pending_requests)
+        // xengine keeps `/health == 200` (so heartbeat continues scraping pending_requests)
         // while `/v1/models` returns `503` specifically to prevent `try_reuse` from
         // attaching to an exiting container.
         let health_url = format!("{}/health", base_url);
@@ -484,7 +489,7 @@ impl Engine for ZstepEngine {
             return None;
         }
 
-        tracing::info!(%name, %base_url, "reusing existing healthy zstep container");
+        tracing::info!(%name, %base_url, "reusing existing healthy xengine container");
         let wait_child = Command::new("docker")
             .args(["wait", &name])
             .stdout(std::process::Stdio::null())
@@ -508,7 +513,7 @@ impl Engine for ZstepEngine {
                 kill_process_group(child, Duration::from_secs(10)).await?;
             }
             EngineProcess::DockerContainer { name, wait_child } => {
-                tracing::info!(%name, "stopping zstep docker container");
+                tracing::info!(%name, "stopping xengine docker container");
                 let _ = Command::new("docker")
                     .args(["stop", "-t", "10", name])
                     .output()
@@ -540,7 +545,7 @@ impl Engine for ZstepEngine {
         model_uid: &str,
         replica_id: u32,
     ) -> super::ScrapeResult {
-        scrape_zstep_stats(http, &handle.base_url, model_uid, replica_id).await
+        scrape_xengine_stats(http, &handle.base_url, model_uid, replica_id).await
     }
 
     async fn try_restart(
@@ -551,7 +556,7 @@ impl Engine for ZstepEngine {
         match &handle.process {
             EngineProcess::DockerContainer { name, .. } => {
                 if super::container::docker_container_running(name).await {
-                    tracing::warn!(%name, "attempting zstep docker restart");
+                    tracing::warn!(%name, "attempting xengine docker restart");
                     let status = Command::new("docker")
                         .args(["restart", "-t", "10", name])
                         .status()
@@ -576,7 +581,7 @@ impl Engine for ZstepEngine {
                 tracing::warn!(
                     model_uid=%ctx.model_uid,
                     replica_id=ctx.replica_id,
-                    "restarting local zstep via stop+start (process group)"
+                    "restarting local xengine via stop+start (process group)"
                 );
                 self.stop(handle).await?;
                 *handle = self.start(ctx.clone()).await?;
@@ -589,9 +594,9 @@ impl Engine for ZstepEngine {
     }
 }
 
-pub use common::engine_metrics::parse_zstep_metrics_text;
+pub use common::engine_metrics::parse_xengine_metrics_text;
 
-pub async fn scrape_zstep_stats(
+pub async fn scrape_xengine_stats(
     http: &reqwest::Client,
     base_url: &str,
     model_uid: &str,
@@ -601,23 +606,23 @@ pub async fn scrape_zstep_stats(
     let text = match http.get(&url).send().await {
         Ok(resp) => {
             if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                tracing::debug!(%base_url, "zstep /metrics not exposed");
+                tracing::debug!(%base_url, "xengine /metrics not exposed");
                 return Err(super::ScrapeError::NotAvailable);
             }
             if !resp.status().is_success() {
-                tracing::debug!(status=%resp.status(), %base_url, "zstep metrics HTTP error");
+                tracing::debug!(status=%resp.status(), %base_url, "xengine metrics HTTP error");
                 return Err(super::ScrapeError::Unreachable);
             }
             match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
-                    tracing::debug!(error=%e, %base_url, "failed to read zstep metrics body");
+                    tracing::debug!(error=%e, %base_url, "failed to read xengine metrics body");
                     return Err(super::ScrapeError::ParseFailed);
                 }
             }
         }
         Err(e) => {
-            tracing::debug!(error=%e, %base_url, "failed to scrape zstep metrics");
+            tracing::debug!(error=%e, %base_url, "failed to scrape xengine metrics");
             if e.is_timeout() {
                 return Err(super::ScrapeError::Timeout);
             }
@@ -626,8 +631,8 @@ pub async fn scrape_zstep_stats(
     };
 
     let ts_ms = now_ms();
-    let stats = parse_zstep_metrics_text(&text, model_uid, replica_id, ts_ms);
-    let diag = common::parse_engine_scrape_diagnostics(Some("zstep"), &text);
+    let stats = parse_xengine_metrics_text(&text, model_uid, replica_id, ts_ms);
+    let diag = common::parse_engine_scrape_diagnostics(Some("xengine"), &text);
     if let Some(tau) = diag.spec_decode_mean_acceptance_length {
         tracing::debug!(
             model_uid = %model_uid,
@@ -645,8 +650,8 @@ mod tests {
 
     #[test]
     fn build_launch_args_pins_single_gpu_world_size_and_served_model() {
-        let cfg = ZstepConfig {
-            bin: "zs-server serve".into(),
+        let cfg = XEngineConfig {
+            bin: "xe-server serve".into(),
             cwd: ".".into(),
             host: "0.0.0.0".into(),
             docker_image: None,
@@ -654,7 +659,7 @@ mod tests {
             tensor_parallel_size: None,
             gpu_memory_utilization: Some(0.9),
             max_num_seqs: Some(64),
-            worker_root: Some("/model/zstep/worker".into()),
+            worker_root: Some("/model/xengine/worker".into()),
         };
         let ctx = EngineStartContext {
             model_uid: "qwen3.5-35b".into(),
@@ -680,14 +685,14 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--max-seqs", "64"]));
         assert!(args
             .windows(2)
-            .any(|w| w == ["--worker-root", "/model/zstep/worker"]));
+            .any(|w| w == ["--worker-root", "/model/xengine/worker"]));
         assert!(!args.iter().any(|a| a == "--enable-metrics"));
     }
 
     #[test]
     fn build_launch_args_injects_kv_events_endpoint_and_topic() {
-        let cfg = ZstepConfig {
-            bin: "zs-server serve".into(),
+        let cfg = XEngineConfig {
+            bin: "xe-server serve".into(),
             cwd: ".".into(),
             host: "0.0.0.0".into(),
             docker_image: None,
@@ -721,39 +726,41 @@ mod tests {
     }
 
     #[test]
-    fn zstep_worker_root_cli_flag_parses_cleanly() {
+    fn xengine_worker_root_cli_flag_parses_cleanly() {
         use clap::Parser;
         let parsed = crate::args::Args::try_parse_from([
             "nebula-node",
-            "--zstep-worker-root",
+            "--xengine-worker-root",
             "/opt/worker",
         ])
         .unwrap();
-        assert_eq!(parsed.zstep_worker_root.as_deref(), Some("/opt/worker"));
+        assert_eq!(parsed.xengine_worker_root.as_deref(), Some("/opt/worker"));
     }
 
     #[test]
-    fn filters_evolith_zstep_policy_env_and_detects_non_cuda_backends() {
+    fn filters_evolith_xengine_policy_env_and_detects_non_cuda_backends() {
         let mut env = BTreeMap::new();
-        env.insert("ZSTEP_BACKEND".into(), "sail".into());
-        env.insert("ZSTEP_SAIL_MOE_EXPERTS".into(), "fused".into());
+        env.insert("XENGINE_BACKEND".into(), "sail".into());
+        env.insert("XENGINE_SAIL_MOE_EXPERTS".into(), "fused".into());
         env.insert(
             "PRIMS_FMHA_ENABLE_CROSS_TILE_SCORE_RECYCLING".into(),
             "0".into(),
         );
         env.insert("LD_PRELOAD".into(), "/evil.so".into());
-        env.insert("ZSTEP_BAD_VAL".into(), "1\nINJECT=1".into());
+        env.insert("XENGINE_BAD_VAL".into(), "1\nINJECT=1".into());
 
-        let filtered = filter_zstep_extra_env(Some(&env));
+        let filtered = filter_xengine_extra_env(Some(&env));
         assert!(filtered
             .iter()
-            .any(|(k, v)| k == "ZSTEP_BACKEND" && v == "sail"));
+            .any(|(k, v)| k == "XENGINE_BACKEND" && v == "sail"));
         assert!(filtered
             .iter()
-            .any(|(k, v)| k == "ZSTEP_SAIL_MOE_EXPERTS" && v == "fused"));
+            .any(|(k, v)| k == "XENGINE_SAIL_MOE_EXPERTS" && v == "fused"));
         assert!(!filtered.iter().any(|(k, _)| k == "LD_PRELOAD"));
-        assert!(!filtered.iter().any(|(k, _)| k == "ZSTEP_BAD_VAL"));
-        assert!(!is_cuda_zstep_backend(Some(&env)));
-        assert!(is_cuda_zstep_backend(None));
+        assert!(!filtered.iter().any(|(k, _)| k == "XENGINE_BAD_VAL"));
+        assert!(!is_cuda_xengine_backend(Some(&env)));
+        env.insert("XENGINE_BACKEND".into(), "dcu".into());
+        assert!(!is_cuda_xengine_backend(Some(&env)));
+        assert!(is_cuda_xengine_backend(None));
     }
 }

@@ -39,14 +39,14 @@ nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --max-tokens 64 --json
 
 ---
 
-## 场景 2：双 `zstep`（或多副本）长前缀共享与去重（Coding Agent / RAG）
+## 场景 2：双 `xengine`（或多副本）长前缀共享与去重（Coding Agent / RAG）
 
-**适用对象**：多个 `zstep`（或 `vllm` / `sglang`）副本服务同一模型，请求携带大量重复系统提示词、代码库上下文或知识库文档，希望跨副本共享已计算的 KV 前缀并避免 L1 内存重复存储。
+**适用对象**：多个 `xengine`（或 `vllm` / `sglang`）副本服务同一模型，请求携带大量重复系统提示词、代码库上下文或知识库文档，希望跨副本共享已计算的 KV 前缀并避免 L1 内存重复存储。
 
 ### 架构流向
 
 1. `nebula serve kv` 提供统一的 L1 Host DRAM + L2 NVMe 共享存储与全局索引；
-2. 两个 `zstep` 副本通过 `topology: replicated` + `kv_sharing` 共享同一个 `NEBULA_KV_HASH_SEED` 与 `NEBULA_KV_MANAGER_URL`；
+2. 两个 `xengine` 副本通过 `topology: replicated` + `kv_sharing` 共享同一个 `NEBULA_KV_HASH_SEED` 与 `NEBULA_KV_MANAGER_URL`；
 3. Router 优先按 ZMQ `PrefixIndex` 做 L0 GPU 前缀亲和调度；当热点副本队列繁忙、请求被分流至兄弟副本时，兄弟副本通过 `GET /v1/kv/shared/{model_uid}/{chunk_hash}` 复用已卸载的前缀 KV，写入同前缀时自动零拷贝去重。
 
 ### 操作步骤
@@ -65,20 +65,20 @@ nebula serve kv \
   --zmq-bind tcp://0.0.0.0:5557
 ```
 
-通过 Gateway Platform API 注册模型并启动带 `kv_sharing` 的双副本 `zstep` 部署：
+通过 Gateway Platform API 注册模型并启动带 `kv_sharing` 的双副本 `xengine` 部署：
 
 ```bash
 # 2. 注册模型规格（或使用 nebula model create / nebula apply）
 curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model_uid": "qwen25-7b-zstep",
+    "model_uid": "qwen25-7b-xengine",
     "model_name": "Qwen/Qwen2.5-7B-Instruct",
-    "engine_type": "zstep"
+    "engine_type": "xengine"
   }'
 
-# 3. 启动 2 个 replicated zstep 副本并开启原生 Rust KV 共享与去重
-curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-zstep/start" \
+# 3. 启动 2 个 replicated xengine 副本并开启原生 Rust KV 共享与去重
+curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-xengine/start" \
   -H 'Content-Type: application/json' \
   -d '{
     "replicas": 2,
@@ -96,10 +96,10 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-zstep/start
 
 # 4. 运维查询 KV 命中、去重与生命周期控制
 nebula kv stats
-nebula kv lookup qwen25-7b-zstep --tokens 1,2,3 --json
-nebula kv pin qwen25-7b-zstep-0 --tokens 1,2,3 --tier L1Dram --ttl-sec 600
-nebula kv unpin qwen25-7b-zstep-0 --tokens 1,2,3
-nebula kv clear qwen25-7b-zstep-0 --tier L1Dram
+nebula kv lookup qwen25-7b-xengine --tokens 1,2,3 --json
+nebula kv pin qwen25-7b-xengine-0 --tokens 1,2,3 --tier L1Dram --ttl-sec 600
+nebula kv unpin qwen25-7b-xengine-0 --tokens 1,2,3
+nebula kv clear qwen25-7b-xengine-0 --tier L1Dram
 ```
 
 > 引擎侧 HTTP Connector 对接细节与 `sha256_cbor` 哈希对齐参考实现见 [`../dev/nebula-kv-connector.md`](../dev/nebula-kv-connector.md)。
@@ -156,7 +156,7 @@ nebula slo eval qwen25-32b-pd --json
 
 ## 场景 4：异构算力池化与国产芯片/多引擎混部（CUDA + Ascend NPU / PPU）
 
-**适用对象**：集群同时包含 NVIDIA GPU 池、Ascend NPU 或 T-Head PPU SAIL 池，需要按算力池隔离模型调度，并向 `zstep` 透传特定后端环境变量或投机解码参数。
+**适用对象**：集群同时包含 NVIDIA GPU 池、Ascend NPU 或 T-Head PPU SAIL 池，需要按算力池隔离模型调度，并向 `xengine` 透传特定后端环境变量或投机解码参数。
 
 ### 配置示例（`heterogeneous-cluster.yaml`）
 
@@ -178,14 +178,14 @@ slos:
 models:
   - model_uid: qwen4-moe-npu
     model_name: Qwen/Qwen4-MoE
-    engine_type: zstep
+    engine_type: xengine
     replicas: 1
     node_id: ascend-node-01
     config:
       tensor_parallel_size: 8
       max_prefill_chunk: 4096
       extra_env:
-        ZSTEP_BACKEND: ascend
+        XENGINE_BACKEND: ascend
         ASCEND_RT_VISIBLE_DEVICES: "0,1,2,3,4,5,6,7"
 ```
 

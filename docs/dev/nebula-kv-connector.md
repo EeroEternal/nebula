@@ -1,8 +1,8 @@
-# Nebula Native KV Cache Connector 协议契约（`crates/kv` ↔ `zstep` / `vllm` / `sglang`）
+# Nebula Native KV Cache Connector 协议契约（`crates/kv` ↔ `xengine` / `vllm` / `sglang`）
 
-> 对应实现：[`crates/kv/src/server.rs`](../../crates/kv/src/server.rs)、[`crates/kv/src/manager.rs`](../../crates/kv/src/manager.rs)、[`crates/kv/src/store.rs`](../../crates/kv/src/store.rs)、[`crates/kv/src/kv_hash.rs`](../../crates/kv/src/kv_hash.rs)、[`crates/common/src/model_deployment.rs`](../../crates/common/src/model_deployment.rs)、[`crates/node/src/engine/zstep.rs`](../../crates/node/src/engine/zstep.rs)、[`crates/cli/src/kv_cmd.rs`](../../crates/cli/src/kv_cmd.rs)。
+> 对应实现：[`crates/kv/src/server.rs`](../../crates/kv/src/server.rs)、[`crates/kv/src/manager.rs`](../../crates/kv/src/manager.rs)、[`crates/kv/src/store.rs`](../../crates/kv/src/store.rs)、[`crates/kv/src/kv_hash.rs`](../../crates/kv/src/kv_hash.rs)、[`crates/common/src/model_deployment.rs`](../../crates/common/src/model_deployment.rs)、[`crates/node/src/engine/xengine.rs`](../../crates/node/src/engine/xengine.rs)、[`crates/cli/src/kv_cmd.rs`](../../crates/cli/src/kv_cmd.rs)。
 
-本文定义推理引擎（以多副本 **`zstep`** 为首要目标，同时兼容 `vllm` / `sglang`）接入 Nebula 原生 Rust KV Cache Manager（`nebula serve kv`）的完整协议，实现**双副本/多副本前缀共享、跨副本零拷贝去重、L1 DRAM + L2 NVMe 分层存储与 Pin/Unpin 治理**。
+本文定义推理引擎（以多副本 **`xengine`** 为首要目标，同时兼容 `vllm` / `sglang`）接入 Nebula 原生 Rust KV Cache Manager（`nebula serve kv`）的完整协议，实现**双副本/多副本前缀共享、跨副本零拷贝去重、L1 DRAM + L2 NVMe 分层存储与 Pin/Unpin 治理**。
 
 ---
 
@@ -41,7 +41,7 @@
    - 后续块：`parent = h_{i-1}`，`extra_keys = null`。
 4. 外部键：`chunk_hash = h_i[24:32].hex()`（与 [`chunk_hash_hex`](../../crates/kv/src/manager.rs) / [`kv_hash::external`](../../crates/kv/src/kv_hash.rs) 完全一致）。
 
-Python 参考实现（可直接用于 `zstep` connector 对齐校验）：
+Python 参考实现（可直接用于 `xengine` connector 对齐校验）：
 
 ```python
 import hashlib, cbor2
@@ -67,7 +67,7 @@ def compute_chunk_hashes(token_ids: list[int], seed: str = "42", chunk_tokens: i
 | 方法与路径 | 请求头 / Body | 响应与语义 |
 |---|---|---|
 | `PUT /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | Body: 原始 KV tensor 二进制字节（上限 128 MiB）；可选 `x-nebula-token-count`（默认 `chunk_tokens`）、`x-nebula-tenant-id` | `200 OK` 返回 `KvChunkMeta` JSON。底层按 `(model_uid, chunk_hash)` 内容寻址存储唯一物理对象并维护多副本引用集合（`holders`）：同模型其他副本写入相同 chunk 时零拷贝挂载引用、递增 `nebula_kv_dedup_hit_total` 且不重复计费；单个副本 `clear` 仅解除自身引用，最后一个持有副本解除后才真正释放物理字节与租户配额；超租户配额返回 `429`，无可淘汰空间返回 `507`。 |
-| `GET /v1/kv/shared/{model_uid}/{chunk_hash}` | — | `200 OK` 返回原始字节流（`x-nebula-kv-tier: L1Dram\|L2Disk`），从同模型**任意副本**命中（命中 L2 时自动提升回 L1）；未命中返回 `404`。**推荐 `zstep` 多副本读路径直接调用此接口**。 |
+| `GET /v1/kv/shared/{model_uid}/{chunk_hash}` | — | `200 OK` 返回原始字节流（`x-nebula-kv-tier: L1Dram\|L2Disk`），从同模型**任意副本**命中（命中 L2 时自动提升回 L1）；未命中返回 `404`。**推荐 `xengine` 多副本读路径直接调用此接口**。 |
 | `GET /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | 优先查本副本，未命中自动回退到同模型兄弟副本（等价跨副本共享读）；返回原始字节流或 `404`。 |
 | `HEAD /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | `200 OK`（带 `x-nebula-kv-tier`）或 `404`。 |
 | `DELETE /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` | — | `200 OK` `{"deleted_tokens": N}` 或 `404`（仅解除该副本的持有引用，最后一个持有副本移除时才释放物理字节）。 |
@@ -88,14 +88,14 @@ def compute_chunk_hashes(token_ids: list[int], seed: str = "42", chunk_tokens: i
 
 ---
 
-## 4. 双 `zstep` 实例共享前缀时序
+## 4. 双 `xengine` 实例共享前缀时序
 
 ```mermaid
 sequenceDiagram
     participant R as Router
-    participant Z0 as zstep-0 (GPU 0)
+    participant Z0 as xengine-0 (GPU 0)
     participant KV as nebula serve kv (L1/L2)
-    participant Z1 as zstep-1 (GPU 1)
+    participant Z1 as xengine-1 (GPU 1)
 
     R->>Z0: 请求 1 (长系统前缀 + 问题 A)
     Z0->>Z0: Prefill 计算前缀 KV chunks (h0, h1)
@@ -134,5 +134,5 @@ nebula kv clear qwen25-7b-0 --tier L1Dram
 
 ## 6. 同机零拷贝演进预留（Phase 2）
 
-当前 HTTP 二进制接口已覆盖跨机与同机联调；当两个 `zstep` 实例部署在同一宿主机多卡上且单块 KV tensor 达数十 MB 时，可在保持上述 `chunk_hash` 与元信息契约不变的前提下，扩展同机共享内存通道：
+当前 HTTP 二进制接口已覆盖跨机与同机联调；当两个 `xengine` 实例部署在同一宿主机多卡上且单块 KV tensor 达数十 MB 时，可在保持上述 `chunk_hash` 与元信息契约不变的前提下，扩展同机共享内存通道：
 - `nebula serve kv` 通过 Unix Domain Socket 分配/传递 POSIX `memfd` / `shm` 句柄（`PUT/GET` 仅传 `(shm_name, offset, len)`），引擎进程直接 `mmap` 后执行 `cudaMemcpyAsync`（Pinned Host Memory → HBM），彻底消除 HTTP 拷贝开销。

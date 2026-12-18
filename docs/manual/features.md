@@ -10,7 +10,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 |---|---|---|
 | **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,kv,scheduler,router,gateway,node,mcp}` |
 | **可插拔 MetaStore & HA** | 内存 / CRC32 WAL+Snapshot / 3 节点 OpenRaft 共识 / Watch Fan-out Proxy / etcd 兼容 | `crates/meta`、`nebula serve meta`、`nebula meta` |
-| **多引擎与异构算力** | 统一纳管 **vLLM / SGLang / zstep / TokenSpeed**；支持 CUDA、Ascend NPU、T-Head PPU SAIL | `crates/node`、`crates/k8s-controller`、`HardwarePool` |
+| **多引擎与异构算力** | 统一纳管 **vLLM / SGLang / xengine / TokenSpeed**；支持 CUDA、Ascend NPU、T-Head PPU SAIL | `crates/node`、`crates/k8s-controller`、`HardwarePool` |
 | **原生 Rust 分层 KV 缓存** | L1 DRAM + L2 NVMe 真实 KV 存储、跨副本零拷贝前缀去重与共享读、Pin/Unpin 租约、租户配额 | `crates/kv`、`nebula serve kv`、`nebula kv` |
 | **状态感知路由与 PD 分离** | 最长前缀匹配、`sha256_cbor` 哈希对齐、会话亲和与软逃逸、Tool-Pause L1 钉死、`pd_split` | `crates/router`、`nebula observe kv` |
 | **统一推理网关与治理** | OpenAI & Anthropic 双协议、零热路径 MetaStore 读取、集群配额分片、SLO、Canary、审计 | `crates/gateway`、`nebula slo`、`nebula canary`、`nebula audit` |
@@ -44,7 +44,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 - **四大推理引擎统一纳管**：
   - **vLLM**：前缀缓存、ZMQ KV 事件、`cache_salt` 租户隔离、LoRA、投机解码、休眠模式与有界批处理调参。
   - **SGLang**：TP 与显存比例映射、前缀缓存与多副本编排。
-  - **zstep（v1.3+ 原生深度集成）**：支持 TP 最高 `16`、自动前缀缓存（APC）、`--max-prefill-chunk`、`DFly2` / ngram 投机解码、受白名单校验的 `ModelConfig.extra_env`（`ZSTEP_*` / `FLASHINFER_*` / `PRIMS_*` / `ASCEND_*` / `HCCL_*`）、`qwen4_moe` / `hy4_flash` 架构，以及 **NVIDIA CUDA / Ascend NPU / T-Head PPU SAIL** 后端（非 CUDA 后端自动跳过 NVIDIA GPU 注入）。
+  - **XEngine（原生适配）**：支持 TP 最高 `16`、自动前缀缓存（APC）、`--max-prefill-chunk`、`DFly2` / ngram 投机解码、受白名单校验的 `ModelConfig.extra_env`（`XENGINE_*` / `FLASHINFER_*` / `PRIMS_*` / `ASCEND_*` / `HCCL_*`）、`qwen4_moe` / `hy4_flash` 架构，以及 **NVIDIA CUDA / Ascend NPU / T-Head PPU SAIL** 后端（非 CUDA 后端自动跳过 NVIDIA GPU 注入）。
   - **TokenSpeed**：原生服务参数映射、块粒度对齐与指标采集。
 - **双执行面支持**：支持裸机/Docker 宿主机代理（`crates/node`）与 Kubernetes 控制器（`crates/k8s-controller`，一副本一 Pod，K8s 仅作执行面）。
 - **算力池化（HardwarePool）与优雅排空**：按硬件族/角色划分算力池，通过部署 `allowed_pools` 约束调度落点；支持 `nebula drain --node-id <node>` 整机排空与 `--model-uid <uid> --replica-id <id>` 副本级排空，变更期先摘流再停机。
@@ -57,7 +57,7 @@ Nebula 内置纯 Rust 实现的全栈 KV Cache 管理服务 `nebula serve kv`，
 
 - **L1 Host DRAM + L2 Local NVMe/Disk 两级存储**：支持分别声明容量上限，L1 满载时按 LRU 自动溢出至 L2 磁盘，命中 L2 时自动热提升回 L1；支持 `local_cpu_size_gb: 0` 的纯 NVMe 旁路模式。
 - **跨副本零拷贝前缀去重与共享读取**：
-  - 适用于 `topology: replicated`（如多副本 `zstep` / `vllm` / `sglang`）与 `topology: pd_split`。
+  - 适用于 `topology: replicated`（如多副本 `xengine` / `vllm` / `sglang`）与 `topology: pd_split`。
   - 同模型（`model_uid`）不同副本写入相同 `chunk_hash` 时零拷贝复用底层 `Bytes` 缓冲区，不重复占用 L1 内存（通过 `nebula_kv_dedup_hit_total` 可观测）。
   - 冷副本可通过 `GET /v1/kv/shared/{model_uid}/{chunk_hash}` 或 `GET /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` 自动回退读取兄弟副本已写入的前缀块（`nebula_kv_shared_get_hit_total`）。
 - **细粒度生命周期控制（Pin / Unpin / Clear）**：

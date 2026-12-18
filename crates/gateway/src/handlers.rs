@@ -102,23 +102,19 @@ pub async fn create_responses(
         rehydrated_session_id = Some(root_sid);
     }
 
-    let mut prepared =
-        match prepare_upstream_from_json(&st, &auth, &headers, &chat_body, Some(&payload)).await {
-            Ok(p) => p,
-            Err(r) => return r,
-        };
-    if prepared.ctx.session_id.is_none() {
-        if let Some(root_sid) = rehydrated_session_id {
-            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&root_sid) {
-                prepared.headers.insert(
-                    reqwest::header::HeaderName::from_static(common::HEADER_SESSION_ID),
-                    hv,
-                );
-            }
-            prepared.ctx.session_id = Some(root_sid);
-        }
-    }
-
+    let prepared = match prepare_upstream_from_json(
+        &st,
+        &auth,
+        &headers,
+        &chat_body,
+        Some(&payload),
+        rehydrated_session_id,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let builder_seed = crate::responses::CreateResponseRequest {
         model: Some(resp_req.model.clone()),
         input: resp_req.input.clone(),
@@ -181,7 +177,9 @@ pub async fn create_anthropic_messages(
         .unwrap_or(false);
 
     let prepared =
-        match prepare_upstream_from_json(&st, &auth, &headers, &chat_body, Some(&payload)).await {
+        match prepare_upstream_from_json(&st, &auth, &headers, &chat_body, Some(&payload), None)
+            .await
+        {
             Ok(p) => p,
             Err(r) => return r,
         };
@@ -332,7 +330,7 @@ async fn proxy_chat_as_responses(
             .cloned()
             .unwrap_or_default();
         let tenant_for_stream = tenant_id.clone();
-        let session_for_stream = session_id.clone();
+        let session_for_stream = prepared.root_session_id.clone();
         let mut builder = ResponseStreamBuilder::new(&builder_seed);
         let started_at = std::time::Instant::now();
 
@@ -546,7 +544,7 @@ async fn proxy_chat_as_responses(
         st.response_state.save_response(
             tenant_id.as_deref(),
             resp_id,
-            session_id.as_deref(),
+            prepared.root_session_id.as_deref(),
             full_msgs,
         );
     }
@@ -874,7 +872,7 @@ pub async fn proxy_post(
         }
     }
 
-    let prepared = match prepare_upstream(&st, &auth, &headers, &body_bytes).await {
+    let prepared = match prepare_upstream(&st, &auth, &headers, &body_bytes, None, None).await {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -977,6 +975,15 @@ pub async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
         if let Some(uid) = key.strip_prefix("/placements/") {
             models.push(uid.to_string());
         }
+    }
+    if let Some(router) = &st.router {
+        models.extend(
+            router
+                .ready_endpoints_snapshot()
+                .into_iter()
+                .filter(|ep| ep.node_id == common::endpoint::ATTACHED_XENGINE_NODE)
+                .map(|ep| ep.model_uid),
+        );
     }
     models.sort();
     models.dedup();
