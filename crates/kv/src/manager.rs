@@ -107,7 +107,7 @@ impl NebulaKvManager {
     /// Retrieve raw KV tensor bytes for `(model_uid, instance_id, chunk_hash)`.
     ///
     /// Falls back to a shared prefix chunk held by any sibling replica of the
-    /// same `model_uid` so replicated engines (e.g. `zstep` multi-replica) can
+    /// same `model_uid` so replicated engines (e.g. `xengine` multi-replica) can
     /// reuse warm prefixes without recomputing prefill.
     pub fn get_chunk(
         &self,

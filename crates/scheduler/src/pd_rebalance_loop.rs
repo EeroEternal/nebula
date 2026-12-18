@@ -4,7 +4,7 @@
 //! 1. Completes active non-destructive `D -> P` drains when inflight decode legs hit 0
 //!    (or `drain_timeout_secs` elapses), committing `/pd_roles/{model_uid}` via CAS and
 //!    notifying the replica via `POST /admin/pd-role` (`finish_drain: true`).
-//! 2. Scrapes `GET /admin/step-stats` from Ready `zstep` replicas to build Roofline
+//! 2. Scrapes `GET /admin/step-stats` from Ready `xengine` replicas to build Roofline
 //!    `PdThroughputSlice` windows.
 //! 3. Evaluates `OnlinePdPlanner` ($\bar{g} > z \cdot \sigma_g / \sqrt{m}$ + cooldown),
 //!    commits CAS role switches to `/pd_roles/{model_uid}`, and dispatches
@@ -80,7 +80,7 @@ impl PdRebalanceLoopConfig {
             planner.min_mean_gain = mg;
         }
         let api_key = std::env::var("NEBULA_AGENT_RETENTION_API_KEY")
-            .or_else(|_| std::env::var("NEBULA_ZSTEP_API_KEY"))
+            .or_else(|_| std::env::var("NEBULA_XENGINE_API_KEY"))
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -94,17 +94,17 @@ impl PdRebalanceLoopConfig {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ZstepStepStatsPayload {
+struct XEngineStepStatsPayload {
     #[serde(default)]
     prefill_uncached_tokens_total: u64,
     #[serde(default)]
     decode_tokens_total: u64,
     #[serde(default)]
-    samples: Vec<ZstepStepSamplePayload>,
+    samples: Vec<XEngineStepSamplePayload>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct ZstepStepSamplePayload {
+struct XEngineStepSamplePayload {
     #[serde(default)]
     is_decode: bool,
     #[serde(default)]
@@ -272,7 +272,7 @@ impl PdAutoRebalancer {
                                 .pd_drain_completed_total
                                 .fetch_add(1, Ordering::Relaxed);
                             if let Some(ep) = endpoints.get(&rid) {
-                                self.push_zstep_pd_role(
+                                self.push_xengine_pd_role(
                                     ep,
                                     "prefill",
                                     table.epoch,
@@ -319,9 +319,9 @@ impl PdAutoRebalancer {
         let mut elapsed_s_acc: f64 = 0.0;
         let mut elapsed_count: usize = 0;
 
-        let mut scraped: Vec<(u32, ZstepStepStatsPayload)> = Vec::new();
+        let mut scraped: Vec<(u32, XEngineStepStatsPayload)> = Vec::new();
         for (rid, ep) in endpoints {
-            if let Some(payload) = self.fetch_zstep_step_stats(ep).await {
+            if let Some(payload) = self.fetch_xengine_step_stats(ep).await {
                 scraped.push((*rid, payload));
             }
         }
@@ -489,7 +489,7 @@ impl PdAutoRebalancer {
                 );
                 for (rid, role_str) in flipped {
                     if let Some(ep) = endpoints.get(&rid) {
-                        self.push_zstep_pd_role(
+                        self.push_xengine_pd_role(
                             ep,
                             role_str,
                             transition.new_epoch,
@@ -518,7 +518,7 @@ impl PdAutoRebalancer {
         }
     }
 
-    async fn fetch_zstep_step_stats(&self, ep: &EndpointInfo) -> Option<ZstepStepStatsPayload> {
+    async fn fetch_xengine_step_stats(&self, ep: &EndpointInfo) -> Option<XEngineStepStatsPayload> {
         let base = ep.base_url.as_deref()?.trim_end_matches('/');
         let url = format!("{base}/admin/step-stats");
         let mut req = self.http.get(&url);
@@ -529,10 +529,10 @@ impl PdAutoRebalancer {
         if !resp.status().is_success() {
             return None;
         }
-        resp.json::<ZstepStepStatsPayload>().await.ok()
+        resp.json::<XEngineStepStatsPayload>().await.ok()
     }
 
-    async fn push_zstep_pd_role(
+    async fn push_xengine_pd_role(
         &self,
         ep: &EndpointInfo,
         role: &str,
@@ -567,7 +567,7 @@ impl PdAutoRebalancer {
                     status = %resp.status(),
                     epoch,
                     role,
-                    "pd_rebalance: zstep /admin/pd-role returned non-2xx"
+                    "pd_rebalance: xengine /admin/pd-role returned non-2xx"
                 );
             }
             Err(err) => {
@@ -580,7 +580,7 @@ impl PdAutoRebalancer {
                     error = %err,
                     epoch,
                     role,
-                    "pd_rebalance: failed to dispatch zstep /admin/pd-role"
+                    "pd_rebalance: failed to dispatch xengine /admin/pd-role"
                 );
             }
         }
@@ -625,19 +625,19 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct MockZstepState {
+    struct MockXEngineState {
         prefill_total: u64,
         decode_total: u64,
         pd_role_calls: Vec<serde_json::Value>,
     }
 
     #[tokio::test]
-    async fn closed_loop_rebalancer_switches_d_to_p_notifies_zstep_and_finishes_drain() {
-        let mock = Arc::new(Mutex::new(MockZstepState::default()));
+    async fn closed_loop_rebalancer_switches_d_to_p_notifies_xengine_and_finishes_drain() {
+        let mock = Arc::new(Mutex::new(MockXEngineState::default()));
         let app = Router::new()
             .route(
                 "/admin/step-stats",
-                get(|State(st): State<Arc<Mutex<MockZstepState>>>| async move {
+                get(|State(st): State<Arc<Mutex<MockXEngineState>>>| async move {
                     let g = st.lock().unwrap();
                     Json(serde_json::json!({
                         "prefill_uncached_tokens_total": g.prefill_total,
@@ -652,7 +652,7 @@ mod tests {
             .route(
                 "/admin/pd-role",
                 post(
-                    |State(st): State<Arc<Mutex<MockZstepState>>>,
+                    |State(st): State<Arc<Mutex<MockXEngineState>>>,
                      Json(body): Json<serde_json::Value>| async move {
                         st.lock().unwrap().pd_role_calls.push(body);
                         Json(serde_json::json!({"ok": true}))
@@ -687,7 +687,7 @@ mod tests {
                 status_detail: None,
                 grpc_target: None,
                 base_url: Some(format!("http://{addr}")),
-                engine_type: Some("zstep".to_string()),
+                engine_type: Some("xengine".to_string()),
                 role: common::ReplicaRole::Mixed,
             };
             store
@@ -758,7 +758,7 @@ mod tests {
             .await;
         assert_eq!(metrics.pd_drain_completed_total.load(Ordering::Relaxed), 0);
 
-        // Once R1 reports 0 inflight decode in `/stats/`, drain completes & notifies zstep.
+        // Once R1 reports 0 inflight decode in `/stats/`, drain completes & notifies xengine.
         let zero_stat = EndpointStats {
             model_uid: model.to_string(),
             replica_id: 1,

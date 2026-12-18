@@ -99,7 +99,7 @@ pub enum ServeCommand {
         /// Optional per-tenant KV byte quota in MiB
         #[arg(long, env = "NEBULA_KV_TENANT_MAX_MB")]
         tenant_max_mb: Option<u64>,
-        /// Optional ZMQ SUB endpoint for engine KV events (vLLM / SGLang / zstep)
+        /// Optional ZMQ SUB endpoint for engine KV events (vLLM / SGLang / xengine)
         #[arg(long, env = "NEBULA_KV_EVENTS_BIND")]
         zmq_bind: Option<String>,
     },
@@ -311,7 +311,11 @@ pub async fn run_up_command(
     scheduler_port: u16,
     gateway_port: u16,
     auth_disabled: bool,
+    xengine: Option<(String, String)>,
 ) -> CliResult {
+    let attached = xengine
+        .map(|(url, model)| crate::xengine::Attachment::new(&url, model))
+        .transpose()?;
     let meta_addr: SocketAddr = format!("127.0.0.1:{meta_port}")
         .parse()
         .map_err(|e| CliError::general(format!("invalid meta port: {e}")))?;
@@ -334,6 +338,10 @@ pub async fn run_up_command(
     }
 
     let listener = tokio::net::TcpListener::bind(meta_addr).await?;
+    if let Some(engine) = &attached {
+        engine.register_model(store.as_ref()).await?;
+    }
+    let attached_store = store.clone();
     let meta_task = tokio::spawn(async move {
         let _ = axum::serve(listener, meta::server::build_router(store)).await;
     });
@@ -403,6 +411,12 @@ pub async fn run_up_command(
 
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
+        result = async {
+            match attached {
+                Some(engine) => engine.run(attached_store).await,
+                None => std::future::pending().await,
+            }
+        } => return result,
         res = &mut sched_task => {
             if let Ok(Err(e)) = res {
                 eprintln!("scheduler exited with error: {e}");

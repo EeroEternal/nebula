@@ -141,42 +141,42 @@ pub struct Args {
     #[arg(long)]
     pub tokenspeed_max_num_seqs: Option<u32>,
 
-    // ---- zstep engine parameters ----
-    /// zstep launch command (used in local binary and container modes).
-    #[arg(long, default_value = "zs-server serve")]
-    pub zstep_bin: String,
+    // ---- xengine engine parameters ----
+    /// xengine launch command (used in local binary and container modes).
+    #[arg(long, default_value = "xe-server serve")]
+    pub xengine_bin: String,
 
-    /// Working directory for zstep local binary mode.
+    /// Working directory for xengine local binary mode.
     #[arg(long, default_value = ".")]
-    pub zstep_cwd: String,
+    pub xengine_cwd: String,
 
-    /// Host for zstep to bind to.
+    /// Host for xengine to bind to.
     #[arg(long, default_value = "0.0.0.0")]
-    pub zstep_host: String,
+    pub xengine_host: String,
 
-    /// If set, launch zstep via `docker run` using this image.
+    /// If set, launch xengine via `docker run` using this image.
     #[arg(long)]
-    pub zstep_docker_image: Option<String>,
+    pub xengine_docker_image: Option<String>,
 
-    /// Host path to mount as /model inside the zstep container.
+    /// Host path to mount as /model inside the xengine container.
     #[arg(long, default_value = "/DATA/Model")]
-    pub zstep_model_dir: String,
+    pub xengine_model_dir: String,
 
-    /// Tensor parallel world size for zstep (1..=8).
+    /// Tensor parallel world size for xengine (1..=8).
     #[arg(long)]
-    pub zstep_tensor_parallel_size: Option<u32>,
+    pub xengine_tensor_parallel_size: Option<u32>,
 
-    /// GPU memory utilization for zstep.
+    /// GPU memory utilization for xengine.
     #[arg(long)]
-    pub zstep_gpu_memory_utilization: Option<f32>,
+    pub xengine_gpu_memory_utilization: Option<f32>,
 
-    /// Max number of concurrent sequences for zstep (1..=128).
+    /// Max number of concurrent sequences for xengine (1..=128).
     #[arg(long)]
-    pub zstep_max_num_seqs: Option<u32>,
+    pub xengine_max_num_seqs: Option<u32>,
 
-    /// Python zstep_worker package root inside the zstep container or host.
-    #[arg(long, env = "ZSTEP_WORKER_ROOT")]
-    pub zstep_worker_root: Option<String>,
+    /// Python xengine_worker package root inside the xengine container or host.
+    #[arg(long, env = "XENGINE_WORKER_ROOT")]
+    pub xengine_worker_root: Option<String>,
 
     /// Port for the Node HTTP API (containers, images, etc.).
     #[arg(long, default_value_t = 9090)]

@@ -246,12 +246,12 @@ pub fn parse_tokenspeed_metrics_text(
     }
 }
 
-/// Parse zstep `/metrics` into `EndpointStats`.
+/// Parse xengine `/metrics` into `EndpointStats`.
 ///
-/// zstep exposes `zstep:num_requests_waiting`, `zstep:num_requests_running`,
-/// `zstep:kv_cache_usage_perc`, `zstep:num_preemptions_total`, and (only when
-/// Automatic Prefix Caching (APC) is enabled) `zstep:prefix_cache_{queries,hits}_total`.
-pub fn parse_zstep_metrics_text(
+/// xengine exposes `xengine:num_requests_waiting`, `xengine:num_requests_running`,
+/// `xengine:kv_cache_usage_perc`, `xengine:num_preemptions_total`, and (only when
+/// Automatic Prefix Caching (APC) is enabled) `xengine:prefix_cache_{queries,hits}_total`.
+pub fn parse_xengine_metrics_text(
     text: &str,
     model_uid: &str,
     replica_id: u32,
@@ -266,18 +266,18 @@ pub fn parse_zstep_metrics_text(
         if line.starts_with('#') {
             continue;
         }
-        if let Some(val) = extract_ns_metric(line, "zstep", "num_requests_waiting") {
+        if let Some(val) = extract_ns_metric(line, "xengine", "num_requests_waiting") {
             waiting_requests = Some(val as u64);
-        } else if let Some(val) = extract_ns_metric(line, "zstep", "num_requests_running") {
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "num_requests_running") {
             running_requests = Some(val as u64);
-        } else if let Some(val) = extract_ns_metric(line, "zstep", "kv_cache_usage_perc") {
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_cache_usage_perc") {
             kv_cache_usage = Some(val);
-        } else if let Some(val) = extract_ns_metric(line, "zstep", "prefix_cache_hit_rate") {
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "prefix_cache_hit_rate") {
             prefix_cache_hit_rate = Some(val);
         }
     }
 
-    let diag = parse_engine_scrape_diagnostics(Some("zstep"), text);
+    let diag = parse_engine_scrape_diagnostics(Some("xengine"), text);
     if prefix_cache_hit_rate.is_none() {
         if let (Some(hits), Some(queries)) = (
             diag.prefix_cache_hits_total,
@@ -304,7 +304,7 @@ pub fn parse_zstep_metrics_text(
     }
 }
 
-/// Dispatch `/metrics` parsing by engine type (`sglang` / `tokenspeed` / `zstep` vs vLLM default),
+/// Dispatch `/metrics` parsing by engine type (`sglang` / `tokenspeed` / `xengine` vs vLLM default),
 /// so both execution planes (node / k8s-controller) treat engines uniformly.
 pub fn parse_engine_metrics(
     engine_type: Option<&str>,
@@ -318,7 +318,7 @@ pub fn parse_engine_metrics(
         Some("tokenspeed") => {
             parse_tokenspeed_metrics_text(text, model_uid, replica_id, last_updated_ms)
         }
-        Some("zstep") => parse_zstep_metrics_text(text, model_uid, replica_id, last_updated_ms),
+        Some("xengine") => parse_xengine_metrics_text(text, model_uid, replica_id, last_updated_ms),
         _ => parse_vllm_metrics_text(text, model_uid, replica_id, last_updated_ms),
     }
 }
@@ -336,14 +336,14 @@ pub struct EngineScrapeDiagnostics {
     pub spec_decode_mean_acceptance_length: Option<f64>,
     /// Cumulative request preemptions / retractions (`num_preemptions_total`).
     pub num_preemptions_total: Option<f64>,
-    /// zstep VS-1 ZsLedger quarantined KV pages (`zstep:kv_ledger_pages{state="quarantined"}`).
+    /// xengine VS-1 XeLedger quarantined KV pages (`xengine:kv_ledger_pages{state="quarantined"}`).
     pub kv_ledger_quarantined_pages: Option<u64>,
-    /// zstep VS-1 ZsLedger draining KV pages (`zstep:kv_ledger_pages{state="draining"}`).
+    /// xengine VS-1 XeLedger draining KV pages (`xengine:kv_ledger_pages{state="draining"}`).
     pub kv_ledger_draining_pages: Option<u64>,
 }
 
 /// Parse speculative-decoding $\tau$, prefix-cache query counters, and preemption
-/// counters from a vLLM, SGLang, TokenSpeed, or zstep `/metrics` body.
+/// counters from a vLLM, SGLang, TokenSpeed, or xengine `/metrics` body.
 pub fn parse_engine_scrape_diagnostics(
     engine_type: Option<&str>,
     text: &str,
@@ -351,7 +351,7 @@ pub fn parse_engine_scrape_diagnostics(
     let ns = match engine_type.map(|s| s.to_ascii_lowercase()).as_deref() {
         Some("sglang") => "sglang",
         Some("tokenspeed") => "tokenspeed",
-        Some("zstep") => "zstep",
+        Some("xengine") => "xengine",
         _ => "vllm",
     };
 
@@ -555,29 +555,29 @@ tokenspeed:num_retractions_total{model=\"deepseek-r1\"} 2\n";
         assert_eq!(ts_stats.prefix_cache_hit_rate, Some(0.8));
         let ts_diag = parse_engine_scrape_diagnostics(Some("tokenspeed"), ts);
         assert_eq!(ts_diag.num_preemptions_total, Some(2.0));
-        let zs = "\
-zstep:num_requests_waiting 2\n\
-zstep:num_requests_running 5\n\
-zstep:kv_cache_usage_perc 0.35\n\
-zstep:num_preemptions_total 0\n";
-        let zs_stats = parse_engine_metrics(Some("zstep"), zs, "m", 0, 1);
-        assert_eq!(zs_stats.pending_requests, 7);
-        assert_eq!(zs_stats.waiting_requests, Some(2));
-        assert_eq!(zs_stats.running_requests, Some(5));
-        assert_eq!(zs_stats.kv_cache_usage, Some(0.35));
+        let xe = "\
+xengine:num_requests_waiting 2\n\
+xengine:num_requests_running 5\n\
+xengine:kv_cache_usage_perc 0.35\n\
+xengine:num_preemptions_total 0\n";
+        let xe_stats = parse_engine_metrics(Some("xengine"), xe, "m", 0, 1);
+        assert_eq!(xe_stats.pending_requests, 7);
+        assert_eq!(xe_stats.waiting_requests, Some(2));
+        assert_eq!(xe_stats.running_requests, Some(5));
+        assert_eq!(xe_stats.kv_cache_usage, Some(0.35));
         // P0 tri-state: no prefix_cache_* lines -> None (never fake 0.0).
-        assert_eq!(zs_stats.prefix_cache_hit_rate, None);
-        assert_eq!(zs_stats.prefix_cache_queries_total, None);
-        assert_eq!(zs_stats.num_preemptions_total, Some(0));
+        assert_eq!(xe_stats.prefix_cache_hit_rate, None);
+        assert_eq!(xe_stats.prefix_cache_queries_total, None);
+        assert_eq!(xe_stats.num_preemptions_total, Some(0));
 
-        let zs_apc = "\
-zstep:num_requests_waiting 0\n\
-zstep:num_requests_running 1\n\
-zstep:kv_cache_usage_perc 0.125\n\
-zstep:prefix_cache_queries_total 40\n\
-zstep:prefix_cache_hits_total 30\n";
-        let zs_apc_stats = parse_engine_metrics(Some("zstep"), zs_apc, "m", 0, 1);
-        assert_eq!(zs_apc_stats.prefix_cache_hit_rate, Some(0.75));
+        let xe_apc = "\
+xengine:num_requests_waiting 0\n\
+xengine:num_requests_running 1\n\
+xengine:kv_cache_usage_perc 0.125\n\
+xengine:prefix_cache_queries_total 40\n\
+xengine:prefix_cache_hits_total 30\n";
+        let xe_apc_stats = parse_engine_metrics(Some("xengine"), xe_apc, "m", 0, 1);
+        assert_eq!(xe_apc_stats.prefix_cache_hit_rate, Some(0.75));
         // Unknown engine falls back to vLLM.
         assert_eq!(parse_engine_metrics(None, v, "m", 0, 1).pending_requests, 2);
     }
@@ -594,16 +594,16 @@ vllm:spec_decode_num_drafts_total{model=\"qwen3.8\"} 100\n";
         // tau = 1 + 1400/100 = 15.0 tokens per verification pass
         assert_eq!(diag.spec_decode_mean_acceptance_length, Some(15.0));
 
-        let zstep_text = "\
-zstep:spec_decode_num_accepted_tokens_total 240\n\
-zstep:spec_decode_num_drafts_total 80\n\
-zstep:kv_ledger_pages{state=\"free\"} 1200\n\
-zstep:kv_ledger_pages{state=\"draining\"} 4\n\
-zstep:kv_ledger_pages{state=\"quarantined\"} 2\n";
-        let zstep_diag = parse_engine_scrape_diagnostics(Some("zstep"), zstep_text);
-        assert_eq!(zstep_diag.spec_decode_mean_acceptance_length, Some(4.0));
-        assert_eq!(zstep_diag.kv_ledger_draining_pages, Some(4));
-        assert_eq!(zstep_diag.kv_ledger_quarantined_pages, Some(2));
+        let xengine_text = "\
+xengine:spec_decode_num_accepted_tokens_total 240\n\
+xengine:spec_decode_num_drafts_total 80\n\
+xengine:kv_ledger_pages{state=\"free\"} 1200\n\
+xengine:kv_ledger_pages{state=\"draining\"} 4\n\
+xengine:kv_ledger_pages{state=\"quarantined\"} 2\n";
+        let xengine_diag = parse_engine_scrape_diagnostics(Some("xengine"), xengine_text);
+        assert_eq!(xengine_diag.spec_decode_mean_acceptance_length, Some(4.0));
+        assert_eq!(xengine_diag.kv_ledger_draining_pages, Some(4));
+        assert_eq!(xengine_diag.kv_ledger_quarantined_pages, Some(2));
 
         let ev = diagnose_hybrid_prefix_cache(
             "qwen3.8-27b",

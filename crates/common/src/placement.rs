@@ -23,7 +23,7 @@ pub struct PlacementAssignment {
     pub extra_args: Option<Vec<String>>,
 
     /// Allowlisted engine runtime environment overrides projected from `ModelConfig.extra_env`
-    /// (e.g. Evolith `Sm120Policy` / `SailPolicy` `ZSTEP_*` knobs).
+    /// (e.g. Evolith `Sm120Policy` / `SailPolicy` `XENGINE_*` knobs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_env: Option<BTreeMap<String, String>>,
 

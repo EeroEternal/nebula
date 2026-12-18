@@ -19,7 +19,7 @@
 |------|-----------|
 | **Rust** | stable（用于编译 nebula 各组件） |
 | **MetaStore** | 内置 `nebula serve meta`（零外部依赖 WAL/Raft），或兼容 etcd v3.x |
-| **推理引擎** | vLLM / SGLang / zstep / TokenSpeed |
+| **推理引擎** | vLLM / SGLang / xengine / TokenSpeed |
 | **NVIDIA GPU** | 需要足够显存加载目标模型 |
 | **CUDA** | 与引擎兼容的版本 |
 
@@ -288,7 +288,7 @@ curl -s http://127.0.0.1:8081/v1/score \
 | 组件 | 钉死版本 | 升级门禁 |
 |------|----------|----------|
 | nebula 控制面 | workspace 版本（当前 1.10.0） | `./scripts/ci.sh`（本地全量） |
-| 引擎镜像（vLLM / SGLang / zstep） | 任意受支持引擎版本 | `cargo test -p kv` / `nebula serve kv` |
+| 引擎镜像（vLLM / SGLang / xengine） | 任意受支持引擎版本 | `cargo test -p kv` / `nebula serve kv` |
 | Nebula KV Manager（`crates/kv`） | 内置于 `nebula` 单二进制 | `nebula serve kv --listen 0.0.0.0:9000` |
 | etcd | `quay.io/coreos/etcd:v3.5.17` | `etcdctl endpoint health` |
 | kv-events 线上格式 | v0.23 字节级校准（map-form/int-hash） | 换引擎版本 = 重跑 prefix-affinity §5 校准 |

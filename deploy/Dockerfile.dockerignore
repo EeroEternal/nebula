@@ -1,0 +1,9 @@
+**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**/Cargo.toml
+!crates/**/src/
+!crates/**/src/**
+!crates/**/build.rs
+!crates/**/proto/**

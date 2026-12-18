@@ -482,6 +482,17 @@ pub fn render_metrics(metrics: &Metrics) -> String {
 pub fn render_router_metrics(router: &router::Router) -> String {
     use std::fmt::Write as _;
     let mut body = String::new();
+    let (ok, failed) = router.agent_retention_sync_stats();
+    let _ = writeln!(body, "nebula_router_agent_retention_sync_ok_total {ok}");
+    let _ = writeln!(
+        body,
+        "nebula_router_agent_retention_sync_failed_total {failed}"
+    );
+    let _ = writeln!(
+        body,
+        "nebula_router_prefix_index_entries {}",
+        router.prefix_index_entries()
+    );
     let _ = writeln!(
         body,
         "# HELP nebula_router_route_stale_stats_dropped_total stale routing stats dropped at route-time freshness gate.\n\

@@ -13,6 +13,7 @@ mod node_cmd;
 mod observe;
 mod output;
 mod serve_cmd;
+mod xengine;
 
 use std::time::Duration;
 
@@ -120,6 +121,8 @@ async fn run(mut args: Args, output: OutputFormat) -> CliResult {
             scheduler_port,
             gateway_port,
             auth_disabled,
+            xengine_url,
+            xengine_model,
         } => {
             serve_cmd::run_up_command(
                 data_dir,
@@ -127,6 +130,7 @@ async fn run(mut args: Args, output: OutputFormat) -> CliResult {
                 scheduler_port,
                 gateway_port,
                 auth_disabled,
+                xengine_url.zip(xengine_model),
             )
             .await?;
         }

@@ -1,0 +1,24 @@
+# XEngine 接入
+
+`engine_type: xengine` 适用于新部署。历史 zstep 测试记录只描述当时的版本。旧部署需独立规划迁移，不能直接复用其镜像、命令或验收结果。
+
+## 外部进程与 Compose
+
+在同一受信网络放置一个由 Compose 管理的 XEngine 实例和一个 Nebula 网关。外部实例使用 `xe-server serve --served-model-name chat`，模型目录、GPU 数量及上下文上限由运维配置。引擎端口仅在内部网络开放，网关负责客户端鉴权。此模式要求引擎在内部网络开放不带令牌的模型查询和推理接口。
+
+```sh
+export NEBULA_AUTH_TOKENS="${NEBULA_TOKEN:?set a random hex token}:viewer"
+nebula up --xengine-url http://xengine:8000 --xengine-model chat
+```
+
+两个参数必须成对出现。该模式使用独立的内存 MetaStore，与 `--data-dir` 互斥。UID 遵循 Nebula 模型命名约束，并与 `/v1/models` 返回的 ID 完全相同。禁止对同一 UID 再创建调度器部署。
+
+网关内置路由器从 MetaStore 快照选路。后台任务检查 `/ready` 和 `/v1/models` 的模型身份，确认 `owned_by=xengine` 后注册副本 0，并解析 `/metrics` 的 `xengine:` 指标。实例失去就绪状态或身份不符会撤销端点，恢复后自动重新注册。端点和指标 TTL 为 15 秒。该模式仅提供一个混合副本，支持引擎本地 APC，未自动连接分布式 KV 或 PD 分离。
+
+## 集群托管
+
+Node 启动参数使用 `--xengine-bin`（默认 `xe-server serve`）、`--xengine-docker-image`、`--xengine-model-dir` 和 `--xengine-worker-root`。Kubernetes 使用同一个服务入口。策略环境变量以 `XENGINE_*` 为主，须通过公共配置白名单。Evolith 导出的部署文件可先通过 `nebula plan -f nebula-deployment.json --json` 校验。工具调用依赖模型模板和引擎版本，必须在实际模型上验证输出。
+
+## 构建镜像
+
+执行 `scripts/build_cli_image.sh nebula:local`。脚本按 Cargo.lock 准备临时依赖目录，编译阶段禁用网络。基础镜像及 Debian 包需要可用的镜像源。若 Cargo 缓存已经完整，可设置 `CARGO_NET_OFFLINE=true`。脚本仅在本机生成镜像。

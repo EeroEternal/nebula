@@ -125,7 +125,7 @@ pub struct ModelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_chunked_prefill: Option<bool>,
 
-    /// Explicit prefill chunk size (`--max-prefill-chunk` on zstep, e.g. `4096` for
+    /// Explicit prefill chunk size (`--max-prefill-chunk` on xengine, e.g. `4096` for
     /// Evolith Issue #51 `vg64 + CHUNK=4096` mixed-workload stall gate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_prefill_chunk: Option<u32>,
@@ -166,7 +166,7 @@ pub struct ModelConfig {
     pub speculative_config: Option<SpeculativeConfig>,
 
     /// Allowlisted engine runtime environment overrides (e.g. Evolith `Sm120Policy` /
-    /// `SailPolicy` `ZSTEP_*` / `FLASHINFER_*` / `PRIMS_*` / `ASCEND_*` / `HCCL_*`).
+    /// `SailPolicy` `XENGINE_*` / `FLASHINFER_*` / `PRIMS_*` / `ASCEND_*` / `HCCL_*`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_env: Option<BTreeMap<String, String>>,
 }

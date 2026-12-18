@@ -384,7 +384,7 @@ pub fn build_router(manager: Arc<NebulaKvManager>) -> Router {
 }
 
 /// Run the Nebula KV Cache Manager HTTP server + background pin-expiry sweeper
-/// (and optional ZMQ KV-event subscriber for vLLM / SGLang / zstep).
+/// (and optional ZMQ KV-event subscriber for vLLM / SGLang / xengine).
 pub async fn serve(
     listen: SocketAddr,
     config: KvStoreConfig,

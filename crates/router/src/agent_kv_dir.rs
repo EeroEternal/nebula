@@ -1,6 +1,6 @@
 //! Agent branch KV directory: tracks active multi-turn Agent branches, detects
 //! context compaction ($\pi_{\text{old}} \not\preceq \pi_{\text{new}}$), and produces
-//! targeted `branch_acquire` / `branch_release` retention deltas for `zstep`'s
+//! targeted `branch_acquire` / `branch_release` retention deltas for `xengine`'s
 //! `POST /admin/kv/retention` endpoint.
 
 use std::collections::HashSet;
@@ -267,7 +267,7 @@ impl AgentBranchDir {
 }
 
 /// Format 64-bit external block hashes as canonical 16-char lowercase hex strings
-/// accepted by `zstep` `POST /admin/kv/retention`.
+/// accepted by `xengine` `POST /admin/kv/retention`.
 pub fn format_external_hashes_hex(hashes: &[u64]) -> Vec<String> {
     hashes.iter().map(|h| format!("{h:016x}")).collect()
 }
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_observe_agent_branch_turn_dispatches_zstep_retention_http() {
+    async fn router_observe_agent_branch_turn_dispatches_xengine_retention_http() {
         use axum::{http::HeaderMap, routing::post, Json, Router as AxumRouter};
         use std::sync::{Arc, Mutex};
 

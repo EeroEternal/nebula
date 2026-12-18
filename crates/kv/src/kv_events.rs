@@ -132,7 +132,7 @@ pub fn parse_batch(payload: &[u8]) -> Vec<KvEvent> {
 /// Extract the first valid positive `block_size` advertised by any `BlockStored`
 /// event in a msgpack batch payload (both map-form `"block_size"` and array-form
 /// index `4`). Used to auto-align router prefix hashing with engines such as
-/// zstep DeepSeek-V4.1 (`block_size = 128`).
+/// xengine DeepSeek-V4.1 (`block_size = 128`).
 pub fn parse_batch_block_size(payload: &[u8]) -> Option<usize> {
     let mut rd = payload;
     let batch = rmpv::decode::read_value(&mut rd).ok()?;
@@ -1918,8 +1918,8 @@ mod tests {
     }
 
     #[test]
-    fn zstep_kv_events_msgpack_and_hash_parity_routes_and_evicts() {
-        // Matches `zstep::zs_kv::kv_hash` + `zstep::zs_server::serve::kv_events` wire format:
+    fn xengine_kv_events_msgpack_and_hash_parity_routes_and_evicts() {
+        // Matches `xengine::xe_kv::kv_hash` + `xengine::xe_server::serve::kv_events` wire format:
         // [ts_f64, [{"type": "BlockStored", "block_hashes": [bin_8], "medium": "GPU"}]]
         let idx = PrefixIndex::new();
         let tokens: Vec<u32> = vec![
@@ -1947,12 +1947,12 @@ mod tests {
         // Exercise the exact 3-frame ZMQ wire format ([topic, seq_u64_be, payload]) via
         // `ingest_and_stamp_frames`, matching `kv_events_loop` / `kv_sink_loop`.
         let mut stored_frames = vec![
-            bytes::Bytes::from("zstep-dsv41/3"),
+            bytes::Bytes::from("xengine-dsv41/3"),
             bytes::Bytes::from(1u64.to_be_bytes().to_vec()),
             bytes::Bytes::from(stored_payload),
         ];
         let (_epoch, _gen) = idx.ingest_and_stamp_frames(&mut stored_frames);
-        assert_eq!(idx.lookup("zstep-dsv41", &full_hashes), Some(3));
+        assert_eq!(idx.lookup("xengine-dsv41", &full_hashes), Some(3));
 
         let removed_batch = Value::Array(vec![
             Value::F64(1_700_000_001.0),
@@ -1967,12 +1967,12 @@ mod tests {
         let mut removed_payload = Vec::new();
         rmpv::encode::write_value(&mut removed_payload, &removed_batch).unwrap();
         let mut removed_frames = vec![
-            bytes::Bytes::from("zstep-dsv41/3"),
+            bytes::Bytes::from("xengine-dsv41/3"),
             bytes::Bytes::from(2u64.to_be_bytes().to_vec()),
             bytes::Bytes::from(removed_payload),
         ];
         let _ = idx.ingest_and_stamp_frames(&mut removed_frames);
-        assert_eq!(idx.lookup("zstep-dsv41", &full_hashes), None);
+        assert_eq!(idx.lookup("xengine-dsv41", &full_hashes), None);
     }
 
     #[test]

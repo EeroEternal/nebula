@@ -18,7 +18,7 @@ pub fn build_engine_extra_args(
         "vllm" => build_vllm_extra_args(config),
         "sglang" => build_sglang_extra_args(config),
         "tokenspeed" => build_tokenspeed_extra_args(config),
-        "zstep" => build_zstep_extra_args(config),
+        "xengine" => build_xengine_extra_args(config),
         other => {
             return Err(format!(
                 "no CLI encoder for engine_type '{other}' (resolved from {:?})",
@@ -37,7 +37,7 @@ pub fn build_engine_extra_args_lenient(
     match engine.as_str() {
         "sglang" => build_sglang_extra_args(config),
         "tokenspeed" => build_tokenspeed_extra_args(config),
-        "zstep" => build_zstep_extra_args(config),
+        "xengine" => build_xengine_extra_args(config),
         _ => build_vllm_extra_args(config),
     }
 }
@@ -264,7 +264,7 @@ fn build_tokenspeed_extra_args(cfg: &ModelConfig) -> Option<Vec<String>> {
     }
 }
 
-fn build_zstep_extra_args(cfg: &ModelConfig) -> Option<Vec<String>> {
+fn build_xengine_extra_args(cfg: &ModelConfig) -> Option<Vec<String>> {
     let mut args = Vec::new();
 
     if let Some(tp) = cfg.tensor_parallel_size {
@@ -603,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn zstep_uses_native_serve_cli_flags_without_vllm_leakage() {
+    fn xengine_uses_native_serve_cli_flags_without_vllm_leakage() {
         let cfg = ModelConfig {
             tensor_parallel_size: Some(8),
             gpu_memory_utilization: Some(0.9),
@@ -620,7 +620,7 @@ mod tests {
             enable_prefix_caching: Some(false),
             ..Default::default()
         };
-        let args = build_engine_extra_args(Some("zstep"), &cfg)
+        let args = build_engine_extra_args(Some("xengine"), &cfg)
             .unwrap()
             .unwrap();
         assert!(args.windows(2).any(|w| w == ["--world-size", "8"]));
@@ -643,7 +643,7 @@ mod tests {
             .any(|w| w == ["--tokenizer-mode", "deepseek_v41"]));
         assert!(args.iter().any(|a| a == "--no-enable-prefix-caching"));
         assert!(!args.iter().any(|a| a == "--enable-prefix-caching"));
-        // Never leak vLLM/SGLang-specific flags to zstep.
+        // Never leak vLLM/SGLang-specific flags to xengine.
         for forbidden in [
             "--tensor-parallel-size",
             "--tp",
@@ -660,7 +660,7 @@ mod tests {
             enable_prefix_caching: Some(true),
             ..cfg.clone()
         };
-        let args_on = build_engine_extra_args(Some("zstep"), &cfg_apc_on)
+        let args_on = build_engine_extra_args(Some("xengine"), &cfg_apc_on)
             .unwrap()
             .unwrap();
         assert!(args_on.iter().any(|a| a == "--enable-prefix-caching"));
@@ -670,7 +670,7 @@ mod tests {
             enable_prefix_caching: None,
             ..cfg
         };
-        let args_default = build_engine_extra_args(Some("zstep"), &cfg_apc_default)
+        let args_default = build_engine_extra_args(Some("xengine"), &cfg_apc_default)
             .unwrap()
             .unwrap();
         assert!(!args_default.iter().any(|a| a == "--enable-prefix-caching"));
@@ -680,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn zstep_encodes_native_speculative_methods_without_vllm_json() {
+    fn xengine_encodes_native_speculative_methods_without_vllm_json() {
         for (method, expected) in [
             (SpeculativeMethod::Dspark, "dspark"),
             (SpeculativeMethod::Mtp, "mtp"),
@@ -698,7 +698,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let args = build_engine_extra_args(Some("zstep"), &cfg)
+            let args = build_engine_extra_args(Some("xengine"), &cfg)
                 .unwrap()
                 .unwrap();
             assert!(args

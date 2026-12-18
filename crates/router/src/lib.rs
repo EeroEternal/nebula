@@ -752,7 +752,7 @@ impl Router {
             .collect()
     }
 
-    /// Feed scraped `zstep` `GET /admin/step-stats` Roofline samples into the online
+    /// Feed scraped `xengine` `GET /admin/step-stats` Roofline samples into the online
     /// `RooflineNnls` predictor so `PredictedTtft` auto-calibrates per-hardware rates.
     pub fn ingest_roofline_step_samples(
         &self,
@@ -857,7 +857,7 @@ impl Router {
     }
 
     /// Observe one turn of an Agent branch and asynchronously sync `branch_release`
-    /// followed sequentially by `branch_acquire` to `zstep` `POST /admin/kv/retention`.
+    /// followed sequentially by `branch_acquire` to `xengine` `POST /admin/kv/retention`.
     #[allow(clippy::too_many_arguments)]
     pub fn observe_agent_branch_turn(
         self: &Arc<Self>,
@@ -1492,7 +1492,7 @@ impl Router {
 
     /// Effective KV block size for `model_uid`: explicit model spec override takes
     /// precedence, followed by the engine-advertised `block_size` observed via
-    /// `BlockStored` KV events (e.g. 128 for zstep DeepSeek-V4.1), falling back to
+    /// `BlockStored` KV events (e.g. 128 for xengine DeepSeek-V4.1), falling back to
     /// `DEFAULT_BLOCK_SIZE` (16).
     pub fn effective_block_size(&self, model_uid: &str) -> usize {
         if self.prefix_hasher.has_model_block_size(model_uid) {

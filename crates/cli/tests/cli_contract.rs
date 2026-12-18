@@ -358,16 +358,16 @@ async fn cli_evolith_export_bundle_plan_and_shadow_shapes_contract() {
         .unwrap()
         .as_nanos();
 
-    // 1. Valid Evolith `export-nebula` bundle (`hy4_flash` + `dfly2` + `CHUNK=4096` + `ZSTEP_*` env)
+    // 1. Valid Evolith `export-nebula` bundle (`hy4_flash` + `dfly2` + `CHUNK=4096` + `XENGINE_*` env)
     let bundle_path = std::env::temp_dir().join(format!("evolith-bundle-{ts}.json"));
     let bundle_json = serde_json::json!({
-        "profile": "sm120_6000d_hy4_flash_zstep",
+        "profile": "sm120_6000d_hy4_flash_xengine",
         "model_uid": "hy4-flash",
         "model_name": "/models/Hy4-flash",
-        "engine_type": "zstep",
+        "engine_type": "xengine",
         "hardware": "nvidia_sm120",
         "model_family": "hy4_flash",
-        "docker_image": "ghcr.io/eeroeternal/zstep:sm120",
+        "docker_image": "ghcr.io/eeroeternal/xengine:sm120",
         "replicas": 1,
         "extra_args": [
             "--world-size", "8",
@@ -378,9 +378,9 @@ async fn cli_evolith_export_bundle_plan_and_shadow_shapes_contract() {
             "--num-speculative-tokens", "5"
         ],
         "env": {
-            "ZSTEP_BACKEND": "cuda",
-            "ZSTEP_SHM_ENABLE_PXB_BFP": "1",
-            "ZSTEP_HY4_ENABLE_FUSED_IHC": "1"
+            "XENGINE_BACKEND": "cuda",
+            "XENGINE_SHM_ENABLE_PXB_BFP": "1",
+            "XENGINE_HY4_ENABLE_FUSED_IHC": "1"
         }
     });
     std::fs::write(
@@ -414,7 +414,7 @@ async fn cli_evolith_export_bundle_plan_and_shadow_shapes_contract() {
     let bad_json = serde_json::json!({
         "model_uid": "bad-model",
         "model_name": "/models/bad",
-        "engine_type": "zstep",
+        "engine_type": "xengine",
         "replicas": 1,
         "env": {
             "LD_PRELOAD": "/tmp/evil.so"
@@ -478,13 +478,13 @@ async fn cli_kv_subcommands_contract() {
         .unwrap(),
     );
 
-    // Seed two chunks for zstep-qwen-0 (32 tokens).
+    // Seed two chunks for xengine-qwen-0 (32 tokens).
     let tokens: Vec<u32> = (1..=32).collect();
     let hashes = kv::token_chunk_hashes(&tokens, 16);
     for h in &hashes {
         mgr.put_chunk(
-            "zstep-qwen",
-            "zstep-qwen-0",
+            "xengine-qwen",
+            "xengine-qwen-0",
             h,
             axum::body::Bytes::from(vec![9u8; 256]),
             Some(16),
@@ -524,7 +524,7 @@ async fn cli_kv_subcommands_contract() {
         .args([
             "kv",
             "lookup",
-            "zstep-qwen",
+            "xengine-qwen",
             "--tokens",
             &tokens_arg,
             "--kv-url",
@@ -542,7 +542,7 @@ async fn cli_kv_subcommands_contract() {
         .args([
             "kv",
             "pin",
-            "zstep-qwen-0",
+            "xengine-qwen-0",
             "--tokens",
             &tokens_arg,
             "--tier",
@@ -564,7 +564,7 @@ async fn cli_kv_subcommands_contract() {
         .args([
             "kv",
             "unpin",
-            "zstep-qwen-0",
+            "xengine-qwen-0",
             "--tokens",
             &tokens_arg,
             "--kv-url",
@@ -582,7 +582,7 @@ async fn cli_kv_subcommands_contract() {
         .args([
             "kv",
             "clear",
-            "zstep-qwen-0",
+            "xengine-qwen-0",
             "--tier",
             "L1Dram",
             "--kv-url",

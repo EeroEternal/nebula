@@ -541,9 +541,9 @@ async fn ensure_replica_running(
         let base_url = format!("http://{pod_ip}:{port}");
 
         // Probe health. Timeout is generous: SGLang's /health can take >800ms.
-        // Must check HTTP 2xx (`status().is_success()`): engines like `zstep`
+        // Must check HTTP 2xx (`status().is_success()`): engines like `xengine`
         // bind TCP immediately in `Starting` and return `503` during warmup
-        // and `Faulted` states (`docs/dev/zstep.md` §3).
+        // and `Faulted` states (`docs/dev/xengine.md` §3).
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .build()?;
@@ -696,15 +696,15 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
 
     let is_sglang = engine_type.eq_ignore_ascii_case("sglang");
     let is_tokenspeed = engine_type.eq_ignore_ascii_case("tokenspeed");
-    let is_zstep = engine_type.eq_ignore_ascii_case("zstep");
+    let is_xengine = engine_type.eq_ignore_ascii_case("xengine");
     // Honour the resolved deployment/replica/spec pinned image
     // (compat-matrix/baked-digest discipline, review #4).
     let default_image = if is_sglang {
         "lmsysorg/sglang:latest"
     } else if is_tokenspeed {
         "lightseekorg/tokenspeed:latest"
-    } else if is_zstep {
-        "ghcr.io/eeroeternal/zstep:latest"
+    } else if is_xengine {
+        "ghcr.io/eeroeternal/xengine:latest"
     } else {
         "vllm/vllm-openai:v0.23.0"
     };
@@ -739,12 +739,12 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
             "--trust-remote-code",
             "--enable-metrics"
         ])
-    } else if is_zstep {
+    } else if is_xengine {
         let extra = spec
             .and_then(|s| s.config.as_ref())
-            .and_then(|cfg| common::build_engine_extra_args_lenient(Some("zstep"), cfg))
+            .and_then(|cfg| common::build_engine_extra_args_lenient(Some("xengine"), cfg))
             .unwrap_or_default();
-        let mut zstep_args: Vec<serde_json::Value> = vec![
+        let mut xengine_args: Vec<serde_json::Value> = vec![
             json!("--model-dir"),
             json!("/models/weights"),
             json!("--host"),
@@ -753,17 +753,17 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
             json!("43537"),
         ];
         if !extra.iter().any(|a| a == "--served-model-name") {
-            zstep_args.push(json!("--served-model-name"));
-            zstep_args.push(json!(model_uid));
+            xengine_args.push(json!("--served-model-name"));
+            xengine_args.push(json!(model_uid));
         }
         if !extra.iter().any(|a| a == "--world-size") {
-            zstep_args.push(json!("--world-size"));
-            zstep_args.push(json!("1"));
+            xengine_args.push(json!("--world-size"));
+            xengine_args.push(json!("1"));
         }
         for flag in extra {
-            zstep_args.push(json!(flag));
+            xengine_args.push(json!(flag));
         }
-        serde_json::Value::Array(zstep_args)
+        serde_json::Value::Array(xengine_args)
     } else {
         json!([
             "--model",
@@ -783,7 +783,7 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
     // PYTHONHASHSEED is unset) and the algo pinned to sha256_cbor (default
     // "sha256" is pickle-based, not reproducible outside Python).
     let mut kv_hash_seed: Option<String> = None;
-    if is_zstep {
+    if is_xengine {
         if let Ok(endpoint) = std::env::var("NEBULA_KV_EVENTS_ENDPOINT") {
             let endpoint = endpoint.trim();
             if !endpoint.is_empty() {
@@ -821,7 +821,7 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
     }
 
     // Shared KV injection via Nebula's native Rust KV Cache Manager (`crates/kv`)
-    // — identical to the node plane (one source of truth across vllm/sglang/zstep).
+    // — identical to the node plane (one source of truth across vllm/sglang/xengine).
     let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
     if let Some(kv) = kv_sharing {
         if let Some(arr) = args.as_array_mut() {
@@ -850,7 +850,7 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
             { "mountPath": "/dev/shm", "name": "dshm" }
         ]
     });
-    if is_zstep {
+    if is_xengine {
         if let Some(envs) = container["env"].as_array_mut() {
             envs.push(json!({ "name": "HF_HOME", "value": "/models/weights/.cache/huggingface" }));
             envs.push(json!({
@@ -862,7 +862,7 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
     if let Some(seed) = kv_hash_seed.as_deref() {
         if let Some(envs) = container["env"].as_array_mut() {
             envs.push(json!({ "name": "PYTHONHASHSEED", "value": seed }));
-            if is_zstep {
+            if is_xengine {
                 envs.push(json!({ "name": "NEBULA_KV_HASH_SEED", "value": seed }));
             }
         }
@@ -875,8 +875,8 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
             .and_then(|s| s.config.as_ref())
             .and_then(|c| c.extra_env.as_ref())
         {
-            let eng = if is_zstep {
-                "zstep"
+            let eng = if is_xengine {
+                "xengine"
             } else if is_sglang {
                 "sglang"
             } else if is_tokenspeed {
@@ -885,7 +885,7 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
                 "vllm"
             };
             for (k, v) in extra_env {
-                if common::is_allowed_engine_env_key(eng, k)
+                if common::is_allowed_engine_env_entry(eng, extra_env, k)
                     && !v.contains('\n')
                     && !v.contains('\r')
                     && !v.contains('\0')
@@ -901,8 +901,8 @@ fn build_engine_pod_manifest(p: &EnginePodSpec<'_>) -> serde_json::Value {
         container["command"] = json!(["python3"]);
     } else if is_tokenspeed {
         container["command"] = json!(["tokenspeed", "serve"]);
-    } else if is_zstep {
-        container["command"] = json!(["zs-server", "serve"]);
+    } else if is_xengine {
+        container["command"] = json!(["xe-server", "serve"]);
     }
 
     json!({
@@ -1252,13 +1252,13 @@ mod tests {
     }
 
     #[test]
-    fn zstep_pod_manifest_uses_zs_server_serve_and_flashinfer_cache() {
+    fn xengine_pod_manifest_uses_xe_server_serve_and_flashinfer_cache() {
         let spec = ModelSpec {
             model_uid: "dsv41-flash".into(),
             model_name: "DeepSeek-V4.1-Flash".into(),
             model_source: common::ModelSource::Local,
             model_path: Some("/models/DeepSeek-V4.1-Flash".into()),
-            engine_type: Some("zstep".into()),
+            engine_type: Some("xengine".into()),
             docker_image: None,
             config: Some(common::ModelConfig {
                 max_num_seqs: Some(64),
@@ -1276,7 +1276,7 @@ mod tests {
             model_uid: "dsv41-flash",
             replica_id: 0,
             gpu_index: 2,
-            engine_type: "zstep",
+            engine_type: "xengine",
             spec: Some(&spec),
             resolved_image: None,
             role: ReplicaRole::Mixed,
@@ -1284,8 +1284,8 @@ mod tests {
             config_hash: "abc123".into(),
         });
         let container = &manifest["spec"]["containers"][0];
-        assert_eq!(container["image"], "ghcr.io/eeroeternal/zstep:latest");
-        assert_eq!(container["command"], json!(["zs-server", "serve"]));
+        assert_eq!(container["image"], "ghcr.io/eeroeternal/xengine:latest");
+        assert_eq!(container["command"], json!(["xe-server", "serve"]));
         let args: Vec<&str> = container["args"]
             .as_array()
             .unwrap()

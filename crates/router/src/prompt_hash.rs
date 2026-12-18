@@ -230,7 +230,7 @@ fn py_str_method(
 /// Built-in fallback template for `--tokenizer-mode deepseek_v41` when a repackaged
 /// model directory omits `chat_template` in `tokenizer_config.json`.
 ///
-/// Matches the canonical `DeepSeek-V4.1/encoding/encoding.py` and `zstep` `zs-tokenizer`
+/// Matches the canonical `DeepSeek-V4.1/encoding/encoding.py` and `xengine` `xe-tokenizer`
 /// wire format (`<｜System｜>`, `<｜User｜>`, `<｜Assistant｜></think>...<｜end▁of▁sentence｜>`),
 /// ensuring byte-for-byte prefix hash parity across single-turn and multi-turn Agent traces.
 const DEEPSEEK_V41_FALLBACK_TEMPLATE: &str = r#"{{- bos_token if bos_token is defined else '<｜begin▁of▁sentence｜>' -}}
@@ -264,6 +264,31 @@ fn chat_env_owned(tpl: String) -> Result<minijinja::Environment<'static>, miniji
     let mut env = minijinja::Environment::new();
     env.add_filter("tojson", |v: minijinja::Value| py_json_dumps(&v));
     env.set_unknown_method_callback(|_, value, method, args| {
+        if value.kind() == minijinja::value::ValueKind::Map {
+            match (method, args) {
+                ("get", [key] | [key, _]) => {
+                    let item = value.get_item(key)?;
+                    return Ok(if item.is_undefined() {
+                        args.get(1)
+                            .cloned()
+                            .unwrap_or_else(|| minijinja::Value::from(()))
+                    } else {
+                        item
+                    });
+                }
+                ("items", []) => {
+                    let items = value
+                        .try_iter()?
+                        .map(|key| {
+                            let item = value.get_item(&key)?;
+                            Ok((key, item))
+                        })
+                        .collect::<Result<Vec<_>, minijinja::Error>>()?;
+                    return Ok(minijinja::Value::from_serialize(items));
+                }
+                _ => {}
+            }
+        }
         py_str_method(value, method, args).unwrap_or_else(|| {
             Err(minijinja::Error::new(
                 minijinja::ErrorKind::UnknownMethod,
@@ -278,6 +303,17 @@ fn chat_env_owned(tpl: String) -> Result<minijinja::Environment<'static>, miniji
 #[cfg(test)]
 fn chat_env(tpl: &str) -> Result<minijinja::Environment<'static>, minijinja::Error> {
     chat_env_owned(tpl.to_string())
+}
+
+fn compact_tool_json(value: minijinja::Value) -> Result<String, minijinja::Error> {
+    let mut json = serde_json::to_value(value).map_err(|_| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "invalid tool schema",
+        )
+    })?;
+    json.sort_all_objects();
+    Ok(json.to_string())
 }
 
 fn extract_special_token(cfg: &serde_json::Value, key: &str) -> Option<String> {
@@ -340,6 +376,11 @@ fn build_chat_render_context(
     {
         for (k, v) in kwargs {
             ctx_map.insert(k.clone(), v.clone());
+        }
+    }
+    for key in ["enable_thinking", "thinking", "thinking_mode"] {
+        if let Some(v) = body.get(key) {
+            ctx_map.entry(key).or_insert_with(|| v.clone());
         }
     }
     if !ctx_map.contains_key("reasoning_effort") {
@@ -673,6 +714,12 @@ impl PromptHasher {
             }
         }
 
+        if tpl_str.is_none() && mode.as_deref() == Some("deepseek_v41") {
+            tpl_str = self
+                .candidate_paths(model_uid, model_name, "chat_template.jinja")
+                .iter()
+                .find_map(|path| std::fs::read_to_string(path).ok());
+        }
         if tpl_str.is_none() {
             tpl_str = match mode.as_deref() {
                 Some("deepseek_v41") => Some(DEEPSEEK_V41_FALLBACK_TEMPLATE.to_string()),
@@ -681,8 +728,13 @@ impl PromptHasher {
             };
         }
 
-        let loaded = tpl_str
+        let mut loaded = tpl_str
             .and_then(|tpl| build_cached_template(tpl, bos_token, eos_token, pad_token, unk_token));
+        if mode.as_deref() == Some("deepseek_v41") {
+            if let Some(cached) = loaded.as_mut().and_then(Arc::get_mut) {
+                cached.env.add_filter("tojson", compact_tool_json);
+            }
+        }
         self.templates.insert(cache_key, loaded.clone());
         loaded
     }
@@ -735,6 +787,33 @@ impl PromptHasher {
     ) -> Option<Vec<u32>> {
         let tk = self.tokenizer_for(model_uid, model_name)?;
         let cached = self.chat_template_for(model_uid, model_name)?;
+        let mut normalized;
+        let body = if self
+            .model_tokenizer_modes
+            .get(model_uid)
+            .is_some_and(|m| m.value() == "deepseek_v41")
+            && body
+                .get("messages")?
+                .as_array()?
+                .iter()
+                .any(|m| m.get("tool_calls").is_some())
+        {
+            normalized = body.clone();
+            for message in normalized.get_mut("messages")?.as_array_mut()? {
+                if let Some(calls) = message.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+                    for call in calls {
+                        if let Some(args) = call.pointer_mut("/function/arguments") {
+                            if let Some(text) = args.as_str() {
+                                *args = serde_json::from_str(text).ok()?;
+                            }
+                        }
+                    }
+                }
+            }
+            &normalized
+        } else {
+            body
+        };
         let ctx = build_chat_render_context(&cached, body)?;
         let rendered = cached.env.get_template("chat").ok()?.render(ctx).ok()?;
         // apply_chat_template tokenizes the rendered string with
@@ -790,6 +869,18 @@ impl PromptHasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictionary_methods_and_compact_tool_schema() {
+        let mut env=chat_env(r#"{% for k,v in x.items() %}{{ k }}{{ v }}{% endfor %}{{x.get("fallback","ok")}}{% if x.get("z") is none %}none{% endif %}{{x|tojson}}"#).expect("valid template");
+        env.add_filter("tojson", compact_tool_json);
+        let rendered = env
+            .get_template("chat")
+            .expect("chat template")
+            .render(serde_json::json!({"x":{"b":2,"a":1}}))
+            .expect("render dictionary");
+        assert_eq!(rendered, r#"b2a1oknone{"a":1,"b":2}"#);
+    }
 
     const QWENISH: &str = r#"{%- if messages[0]['role'] == 'system' %}
 {{- '<|im_start|>system\n' + messages[0]['content'] + '<|im_end|>\n' }}
@@ -919,7 +1010,7 @@ mod tests {
         .expect("compile deepseek_v41 template");
 
         // Default chat mode (`thinking` omitted) matches `DeepSeek-V4.1/encoding/encoding.py`
-        // and `zstep` `zs-tokenizer`: `<｜System｜>` + multi-turn `<｜Assistant｜></think>...<｜end▁of▁sentence｜>`.
+        // and `xengine` `xe-tokenizer`: `<｜System｜>` + multi-turn `<｜Assistant｜></think>...<｜end▁of▁sentence｜>`.
         let body_multi = serde_json::json!({
             "messages": [
                 {"role": "system", "content": "SYS"},

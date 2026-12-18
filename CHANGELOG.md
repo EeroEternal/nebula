@@ -6,6 +6,12 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- Breaking change for engine operators. Replace `zstep` with `xengine` in new deployments, use `--xengine-*` node options, `XENGINE_*` worker settings and `xe-server serve`. Existing deployments are not migrated automatically.
+
+### Added
+- `nebula up --xengine-url http://xengine:8000 --xengine-model MODEL` routes to an externally managed XEngine while its readiness and model identity checks pass.
+
 ## [2.2.0] - 2026-12-12
 
 ### Added
