@@ -18,6 +18,7 @@ use common::GpuStatus;
 pub struct EngineMetricSnapshot {
     pub model_uid: String,
     pub replica_id: u32,
+    pub gpu_indices: Vec<u32>,
     pub pending_requests: u64,
     pub kv_cache_usage: Option<f64>,
     pub prefix_cache_hit_rate: Option<f64>,
@@ -199,8 +200,7 @@ async fn get_docker_status() -> Json<NodeDockerStatus> {
 
 // -- Prometheus /metrics handler --
 
-async fn get_metrics(State(metrics): State<SharedNodeMetrics>) -> impl IntoResponse {
-    let snap = metrics.lock().await.clone();
+fn render_metrics(snap: &NodeMetricsSnapshot) -> String {
     let mut out = String::with_capacity(1024);
 
     // GPU metrics
@@ -259,6 +259,23 @@ async fn get_metrics(State(metrics): State<SharedNodeMetrics>) -> impl IntoRespo
                 "nebula_node_gpu_memory_total_mb{{gpu_index=\"{}\"}} {}",
                 gpu.index, gpu.memory_total_mb
             );
+        }
+    }
+
+    if snap.engines.iter().any(|eng| !eng.gpu_indices.is_empty()) {
+        let _ = writeln!(
+            out,
+            "# HELP nebula_node_gpu_engine_info GPU-to-engine assignment (1=assigned)."
+        );
+        let _ = writeln!(out, "# TYPE nebula_node_gpu_engine_info gauge");
+        for eng in &snap.engines {
+            for idx in &eng.gpu_indices {
+                let _ = writeln!(
+                    out,
+                    "nebula_node_gpu_engine_info{{gpu_index=\"{}\",model_uid=\"{}\",replica_id=\"{}\"}} 1",
+                    idx, eng.model_uid, eng.replica_id
+                );
+            }
         }
     }
 
@@ -353,12 +370,17 @@ async fn get_metrics(State(metrics): State<SharedNodeMetrics>) -> impl IntoRespo
         }
     }
 
+    out
+}
+
+async fn get_metrics(State(metrics): State<SharedNodeMetrics>) -> impl IntoResponse {
+    let snap = metrics.lock().await.clone();
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
-        out,
+        render_metrics(&snap),
     )
 }
 
@@ -370,4 +392,41 @@ pub fn node_api_router(metrics: SharedNodeMetrics) -> Router {
         .route("/api/docker", get(get_docker_status))
         .route("/metrics", get(get_metrics))
         .with_state(metrics)
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::*;
+
+    #[test]
+    fn renders_gpu_usage_and_engine_assignment() {
+        let snap = NodeMetricsSnapshot {
+            gpus: vec![GpuStatus {
+                index: 1,
+                memory_total_mb: 24576,
+                memory_used_mb: 12000,
+                temperature_c: Some(60),
+                utilization_gpu: Some(80),
+                name: None,
+                driver_version: None,
+                cuda_version: None,
+            }],
+            engines: vec![EngineMetricSnapshot {
+                model_uid: "qwen".into(),
+                replica_id: 0,
+                gpu_indices: vec![1],
+                pending_requests: 2,
+                kv_cache_usage: None,
+                prefix_cache_hit_rate: None,
+                container_running: None,
+                probe_failures: 0,
+            }],
+            scrapes: vec![],
+        };
+        let out = render_metrics(&snap);
+        assert!(out.contains("nebula_node_gpu_utilization{gpu_index=\"1\"} 80"));
+        assert!(out.contains(
+            "nebula_node_gpu_engine_info{gpu_index=\"1\",model_uid=\"qwen\",replica_id=\"0\"} 1"
+        ));
+    }
 }

@@ -247,6 +247,7 @@ mod tests {
                 last_heartbeat_ms: 0,
                 status_detail: None,
                 base_url: None,
+                gpu_indices: None,
             },
             ReplicaView {
                 model_uid: "m".into(),
@@ -256,6 +257,7 @@ mod tests {
                 last_heartbeat_ms: 0,
                 status_detail: None,
                 base_url: None,
+                gpu_indices: None,
             },
         ];
         assert_eq!(count_ready_replicas(&replicas), 1);
