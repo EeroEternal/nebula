@@ -207,7 +207,7 @@ pub fn evaluate_slo_from_router_metrics_with_pools(
 }
 
 /// Load `PdPoolTelemetry` (`is_pd_split`, `prefill_pending_max`, `decode_avg_kv_usage`)
-/// from etcd `/deployments/`, `/endpoints/`, and `/stats/` for a model.
+/// from MetaStore `/deployments/`, `/endpoints/`, and `/stats/` for a model.
 pub async fn load_pd_pool_telemetry(
     store: &dyn meta::MetaStore,
     model_uid: &str,

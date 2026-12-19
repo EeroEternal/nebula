@@ -136,7 +136,6 @@ async fn cli_agent_contract_exit_codes_json_and_context() {
     let out_cap = Command::new(nebula_bin())
         .env("NEBULA_CONTEXT_FILE", &ctx_path)
         .env_remove("NEBULA_META_ENDPOINT")
-        .env_remove("ETCD_ENDPOINT")
         .args(["capacity", "--json"])
         .output()
         .unwrap();

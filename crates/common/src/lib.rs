@@ -129,7 +129,7 @@ pub mod telemetry;
 pub mod upstream;
 #[cfg(feature = "xlite")]
 pub mod upstream_xlite;
-pub use args::{parse_etcd_endpoints, CommonArgs};
+pub use args::{parse_meta_endpoints, CommonArgs};
 pub use dual_write::DualWriteEmitter;
 pub use http::{
     audit_http_client, build_http_client, control_plane_http_client, first_byte_timeout,

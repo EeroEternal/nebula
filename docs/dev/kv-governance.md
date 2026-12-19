@@ -64,7 +64,7 @@
 | **非前缀复用（CacheBlend）** | ✅ 已在开源 Nebula KV 上游提供（限 Dense 模型） | 有限（以 Prefix / 块级 KV 传输为主） | ✅ 原生强化并提供策略配置 | ⏳ **仅在 L2 `engine_args` 暴露可选开关 + 兼容矩阵拦截非 Dense 模型** |
 | **企业治理（多租户/安全隔离/配额）** | ❌ 需自建 | ❌ 需自建（偏底层存储基础设施） | ✅ 商业版核心卖点 | ✅ **Nebula 原生强项（租户配额/公平队列/审计），Batch 6 补齐租户 `cache_salt` 隔离** |
 | **成本归因与 ROI 可观测** | ❌ 仅暴露底层 Prometheus counter | ❌ 仅暴露传输与命中指标 | ✅ 商业仪表盘（展示命中率与成本收益） | ✅ **已有 BFF 计费与 `PrefixIndex` 块统计，Batch 6 联动输出 `Saved Prefill Tokens` 与节省金额** |
-| **底座依赖与运维体验** | 手工配置环境变量与启动脚本 | 配置与脚本为主 | **强绑 K8s（Helm + Operator）**，商业闭源许可 | **etcd 单一权威，单二进制裸机（`nebula-node`）与 K8s 双执行面统一托管** |
+| **底座依赖与运维体验** | 手工配置环境变量与启动脚本 | 配置与脚本为主 | **强绑 K8s（Helm + Operator）**，商业闭源许可 | **MetaStore 单一权威，单二进制裸机（`nebula-node`）与 K8s 双执行面统一托管** |
 
 ### 2.3 对 Nebula 的核心洞察：借开源之“力”，铸治理之“魂”
 
@@ -259,4 +259,4 @@ Tensormesh 依赖 K8s Operator + DaemonSet 托管 Cache Engine，而 Nebula 的�
 | **1. Non-Prefix Caching（CacheBlend 非前缀 RAG 复用）** | 需要在 Attention 层重算跨块边界 ~10%–15% 的高偏差 KV；**目前主要仅支持部分 Dense 模型，对主流 MoE（DeepSeek / Qwen3-MoE）、MLA、Hybrid（Gated DeltaNet）支持极有限** | **不在 Router 内部做非前缀分块**。仅在 [`engine_args.rs`](../../crates/nebula-common/src/engine_args.rs) 中提供可选透传开关（映射 `NEBULA_KV_*=True`），并在 [`compat.rs`](../../crates/nebula-common/src/compat.rs#L221) 兼容矩阵中**强制拦截非 Dense 模型开启 CacheBlend**，防止静默精度劣化或引擎崩溃 |
 | **2. 跨节点 P2P 直拉 KV（Peer-to-Peer）** | 远端拉取性能严格受限于网络带宽。我们在 8×5090 真机实测（[`../arch/pool.md`](../arch/pool.md)）已证明：普通 TCP（~0.2 GB/s）拉取冷/短 KV 甚至慢于本地 GPU 直接重算 | **不盲目开启全网随机 P2P**。坚持 Nebula 已落地的三级局部性阶梯：**① 短请求旁路（`< 256 tokens` 原地算）→ ② 多 Owner 本地 HBM/L1 命中优先 → ③ 长暖前缀走共享池拉取** |
 | **3. 自研分布式 KV 存储引擎 / L2 落盘加密算法** | 属于 Stage S3 存储底座职责，开源 Nebula KV、Mooncake Store、Valkey/Redis 及底层文件系统（LUKS/KMS）已高度成熟 | **绝不自研存储引擎，绝不让 KV 字节流穿过 Nebula 进程**。Nebula 通过 `KvSharingSpec.remote_url` 保持后端中立（支持 `lm://`、`redis://`、`mooncakestore://`），专注控制面治理 |
-| **4. 强绑 Kubernetes CRD / Helm Operator** | 商业方案（如 Tensormesh）绑定 K8s Operator 会把中小规模私有化与裸金属 GPU 集群拒之门外 | **坚持 etcd 单一权威 + 单二进制起栈**，在裸机与 K8s 上提供对等的企业级 KV Cache 管理体验 |
+| **4. 强绑 Kubernetes CRD / Helm Operator** | 商业方案（如 Tensormesh）绑定 K8s Operator 会把中小规模私有化与裸金属 GPU 集群拒之门外 | **坚持 MetaStore 单一权威 + 单二进制起栈**，在裸机与 K8s 上提供对等的企业级 KV Cache 管理体验 |

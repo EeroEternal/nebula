@@ -74,7 +74,7 @@
 | 网关观测 / 推理 / 审计 | 从观测系统汇总数据展示 |
 
 ```
-浏览器 → BFF → 配置库（etcd）→ 调度器 / 节点 真正起停模型
+浏览器 → BFF → 配置库（MetaStore）→ 调度器 / 节点 真正起停模型
             → 数据库（用户与设置）
             → 观测系统（图表与审计）
 ```
@@ -177,7 +177,7 @@ Prometheus 告警规则样例：`deploy/observe/prometheus-alerts.yml`。
 
 | 部分 | 做什么 | 建议份数 |
 |------|--------|----------|
-| etcd | 存所有配置和状态 | 3 台（少一台仍能工作） |
+| MetaStore | 存所有配置和状态 | 3 台（少一台仍能工作） |
 | gateway / bff / router | 对外 API 与控制台 | 各 2 台 + 前面负载均衡 |
 | scheduler | 决定模型放在哪台机器 | 2 台（同时只有 1 台「主」在写） |
 | postgres | 控制台用户数据 | 1 台（更高可用可后续加） |
@@ -189,8 +189,8 @@ docker compose -f docker-compose.ha.yml up -d --build
 docker compose -f docker-compose.ha.yml ps
 ```
 
-etcd 可写成多台：`http://etcd1:2379,http://etcd2:2379,http://etcd3:2379`。健康检查：三个 `/healthz`（或控制台 `/api/healthz`）应正常；调度器只有当前「主」返回 200。
+MetaStore 可写成多台：`http://MetaStore1:2380,http://MetaStore2:2380,http://MetaStore3:2380`。健康检查：三个 `/healthz`（或控制台 `/api/healthz`）应正常；调度器只有当前「主」返回 200。
 
-建议演练：停一台网关/控制台/路由器（负载均衡地址仍可用）；停一台 etcd（配置读写仍可用）；停当前主调度器（约十几秒选出新主，旧主恢复后不应再擅自写）；停某 GPU 上的 node（只影响该机副本，多副本或允许重调度时可恢复）。
+建议演练：停一台网关/控制台/路由器（负载均衡地址仍可用）；停一台 MetaStore（配置读写仍可用）；停当前主调度器（约十几秒选出新主，旧主恢复后不应再擅自写）；停某 GPU 上的 node（只影响该机副本，多副本或允许重调度时可恢复）。
 
-生产要把单节点 etcd 切成三节点时，按 [`etcd-ha.md`](./etcd-ha.md)（多 `ETCD_ENDPOINT`、快照迁移、杀 1/3 演练）。详细验收见 [`../dev/ha/report.md`](../dev/ha/report.md)。
+生产要把单节点 MetaStore 切成三节点时，按 [`meta-ha.md`](./meta-ha.md)（多 `NEBULA_META_ENDPOINT`、快照迁移、杀 1/3 演练）。详细验收见 [`../dev/ha/report.md`](../dev/ha/report.md)。

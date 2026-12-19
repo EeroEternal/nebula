@@ -10,13 +10,13 @@
 # kubectl exec (same method as docs/dev/hw/vllm-serving-perf.md). Runs must be
 # interleaved to cancel warm-up/ordering drift.
 #
-# Run on the control node (has kubectl + etcd + nebula binaries). Assumes the
-# etcd container + router + k8s-controller + engine Pod are already up; this
+# Run on the control node (has kubectl + metad + nebula binaries). Assumes the
+# MetaStore + router + k8s-controller + engine Pod are already up; this
 # script starts only the two gateway instances it needs.
 #
 # Env overrides (defaults match the xinference control node):
 #   BIN_DIR=~/nebula-src/target/release  LOG_DIR=~/nebula-stack-logs
-#   ETCD_CONTAINER=nebula-etcd  ETCD_ENDPOINT=http://127.0.0.1:12379
+#   NEBULA_META_ENDPOINT=nebula://127.0.0.1:2380
 #   NAMESPACE=powerllm  MODEL_UID=qwen2.5-7b-nebula  ENGINE_POD=nebula-<MODEL_UID>
 #   ENGINE_PORT=43537   ROUTER_PORT=18081
 #   REMOTE_PORT=8081    EMBED_PORT=8082
@@ -29,8 +29,7 @@ set -euo pipefail
 
 BIN_DIR="${BIN_DIR:-$HOME/nebula-src/target/release}"
 LOG_DIR="${LOG_DIR:-$HOME/nebula-stack-logs}"
-ETCD_CONTAINER="${ETCD_CONTAINER:-nebula-etcd}"
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:12379}"
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 NAMESPACE="${NAMESPACE:-powerllm}"
 MODEL_UID="${MODEL_UID:-qwen2.5-7b-nebula}"
 ENGINE_POD="${ENGINE_POD:-nebula-${MODEL_UID}}"
@@ -72,7 +71,7 @@ start_gateways() {
     NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=remote nohup "$BIN_DIR/gateway" \
       --listen-addr "0.0.0.0:$REMOTE_PORT" \
       --router-url "http://127.0.0.1:$ROUTER_PORT" \
-      --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/gw-remote.log" 2>&1 &
+      --meta-endpoint "$NEBULA_META_ENDPOINT" >"$LOG_DIR/gw-remote.log" 2>&1 &
   fi
   if gateway_up "$EMBED_PORT"; then
     log "embedded gateway :$EMBED_PORT already up"
@@ -80,7 +79,7 @@ start_gateways() {
     log "starting embedded gateway :$EMBED_PORT (mode=embedded)"
     NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=embedded nohup "$BIN_DIR/gateway" \
       --listen-addr "0.0.0.0:$EMBED_PORT" \
-      --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/gw-embedded.log" 2>&1 &
+      --meta-endpoint "$NEBULA_META_ENDPOINT" >"$LOG_DIR/gw-embedded.log" 2>&1 &
   fi
   sleep 2
 }
@@ -121,7 +120,6 @@ bench() {
 }
 
 main() {
-  docker start "$ETCD_CONTAINER" >/dev/null 2>&1 || true
   wait_engine
   start_gateways
   wait_http "$REMOTE_URL/healthz" "remote gateway"

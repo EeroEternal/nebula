@@ -50,7 +50,7 @@ struct ModelPrefetchRequest {
 // ---------------------------------------------------------------------------
 
 /// Background loop that periodically scans the local model directory and
-/// reports cache entries + disk status to etcd (node-ephemeral lease).
+/// reports cache entries + disk status to MetaStore (node-ephemeral lease).
 pub async fn model_cache_scan_loop(
     store: MetaStoreHandle,
     node_id: String,
@@ -66,7 +66,7 @@ pub async fn model_cache_scan_loop(
     }
 }
 
-/// Scan the model directory for cached models and report to etcd.
+/// Scan the model directory for cached models and report to MetaStore.
 async fn scan_and_report(
     store: &MetaStoreHandle,
     node_id: &str,
@@ -351,7 +351,7 @@ async fn scan_hf_cache(
         let (size, count) = dir_size_and_count(&model_path);
         let complete =
             model_path.join("snapshots").is_dir() && has_config_json_recursive(&model_path);
-        let key = cache_etcd_key(node_id, &model_name);
+        let key = cache_meta_key(node_id, &model_name);
         write_cache_entry(
             store,
             &key,
@@ -411,7 +411,7 @@ async fn scan_modelscope_cache(
             let model_path = model_entry.path();
             let (size, count) = dir_size_and_count(&model_path);
             let complete = has_config_json_recursive(&model_path);
-            let key = cache_etcd_key(node_id, &model_name);
+            let key = cache_meta_key(node_id, &model_name);
             write_cache_entry(
                 store,
                 &key,
@@ -470,7 +470,7 @@ async fn scan_direct_paths(
         let model_name = dir_name;
         let (size, count) = dir_size_and_count(&path);
         let complete = has_config_json_recursive(&path);
-        let key = cache_etcd_key(node_id, &model_name);
+        let key = cache_meta_key(node_id, &model_name);
         write_cache_entry(
             store,
             &key,
@@ -492,16 +492,16 @@ async fn scan_direct_paths(
 }
 
 // ---------------------------------------------------------------------------
-// etcd key helpers
+// MetaStore key helpers
 // ---------------------------------------------------------------------------
 
-/// Build the etcd key for a model cache entry.
-fn cache_etcd_key(node_id: &str, model_name: &str) -> String {
+/// Build the MetaStore key for a model cache entry.
+fn cache_meta_key(node_id: &str, model_name: &str) -> String {
     let sanitized = model_name.replace('/', "--");
     format!("/model_cache/{}/{}", node_id, sanitized)
 }
 
-/// Write a ModelCacheEntry to etcd (node-ephemeral lease).
+/// Write a ModelCacheEntry to MetaStore (node-ephemeral lease).
 #[allow(clippy::too_many_arguments)]
 async fn write_cache_entry(
     store: &MetaStoreHandle,
@@ -536,7 +536,7 @@ async fn write_cache_entry(
     }
 }
 
-/// Clean stale cache entries from etcd that no longer exist on disk.
+/// Clean stale cache entries from MetaStore that no longer exist on disk.
 async fn clean_stale_entries(store: &MetaStoreHandle, node_id: &str, found_keys: &HashSet<String>) {
     let prefix = format!("/model_cache/{}/", node_id);
     let existing = match store.list_prefix(&prefix).await {
@@ -625,7 +625,7 @@ fn has_safetensors(path: &Path) -> bool {
 // Disk status reporting
 // ---------------------------------------------------------------------------
 
-/// Report disk status to etcd and emit alerts if thresholds are exceeded.
+/// Report disk status to MetaStore and emit alerts if thresholds are exceeded.
 #[allow(clippy::too_many_arguments)]
 async fn report_disk_status(
     store: &MetaStoreHandle,
@@ -703,7 +703,7 @@ async fn report_disk_status(
     }
 }
 
-/// Emit a disk alert to etcd (node-ephemeral lease).
+/// Emit a disk alert to MetaStore (node-ephemeral lease).
 #[allow(clippy::too_many_arguments)]
 async fn emit_disk_alert(
     store: &MetaStoreHandle,
@@ -1333,7 +1333,7 @@ async fn download_modelscope_model(
 // Progress and disk space helpers
 // ---------------------------------------------------------------------------
 
-/// Write download progress to etcd with TTL.
+/// Write download progress to MetaStore with TTL.
 #[allow(clippy::too_many_arguments)]
 async fn write_download_progress(
     store: &MetaStoreHandle,

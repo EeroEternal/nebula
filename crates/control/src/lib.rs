@@ -20,7 +20,7 @@ pub use deploy::{
 pub use error::ServiceError;
 pub use governance::{filter_canaries_by_model, get_canary, get_slo, list_canaries, list_slos};
 pub use health::{
-    cluster_counts, etcd_health, ClusterCounts, ComponentHealth, ComponentStatus, HealthSummary,
+    cluster_counts, meta_health, ClusterCounts, ComponentHealth, ComponentStatus, HealthSummary,
 };
 pub use idempotency::{get_idempotency, hash_body, put_idempotency, IdempotencyRecord};
 pub use inventory::{

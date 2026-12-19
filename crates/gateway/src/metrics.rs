@@ -138,7 +138,7 @@ pub struct Metrics {
     pub hint_rejected_total: AtomicU64,
     pub hint_untrusted_total: AtomicU64,
     /// Tenant quota lookups that failed and fell back to "serve without quota".
-    /// Non-zero means the hot-path etcd read is degraded — treat it as an alarm.
+    /// Non-zero means the hot-path MetaStore read is degraded — treat it as an alarm.
     pub tenant_lookup_failed_total: AtomicU64,
     /// Client disconnect / explicit abort — not counted as 5xx error budget.
     pub requests_aborted_total: AtomicU64,

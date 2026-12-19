@@ -133,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
     );
     tracing::info!(node_id=%args.node_id, "nebula-node starting...");
 
-    let store = MetaStoreHandle::connect(&args.common.etcd_endpoints()).await?;
+    let store = MetaStoreHandle::connect(&args.common.meta_endpoints()).await?;
 
     // C3: one shared lease for node-ephemeral keys (status/endpoints/stats/cache/…).
     let lease_ttl_secs = ((args.heartbeat_ttl_ms as f64 / 1000.0).ceil() as i64).max(10);
@@ -142,13 +142,13 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(
                 lease_id = id,
                 ttl_secs = lease_ttl_secs,
-                "granted etcd lease for node-ephemeral keys"
+                "granted MetaStore lease for node-ephemeral keys"
             );
             store.spawn_lease_keepalive(id, lease_ttl_secs);
             Some(id)
         }
         Err(e) => {
-            tracing::warn!(error=%e, "failed to grant etcd lease; falling back to per-put TTL");
+            tracing::warn!(error=%e, "failed to grant MetaStore lease; falling back to per-put TTL");
             None
         }
     };
@@ -199,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
         lease_id,
     ));
 
-    // Start model cache scanner: periodically scans model_dir and reports to etcd
+    // Start model cache scanner: periodically scans model_dir and reports to MetaStore
     tokio::spawn(model_cache_manager::model_cache_scan_loop(
         store.clone(),
         args.node_id.clone(),

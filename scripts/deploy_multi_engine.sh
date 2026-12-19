@@ -16,7 +16,7 @@ if [ -f "$ENV_FILE" ]; then
   set +a
 fi
 
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 NODE_ID="${NODE_ID:-$(hostname -s)}"
 VLLM_IMAGE="${VLLM_IMAGE:-vllm/vllm-openai:v0.25.0}"
 SGLANG_IMAGE="${SGLANG_IMAGE:-lmsysorg/sglang:latest}"
@@ -47,10 +47,7 @@ SEED_SGLANG="${SEED_SGLANG:-1}"
 # Optional: remove legacy DeepSeek deployment keys before seeding
 CLEANUP_UIDS="${CLEANUP_UIDS:-deepseek_v4_flash_0731}"
 
-ETCDCTL="${ETCDCTL:-etcdctl}"
-if ! command -v "$ETCDCTL" >/dev/null 2>&1 && [ -x "$HOME/bin/etcdctl" ]; then
-  ETCDCTL="$HOME/bin/etcdctl"
-fi
+META_CTL="${META_CTL:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
 
 echo "=== Multi-engine deploy on node $NODE_ID ==="
 echo "vLLM:   $VLLM_UID GPUs=$VLLM_GPUS TP=$VLLM_TP"
@@ -60,16 +57,16 @@ echo "Node must be started with BOTH engine images, e.g.:"
 echo "  node --node-id $NODE_ID \\"
 echo "    --vllm-docker-image $VLLM_IMAGE --vllm-model-dir $MODEL_DIR \\"
 echo "    --sglang-docker-image $SGLANG_IMAGE --sglang-model-dir $MODEL_DIR \\"
-echo "    --etcd-endpoint $ETCD_ENDPOINT"
+echo "    --meta-endpoint $NEBULA_META_ENDPOINT"
 echo ""
 
 if [ -n "$CLEANUP_UIDS" ]; then
   echo "--- Cleaning up old deployments ---"
   for uid in $(echo "$CLEANUP_UIDS" | tr ',' ' '); do
-    "$ETCDCTL" --endpoints="$ETCD_ENDPOINT" del "/deployments/$uid" 2>/dev/null || true
-    "$ETCDCTL" --endpoints="$ETCD_ENDPOINT" del --prefix "/placements/$uid/" 2>/dev/null || true
-    "$ETCDCTL" --endpoints="$ETCD_ENDPOINT" del --prefix "/endpoints/$uid/" 2>/dev/null || true
-    "$ETCDCTL" --endpoints="$ETCD_ENDPOINT" del "/models/$uid/spec" 2>/dev/null || true
+    "$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" del "/deployments/$uid" 2>/dev/null || true
+    "$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" del --prefix "/placements/$uid/" 2>/dev/null || true
+    "$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" del --prefix "/endpoints/$uid/" 2>/dev/null || true
+    "$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" del "/models/$uid/spec" 2>/dev/null || true
     docker rm -f "nebula-${uid}-0" 2>/dev/null || true
     echo "removed $uid"
   done
@@ -82,7 +79,7 @@ if [ "$SEED_VLLM" = "1" ]; then
     GPU_INDICES="$VLLM_GPUS" TENSOR_PARALLEL="$VLLM_TP" \
     GPU_MEMORY_UTIL="$VLLM_GPU_UTIL" MAX_MODEL_LEN="$VLLM_MAX_LEN" \
     SERVED_MODEL_NAME="$VLLM_SERVED_NAME" AUTO_START=1 \
-    ETCD_ENDPOINT="$ETCD_ENDPOINT" \
+    NEBULA_META_ENDPOINT="$NEBULA_META_ENDPOINT" \
     "$NEBULA_ROOT/scripts/seed_deployment.sh"
 fi
 
@@ -93,7 +90,7 @@ if [ "$SEED_SGLANG" = "1" ]; then
     GPU_INDICES="$SGLANG_GPUS" TENSOR_PARALLEL="$SGLANG_TP" \
     GPU_MEMORY_UTIL="$SGLANG_MEM_FRACTION" MAX_MODEL_LEN="$SGLANG_MAX_LEN" \
     SERVED_MODEL_NAME="$SGLANG_SERVED_NAME" AUTO_START=1 \
-    ETCD_ENDPOINT="$ETCD_ENDPOINT" \
+    NEBULA_META_ENDPOINT="$NEBULA_META_ENDPOINT" \
     "$NEBULA_ROOT/scripts/seed_deployment.sh"
 fi
 

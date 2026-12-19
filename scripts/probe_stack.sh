@@ -1,25 +1,19 @@
 #!/usr/bin/env bash
-# Probe Nebula stack: etcd endpoints, node stats, engine alerts, Docker containers, GPU.
+# Probe Nebula stack: MetaStore endpoints, node stats, engine alerts, Docker containers, GPU.
 set -euo pipefail
 
-ETCD="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
+META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 NODE_METRICS="${NODE_METRICS:-http://127.0.0.1:9090/metrics}"
 MODEL_UID="${MODEL_UID:-}"
+META_CTL="${META_CTL:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
 
-echo "=== etcd endpoints ==="
-if command -v etcdctl >/dev/null 2>&1; then
-  etcdctl --endpoints="$ETCD" get --prefix /endpoints/ --keys-only 2>/dev/null || true
-  etcdctl --endpoints="$ETCD" get --prefix /endpoints/ 2>/dev/null | head -80 || true
-else
-  curl -sf "${ETCD}/v3/kv/range" -X POST -H 'Content-Type: application/json' \
-    -d '{"key":"L2VuZHBvaW50cy8=","range_end":"L2VuZHBvaW50c4A="}' 2>/dev/null | head -20 || echo "(etcd unreachable)"
-fi
+echo "=== MetaStore endpoints ==="
+"$META_CTL" --endpoints="$META_ENDPOINT" get --prefix /endpoints/ --keys-only 2>/dev/null || true
+"$META_CTL" --endpoints="$META_ENDPOINT" get --prefix /endpoints/ 2>/dev/null | head -80 || true
 
 echo ""
 echo "=== engine probe alerts (/alerts/) ==="
-if command -v etcdctl >/dev/null 2>&1; then
-  etcdctl --endpoints="$ETCD" get --prefix /alerts/ 2>/dev/null | tail -40 || true
-fi
+"$META_CTL" --endpoints="$META_ENDPOINT" get --prefix /alerts/ 2>/dev/null | tail -40 || true
 
 echo ""
 echo "=== node metrics (probe / GPU) ==="

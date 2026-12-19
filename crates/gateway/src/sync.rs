@@ -2,7 +2,7 @@
 //!
 //! Enforces AGENTS.md Rule #8: "Gateway/Router hot path reads /endpoints/ only".
 //! Tenancy and Model Spec metadata are loaded via snapshot on boot and updated
-//! reactively via etcd watch streams so that the inference hot path never executes
+//! reactively via MetaStore watch streams so that the inference hot path never executes
 //! per-request `store.get(...)` calls once initial sync has completed.
 
 use std::collections::HashMap;

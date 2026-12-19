@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
-    #[error("Etcd error: {0}")]
-    Etcd(#[from] anyhow::Error),
+    #[error("MetaStore error: {0}")]
+    MetaStore(#[from] anyhow::Error),
 
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -41,9 +41,9 @@ impl ServiceError {
             ServiceError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ServiceError::Unauthorized => StatusCode::UNAUTHORIZED,
             ServiceError::Upstream(_) => StatusCode::BAD_GATEWAY,
-            ServiceError::Etcd(_) | ServiceError::Serialization(_) | ServiceError::Internal(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            ServiceError::MetaStore(_)
+            | ServiceError::Serialization(_)
+            | ServiceError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -54,7 +54,7 @@ impl ServiceError {
             ServiceError::BadRequest(_) => "invalid_request_error",
             ServiceError::Unauthorized => "authentication_error",
             ServiceError::Upstream(_) => "upstream_error",
-            ServiceError::Etcd(_) | ServiceError::Internal(_) => "server_error",
+            ServiceError::MetaStore(_) | ServiceError::Internal(_) => "server_error",
             ServiceError::Serialization(_) => "server_error",
         }
     }
@@ -66,7 +66,7 @@ impl ServiceError {
             ServiceError::BadRequest(_) => "bad_request",
             ServiceError::Unauthorized => "unauthorized",
             ServiceError::Upstream(_) => "upstream_other",
-            ServiceError::Etcd(_) => "etcd_error",
+            ServiceError::MetaStore(_) => "meta_store_error",
             ServiceError::Serialization(_) => "serialization_error",
             ServiceError::Internal(_) => "internal_error",
         }

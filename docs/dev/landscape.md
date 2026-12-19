@@ -42,12 +42,12 @@
 
 ## 4. 最值得注意：连 llm-d 都在考虑「非 K8s 模式」，而高前缀复用下“亲和优于盲目拆 PD”
 
-1. **非 K8s 模式需求真实**：llm-d 的 proposal 列表里有 **`non-kubernetes-mode.md`**，反向验证了 Nebula 的 etcd-native / 不依赖 K8s 定位。
+1. **非 K8s 模式需求真实**：llm-d 的 proposal 列表里有 **`non-kubernetes-mode.md`**，反向验证了 Nebula 的 MetaStore-native / 不依赖 K8s 定位。
 2. **高前缀复用负载优先吃透 Prefix Affinity**：在多轮 Agent 高前缀复用场景下，先把 **Prefix Affinity + 投机采样参数化 + 轻量角色化路由**做透，比过早陷入复杂跨机单请求流式交接更具工程性价比。
 
 ## 5. Nebula 保留的核心差异化
 
-1. **etcd-native 控制面 + 单二进制起栈**（不强制依赖 K8s）。
+1. **MetaStore-native 控制面 + 单二进制起栈**（不强制依赖 K8s）。
 2. **引擎与硬件无关**（OpenAI passthrough + 纯 TCP Nebula KV 共享 KV，不绑 NVIDIA 专属 NIXL / `p2p_nccl`）。
 3. **用声明式约束替代强耦合**（统一 `NEBULA_KV_HASH_SEED` 哈希不变量 + 镜像 Digest 门禁白名单 + 故障随时可重算的 Hint 语义）。
 4. **内建企业治理与 KV 资源化闭环**（多租户准入、有界公平队列、SLO 诊断、L3 智能选型、Canary、成本归因及 L0/L1/L2 分级 KV 资源治理）。

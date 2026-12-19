@@ -188,7 +188,7 @@ paths:
       tags: [Platform v1]
       responses:
         '200':
-          description: gateway / etcd / router + cluster counts
+          description: gateway / MetaStore / router + cluster counts
 
   /platform/v1/audit-logs:
     get:

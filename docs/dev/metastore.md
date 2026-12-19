@@ -1,8 +1,8 @@
-# etcd 放什么 / 不放什么
+# MetaStore 放什么 / 不放什么
 
 > 控制面元数据边界（2026-07-13）。Keyspace 总表见 [`../arch/architecture.md`](../arch/architecture.md)；`/stats/` 字段见 [`stats.md`](./stats.md)。抽象：`nebula-meta::MetaStore`。Agent 硬规则见仓库根 [`AGENTS.md`](../../AGENTS.md)。
 
-etcd 是 **声明式协调层的唯一权威**，不是通用数据库。本地缓存可丢可重建；对账是「etcd vs runtime」清孤儿。K8s 仅作引擎执行面时的边界见 [`k8s.md`](./k8s.md)。**Agent / 开发硬约束**见仓库根 [`AGENTS.md`](../../AGENTS.md)「etcd 使用约束规范」。
+MetaStore 是 **声明式协调层的唯一权威**，不是通用数据库。本地缓存可丢可重建；对账是「MetaStore vs runtime」清孤儿。K8s 仅作引擎执行面时的边界见 [`k8s.md`](./k8s.md)。**Agent / 开发硬约束**见仓库根 [`AGENTS.md`](../../AGENTS.md)「MetaStore 使用约束规范」。
 
 ## 准入准则
 
@@ -26,9 +26,9 @@ etcd 是 **声明式协调层的唯一权威**，不是通用数据库。本地�
 | `/operations/` | Gateway | Gateway（集成方 poll） | **短 TTL**（~24h）；异步部署/扩缩/停止追踪 |
 | `/idempotency/` | Gateway | Gateway | **短 TTL**（~24h）；Control POST 幂等键 |
 | `/nebula/election/…` | Scheduler | Scheduler | lease + CAS fencing |
-| `/autotune/permits/{uuid}` | BFF | 多 BFF 及 etcd CAS 事务 | **短 TTL** 写许可；原子拒绝迟到/已撤销意图，不存实验历史 |
+| `/autotune/permits/{uuid}` | BFF | 多 BFF 及 MetaStore CAS 事务 | **短 TTL** 写许可；原子拒绝迟到/已撤销意图，不存实验历史 |
 
-`/stats/` 只含实时控制字段，历史观测不进 etcd（见 [`stats.md`](./stats.md)）。
+`/stats/` 只含实时控制字段，历史观测不进 MetaStore（见 [`stats.md`](./stats.md)）。
 
 ## B. 节点运维附属（应进，非热路径）
 
@@ -41,7 +41,7 @@ etcd 是 **声明式协调层的唯一权威**，不是通用数据库。本地�
 
 ## C. 已迁入 Postgres（BFF 专用资产与历史）
 
-以下前缀已从 etcd 完全迁入 PostgreSQL（`bff_*` 表），Scheduler/Node/Gateway 热路径不碰 PG：
+以下前缀已从 MetaStore 完全迁入 PostgreSQL（`bff_*` 表），Scheduler/Node/Gateway 热路径不碰 PG：
 - `/templates/` → `bff_templates`
 - `/pricing/` → `bff_pricing`
 - `/usage/{tenant}/{window}` → `bff_usage`
@@ -55,7 +55,7 @@ etcd 是 **声明式协调层的唯一权威**，不是通用数据库。本地�
 
 ## 新增 key
 
-先过准入准则与 [`ownership.md`](./ownership.md) 唯一写入口，再改本文件与 `architecture.md` Keyspace。只有 BFF 自读写 → 默认 Postgres，勿开新 etcd 前缀。
+先过准入准则与 [`ownership.md`](./ownership.md) 唯一写入口，再改本文件与 `architecture.md` Keyspace。只有 BFF 自读写 → 默认 Postgres，勿开新 MetaStore 前缀。
 
 ## 拟议（尚未实现）
 

@@ -5,7 +5,7 @@ rm -f ~/nebula/logs/node_debug.log
 export VLLM_USE_MODELSCOPE=True
 nohup ./target/release/node \
     --node-id node_gpu0 \
-    --etcd-endpoint http://127.0.0.1:2379 \
+    --meta-endpoint nebula://127.0.0.1:2380 \
     --vllm-bin /home/lipeng/.local/bin/vllm \
     --vllm-config /home/lipeng/nebula/qwen.yaml \
     --vllm-cwd /home/lipeng/nebula \

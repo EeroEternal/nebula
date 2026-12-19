@@ -4,17 +4,17 @@
 
 ## 当前进展（一句话）
 
-M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.3.0** 发布（L0 底座 + L1/L3/L4 雏形）。**Phase 0 真机通路径 + 多租户隔离压测 + 轻量 SLO burn + etcd HA runbook 已落地**（Gateway→Router→引擎；双引擎；声明式拉起；A 限流/B 隔离；abort 不计 5xx；[`manual/etcd-ha.md`](../manual/etcd-ha.md)）；生产 etcd 三节点切入仍按维护窗。
+M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.3.0** 发布（L0 底座 + L1/L3/L4 雏形）。**Phase 0 真机通路径 + 多租户隔离压测 + 轻量 SLO burn + MetaStore HA runbook 已落地**（Gateway→Router→引擎；双引擎；声明式拉起；A 限流/B 隔离；abort 不计 5xx；[`manual/meta-ha.md`](../manual/meta-ha.md)）；生产 MetaStore 三节点切入仍按维护窗。
 
 ## 优先级总表
 
 | 批次 | ID | 主题 | 状态 | 说明 |
 |------|----|------|------|------|
 | **N2** | Q1–Q4 | 工程质量 | ✅ | BFF 去重、HTTP client、observe、CI |
-| **N1** | D3 | 接入/调度 HA | ✅ 主体 / ⏸ 生产 etcd 切入 | 真机报告；runbook [`../manual/etcd-ha.md`](../manual/etcd-ha.md) |
+| **N1** | D3 | 接入/调度 HA | ✅ 主体 / ⏸ 生产 MetaStore 切入 | 真机报告；runbook [`../manual/meta-ha.md`](../manual/meta-ha.md) |
 | **N4-Obs** | O1–O10 | 可观测 | ✅ O1–O8 / ⏸ O9–O10 | SLO runbook + 告警样例已落；O9 按需 |
 | **Product P0** | P0 | 契约与观测可信度 | ✅ Batch 1–2 | 见 [`../dev/plan.md`](../dev/plan.md) |
-| **Product P1** | P1 | Engine Capability / Adapter | ✅ Batch 1–3 / ✅ 真机通路径 | 含能力 etcd 持久化、版本支持表；5090 上 SGLang Node 声明式已通；契约硬化 → Phase 1 |
+| **Product P1** | P1 | Engine Capability / Adapter | ✅ Batch 1–3 / ✅ 真机通路径 | 含能力 MetaStore 持久化、版本支持表；5090 上 SGLang Node 声明式已通；契约硬化 → Phase 1 |
 | **Product P2** | P2 | Serving Cell 只读接入 | ❌ 已移除 | CellIngress / `/cells/` 已下线，不再宣传 |
 | **Product P3** | P3 | 镜像平台 / 加速器台账 | ✅ Batch 1–2 | 兼容矩阵 + platforms 放置 + 库存 API/控制台；历史画像 → Phase 3 |
 | **Product P4** | P4 | 统一 SLI / SLO | ✅ Batch 1 / ✅ 轻量 burn / ✅ 建议骨架 | ModelSlo CRUD/评估 + 诊断时间线；真机 abort 口径 + scrape evaluate；evaluate 按违约原因出建议；告警实触发 / Selection 半自动落地 → Phase 3 后续 |
@@ -36,7 +36,7 @@ M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.
 | 阶段 | 对应层 | 重点 | 状态 | 承接的既有项 |
 |------|--------|------|------|----------------|
 | **已交付** | L0 + 雏形 | P0–P6 Batch 1、N1 主体、O1–O8 | ✅ | v1.3.0 / v1.4.0 |
-| **Phase 0** | L0/L4 地基 | 真机 e2e、多租户压测、观测 burn、etcd HA runbook | ✅ 通路径+压测+轻量 burn+runbook / ⏸ 生产切入 | 已：Gateway→Router→引擎；双引擎；Deployment→Placement→Node；`phase0_tenant_isolation.sh`；`phase0_slo_burn.sh`；[`../manual/etcd-ha.md`](../manual/etcd-ha.md)。待：维护窗迁生产 keyspace |
+| **Phase 0** | L0/L4 地基 | 真机 e2e、多租户压测、观测 burn、MetaStore HA runbook | ✅ 通路径+压测+轻量 burn+runbook / ⏸ 生产切入 | 已：Gateway→Router→引擎；双引擎；Deployment→Placement→Node；`phase0_tenant_isolation.sh`；`phase0_slo_burn.sh`；[`../manual/meta-ha.md`](../manual/meta-ha.md)。待：维护窗迁生产 keyspace |
 | **Phase 1** | L1 + L3 骨架 | 一致性契约套件；ModelProfile；Selection 推荐+草稿；控制台选型向导 | ✅ 骨架 + L1 契约硬化（含流式 tool_calls）+ Selection 可解释/向导加深 | [`selection.md`](./selection.md)（score/breakdown、`current` 自动填充）；[`../dev/contracts.md`](../dev/contracts.md)（C1–C6 ✅）；`/api/v2/selection/*` + 治理页 preference/platform |
 | **Phase 2** | L2 | HardwarePool、池约束、PD/TP（按需）、故障隔离 | ⏸ 设计 ✅ / 代码有需求再开 | [`pool.md`](./pool.md)；N3 D4/D5；与 K8s 执行面正交 |
 | **Phase 3** | L4 + L3 闭环 | SLO→建议→半自动；容量规划；成本与选择联动；企业 SSO/RBAC | ⏸ 建议✅ / 容量骨架✅ / Selection 联动暂缓 | SLO 可解释建议；`GET /api/v2/capacity` 只读缺口；半自动落地与成本反哺未做 |
@@ -48,7 +48,7 @@ M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.
 
 | 项 | 状态 |
 |----|------|
-| Tenant / Quota / Usage / Pricing 契约 + etcd | ✅ |
+| Tenant / Quota / Usage / Pricing 契约 + MetaStore | ✅ |
 | Auth `token:role[:tenant_id]`；关闭多租户兼容单 token | ✅ |
 | Gateway 准入 + ExecutionContext 传播；稳定拒绝码 | ✅ |
 | 低基数 `tenant_denied_total{reason=}`；审计含 tenant/deny | ✅ |
@@ -69,7 +69,7 @@ M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.
 
 | 项 | 状态 |
 |----|------|
-| `ModelSlo` 契约 + etcd `/slos/{model_uid}` CRUD | ✅ |
+| `ModelSlo` 契约 + MetaStore `/slos/{model_uid}` CRUD | ✅ |
 | `GET .../evaluate`：Router scrape 对比目标；低流量 `insufficient_data`（不假绿） | ✅ |
 | abort/Drain 排除错误预算语义写入评估结果 | ✅ |
 | `DiagnosticEvent` 聚合 deployment/placement/slo | ✅ |
@@ -80,7 +80,7 @@ M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.
 
 | 项 | 状态 |
 |----|------|
-| `CompatibilityRule` + etcd `/compat/` + 默认种子（含 Ascend deny） | ✅ |
+| `CompatibilityRule` + MetaStore `/compat/` + 默认种子（含 Ascend deny） | ✅ |
 | `ModelDeployment.image_id` / `image_override_reason` / `compat_rule_ids` | ✅ |
 | 启动前兼容校验；Scheduler 结构化 `platform_incompatible` 拒绝 | ✅ |
 | `GET /inventory/hardware`；节点页展示 platform/name/driver/cuda | ✅ |
@@ -90,7 +90,7 @@ M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.
 
 | 项 | 状态 |
 |----|------|
-| 运行时 capability 写入 etcd `/capabilities/`，BFF/模型详情展示 | ✅ |
+| 运行时 capability 写入 MetaStore `/capabilities/`，BFF/模型详情展示 | ✅ |
 | Adapter `EngineVersionSupport` 静态表 + `validate_engine_version` | ✅ |
 | `NodeStatus.platform` + `GpuStatus` name/driver/cuda；`NEBULA_NODE_PLATFORM` | ✅ |
 | Scheduler：`EngineImage.platforms` 参与候选过滤与可解释拒绝 | ✅ |
@@ -98,7 +98,7 @@ M1 / N1 HA 主体 / N2 / O1–O8 / **产品对齐 P0–P6 Batch 1** 已随 **v1.
 
 ### Product P2 — Serving Cell（已移除）
 
-Serving Cell（`CellIngress` / etcd `/cells/` / BFF `/api/v2/cells` / Router 整入口选路）已从产品与代码路径下线，下列历史勾选不再作为当前能力宣传。
+Serving Cell（`CellIngress` / MetaStore `/cells/` / BFF `/api/v2/cells` / Router 整入口选路）已从产品与代码路径下线，下列历史勾选不再作为当前能力宣传。
 
 | 项 | 状态 |
 |----|------|
@@ -120,7 +120,7 @@ Serving Cell（`CellIngress` / etcd `/cells/` / BFF `/api/v2/cells` / Router 整
 |----|------|
 | Scheduler / common：按引擎方言生成 Placement `extra_args` | ✅ |
 | 运行时 capability 探测（`/v1/models` + `/metrics`，失败不阻塞 Ready） | ✅ |
-| 能力结果持久化到 etcd / 控制台展示 | ✅ |
+| 能力结果持久化到 MetaStore / 控制台展示 | ✅ |
 | Adapter 版本支持范围矩阵与 e2e fixture | ✅（静态表 + 单测；真机 e2e ⏸） |
 
 ### Product P0 Batch 1 勾选
@@ -174,7 +174,7 @@ Serving Cell（`CellIngress` / etcd `/cells/` / BFF `/api/v2/cells` / Router 整
 | **O1** | 公共双写发射器 | ✅ | `nebula_common::DualWriteEmitter` |
 | **O2** | Gateway 热路径双写 | ✅ | `/metrics` + xtrace `nebula_gateway_*` |
 | **O3** | Router 热路径双写 | ✅ | latency/TTFT/outcome 双写 |
-| **O4** | Node GPU/引擎 → xtrace | ✅ | heartbeat `push_metrics`；etcd `/stats/` 仍为控制面 |
+| **O4** | Node GPU/引擎 → xtrace | ✅ | heartbeat `push_metrics`；MetaStore `/stats/` 仍为控制面 |
 | **O5** | OTLP + W3C 传播 | ✅ | `TraceContextPropagator`；Router inject |
 | **O6** | JSON 日志（Loki 路径） | ✅ | `NEBULA_LOG_FORMAT=json` |
 | **O7** | Loki 采集文档 + 示例 | ✅ | [`../manual/module.md`](../manual/module.md)、`deploy/observe/` |
@@ -214,7 +214,7 @@ Serving Cell（`CellIngress` / etcd `/cells/` / BFF `/api/v2/cells` / Router 整
 | Scheduler 选主 + fencing 真机 | ✅ |
 | Gateway / Router ×2 + LB 真机 | ✅ |
 | 真机报告 | ✅ [`../dev/ha/report.md`](../dev/ha/report.md) |
-| 生产 etcd 三节点 | ⏸ 切入暂缓；runbook ✅ [`../manual/etcd-ha.md`](../manual/etcd-ha.md) |
+| 生产 MetaStore 三节点 | ⏸ 切入暂缓；runbook ✅ [`../manual/meta-ha.md`](../manual/meta-ha.md) |
 
 ---
 
@@ -251,7 +251,7 @@ Q1–Q4 全部 ✅。可选：拆 `nebula-common`、前端拆包。
 | 1.1 | Chat 模板哈希（Router 侧渲染 chat_template + 复用哈希链，覆盖 `/v1/chat/completions`） | ✅ 2026-10-11 | 真机：6 个共享前缀 chat 请求全集中持有副本；A/B：p99 −60%（暖引擎） |
 | 1.2 | 索引自愈 | ✅ 2026-10-11 | 实测 v0.23 命中（reuse）也发事件：重启后 3 请求内索引恢复、no_signal 仅 +1；`replay_endpoint` 转可选优化 |
 | 1.3 | 亲和可观测（`prefix_index_hit_ratio` + 前缀热度 top-N：BFF API + 控制台卡片） | ⏳ | 控制台可回答亲和收益与前缀热度 |
-| 1.4 | HA 扇出（多 Router 共享事件流；索引元数据不进 etcd 热路径） | ⏳ | 双 Router 实例一致命中 |
+| 1.4 | HA 扇出（多 Router 共享事件流；索引元数据不进 MetaStore 热路径） | ⏳ | 双 Router 实例一致命中 |
 
 ### Batch 2：全局 KV 索引服务（P1，依赖 1.4）✅ 2026-10-11
 
@@ -282,11 +282,11 @@ Q1–Q4 全部 ✅。可选：拆 `nebula-common`、前端拆包。
 | A1 | **嵌入式路由接线修复**：KV-event 运行时（ingest/sink/TTL）抽成 `start_kv_runtime` 共享函数，独立 Router 与 Gateway 嵌入式模式共用；端到端一致性测试（合成事件流 → 索引进索引） | ✅ 2026-10-12 |
 | A2 | 控制台真实化：Endpoints 页固定值（协议数/健康度）改按实际状态计算；前缀亲和卡定时刷新；区分健康/降级/未知/过期 | ✅ 2026-10-12 |
 | A3 | 配额语义边界：queue-admission.md 修正失实表述（轮询出队→等待者份额）+ 明确"进程级保护 ≠ 集群配额"交付边界（N 网关 = N× 上限）；新增租户份额语义单测（热租户占满份额被拒、他租户不受阻） | ✅ 2026-10-12 |
-| A4 | 文档收敛：README→1.10.0、positioning→1.10.0、etcd.md 池条目改已实现、根 DESIGN.md 归档并指向 docs/design.md 唯一入口 | ✅ 2026-10-12 |
+| A4 | 文档收敛：README→1.10.0、positioning→1.10.0、metastore.md 池条目改已实现、根 DESIGN.md 归档并指向 docs/design.md 唯一入口 | ✅ 2026-10-12 |
 
 之后顺序（对齐评估建议 2/3）：交付收敛 → 收益验证（亲和+共享 KV 多副本 A/B，采纳米"客户端 P99/有效吞吐/拒绝率/部署与恢复时间"口径）→ 再决定严格 PD。
 
-**交付收敛进展**：✅ 2026-10-12 版本固定清单 + 升级门禁纪律、P1c 部署矩阵（11 个环境变量 + 运维三件套 + 排障指标）、etcd 备份/恢复、控制面与引擎的升级/回滚流程——均入 [`../manual/deployment.md`](../manual/deployment.md) §7.5–7.8。⏳ 生产 etcd 三节点切入（维护窗）；多 Gateway 部署形态的配额验收。
+**交付收敛进展**：✅ 2026-10-12 版本固定清单 + 升级门禁纪律、P1c 部署矩阵（11 个环境变量 + 运维三件套 + 排障指标）、MetaStore 备份/恢复、控制面与引擎的升级/回滚流程——均入 [`../manual/deployment.md`](../manual/deployment.md) §7.5–7.8。⏳ 生产 MetaStore 三节点切入（维护窗）；多 Gateway 部署形态的配额验收。
 
 **收益验证进展**：✅ 2026-10-12 客户端口径 A/B（4 轮交错，96 前缀 × 2048 tok，C=32 过载 + 队列 ON）——冷启动：affinity 12%→0% 拒绝、goodput 2.4×；暖态：goodput +23%、p99 −7%；结论：客户端 p99 改善 < 引擎 TTFT 改善（评估警告成立），建议先做 pd_split v1 再评估严格 PD。见 [`../dev/benefit-verification.md`](../dev/benefit-verification.md)。
 
@@ -345,4 +345,4 @@ Q1–Q4 全部 ✅。可选：拆 `nebula-common`、前端拆包。
 | [`../dev/contracts.md`](../dev/contracts.md) | L1 契约验收条目 |
 | [`../manual/module.md`](../manual/module.md) | 功能模块（可观测 / SLO / Loki / HA） |
 | [`../dev/ha/report.md`](../dev/ha/report.md) | HA 真机报告 |
-| [`../dev/stats.md`](../dev/stats.md) | etcd `/stats/` 控制面契约 |
+| [`../dev/stats.md`](../dev/stats.md) | MetaStore `/stats/` 控制面契约 |

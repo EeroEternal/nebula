@@ -14,7 +14,7 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 # Configuration
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 GATEWAY_PORT="${GATEWAY_PORT:-8081}"
 ROUTER_PORT="${ROUTER_PORT:-18081}"
 NODE_PORT="${NODE_PORT:-10824}"
@@ -46,14 +46,14 @@ else
     echo "xtrace token: (configured)"
 fi
 
-# 1. Start Etcd
-if pgrep -x "etcd" > /dev/null; then
-    echo "Etcd is already running."
+# 1. Start built-in MetaStore (metad)
+if pgrep -x "metad" > /dev/null; then
+    echo "MetaStore (metad) is already running."
 else
-    echo "Starting Etcd..."
-    ETCD_DATA_DIR="/tmp/nebula-etcd"
-    mkdir -p "$ETCD_DATA_DIR"
-    nohup ~/bin/etcd --data-dir "$ETCD_DATA_DIR" --advertise-client-urls http://0.0.0.0:2379 --listen-client-urls http://0.0.0.0:2379 > "$LOG_DIR/etcd.log" 2>&1 &
+    echo "Starting MetaStore (metad)..."
+    META_DATA_DIR="${NEBULA_META_DATA_DIR:-/tmp/nebula-meta}"
+    mkdir -p "$META_DATA_DIR"
+    nohup "$NEBULA_ROOT/target/release/metad" --listen 0.0.0.0:2380 --data-dir "$META_DATA_DIR" > "$LOG_DIR/metad.log" 2>&1 &
     sleep 2
 fi
 
@@ -62,17 +62,17 @@ echo "Starting Nebula Router..."
 if [ "$NEBULA_AUTH_DISABLED" = "1" ]; then
 	nohup env NEBULA_AUTH_DISABLED=1 "$NEBULA_ROOT/target/release/router" \
 		--listen-addr "0.0.0.0:$ROUTER_PORT" \
-		--etcd-endpoint "$ETCD_ENDPOINT" > "$LOG_DIR/router.log" 2>&1 &
+		--meta-endpoint "$NEBULA_META_ENDPOINT" > "$LOG_DIR/router.log" 2>&1 &
 else
 	nohup "$NEBULA_ROOT/target/release/router" \
 		--listen-addr "0.0.0.0:$ROUTER_PORT" \
-		--etcd-endpoint "$ETCD_ENDPOINT" > "$LOG_DIR/router.log" 2>&1 &
+		--meta-endpoint "$NEBULA_META_ENDPOINT" > "$LOG_DIR/router.log" 2>&1 &
 fi
 
 # 2.5 Start Scheduler
 echo "Starting Nebula Scheduler..."
 nohup "$NEBULA_ROOT/target/release/scheduler" \
-    --etcd-endpoint "$ETCD_ENDPOINT" \
+    --meta-endpoint "$NEBULA_META_ENDPOINT" \
     --default-node-id "$NODE_ID" \
     --default-port "$NODE_PORT" > "$LOG_DIR/scheduler.log" 2>&1 &
 
@@ -95,7 +95,7 @@ fi
 echo "Starting Nebula Node ($NODE_ID) [docker: $VLLM_IMAGE]..."
 nohup "$NEBULA_ROOT/target/release/node" \
     --node-id "$NODE_ID" \
-    --etcd-endpoint "$ETCD_ENDPOINT" \
+    --meta-endpoint "$NEBULA_META_ENDPOINT" \
     --vllm-docker-image "$VLLM_IMAGE" \
     --vllm-model-dir "$VLLM_MODEL_DIR" \
     --vllm-port "$NODE_PORT" \
@@ -106,7 +106,7 @@ if [ "$SEED_DEPLOYMENT" = "1" ]; then
 	echo "Seeding model spec + deployment for $MODEL_UID..."
 	MODEL_UID="$MODEL_UID" MODEL_NAME="$MODEL_NAME" \
 		"$NEBULA_ROOT/scripts/seed_deployment.sh" || \
-		echo "WARN: seed_deployment.sh failed (is etcdctl installed?)"
+		echo "WARN: seed_deployment.sh failed (is python3 available?)"
 fi
 
 echo "All services started!"

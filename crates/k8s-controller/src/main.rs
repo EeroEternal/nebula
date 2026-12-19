@@ -1,6 +1,6 @@
 //! Nebula K8s Controller
 //!
-//! Reconciles etcd `/deployments/{model_uid}` with in-cluster Kubernetes Pods
+//! Reconciles MetaStore `/deployments/{model_uid}` with in-cluster Kubernetes Pods
 //! and registers Ready endpoints to `/endpoints/{model_uid}/{replica_id}`.
 
 mod kubectl;
@@ -22,11 +22,10 @@ use meta::{MetaStore, MetaStoreHandle};
 pub struct Args {
     #[arg(
         long = "meta-endpoint",
-        visible_alias = "etcd-endpoint",
         env = "NEBULA_META_ENDPOINT",
-        default_value = "http://127.0.0.1:2379"
+        default_value = "nebula://127.0.0.1:2380"
     )]
-    pub etcd_endpoint: String,
+    pub meta_endpoint: String,
 
     #[arg(long, env = "K8S_NAMESPACE", default_value = "powerllm")]
     pub namespace: String,
@@ -39,12 +38,8 @@ pub struct Args {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let args = Args::parse();
-    let endpoint_raw = if args.etcd_endpoint == "http://127.0.0.1:2379" {
-        std::env::var("ETCD_ENDPOINT").unwrap_or_else(|_| args.etcd_endpoint.clone())
-    } else {
-        args.etcd_endpoint.clone()
-    };
-    let endpoints = common::parse_etcd_endpoints(&endpoint_raw);
+    let endpoint_raw = args.meta_endpoint.clone();
+    let endpoints = common::parse_meta_endpoints(&endpoint_raw);
     tracing::info!(
         meta=%endpoint_raw,
         namespace=%args.namespace,
@@ -74,7 +69,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// Maximum consecutive reconcile ticks a model may renew existing endpoint TTLs
 /// while `/models/{model_uid}/spec` fails to load. Protects running Pods across
-/// transient etcd read blips while letting permanently broken specs expire.
+/// transient MetaStore read blips while letting permanently broken specs expire.
 const MAX_SPEC_ERROR_REFRESH_TICKS: u32 = 3;
 
 #[derive(Debug, Default)]
@@ -411,7 +406,7 @@ fn replica_gpu_index(dep: &ModelDeployment, replica_id: u32) -> u32 {
 /// Resolve the concrete container image for a replica:
 /// `replica_specs[i].image_id` -> `dep.image_id` -> `spec.docker_image`,
 /// then dereference through `/images/` if it matches a registered `EngineImage.id`.
-/// Propagates store errors so a transient etcd failure never falls back to a
+/// Propagates store errors so a transient MetaStore failure never falls back to a
 /// raw `image_id` (which would change `config_fingerprint` and delete running pods).
 async fn resolve_replica_image(
     store: &dyn MetaStore,
@@ -572,7 +567,7 @@ async fn ensure_replica_running(
             };
             let val = serde_json::to_vec(&ep)?;
             store.put(&ep_key, val, Some(15000)).await?;
-            tracing::debug!(endpoint=%ep_key, "refreshed ready endpoint in etcd");
+            tracing::debug!(endpoint=%ep_key, "refreshed ready endpoint in MetaStore");
 
             // Scrape vLLM metrics -> /stats/ so the router has per-replica
             // signals (pending / kv_cache / prefix cache hit rate).

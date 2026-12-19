@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# CI-friendly stack smoke: etcd mock endpoint + gateway/router/BFF, no GPU.
-# Requires: docker compose (etcd+postgres), release binaries in target/release/.
+# CI-friendly stack smoke: MetaStore mock endpoint + gateway/router/BFF, no GPU.
+# Requires: docker compose (MetaStore+postgres), release binaries in target/release/.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/docker-compose.yml}"
 BIN="$ROOT/target/release"
 mkdir -p "$ROOT/logs"
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
+META_HTTP="${META_HTTP:-http://127.0.0.1:2380}"
+META_CTL="$ROOT/scripts/meta_ctl.py"
 MOCK_PORT="${MOCK_PORT:-18999}"
 MODEL_UID="${MODEL_UID:-ci_mock_model}"
 MODEL_NAME="${MODEL_NAME:-ci/mock-model}"
@@ -30,17 +32,8 @@ fail=0
 ok()  { echo "[OK] $*"; pass=$((pass + 1)); }
 bad() { echo "[FAIL] $*"; fail=$((fail + 1)); }
 
-etcdctl_cmd() {
-  if docker compose -f "$COMPOSE_FILE" ps etcd >/dev/null 2>&1; then
-    docker compose -f "$COMPOSE_FILE" exec -T etcd etcdctl "$@"
-  elif command -v etcdctl >/dev/null 2>&1; then
-    etcdctl --endpoints="$ETCD_ENDPOINT" "$@"
-  elif [ -x "$HOME/bin/etcdctl" ]; then
-    "$HOME/bin/etcdctl" --endpoints="$ETCD_ENDPOINT" "$@"
-  else
-    echo "etcdctl unavailable" >&2
-    return 1
-  fi
+meta_cmd() {
+  "$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" "$@"
 }
 
 wait_http() {
@@ -84,6 +77,7 @@ echo "========== CI smoke (mock engine) =========="
 need_bin router
 need_bin gateway
 need_bin bff
+need_bin metad
 
 wait_compose_postgres() {
   local i
@@ -103,18 +97,20 @@ wait_compose_postgres() {
   return 1
 }
 
-echo "--- docker compose (etcd + postgres) ---"
+echo "--- built-in MetaStore (metad) + postgres ---"
 docker compose -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
-docker compose -f "$COMPOSE_FILE" up -d etcd postgres
+rm -rf "$ROOT/logs/ci-meta-data"
+"$BIN/metad" --listen 127.0.0.1:2380 --data-dir "$ROOT/logs/ci-meta-data" >"$ROOT/logs/ci-metad.log" 2>&1 &
+PIDS+=("$!")
 for _ in $(seq 1 90); do
-  if curl -sf --max-time 3 "$ETCD_ENDPOINT/health" >/dev/null 2>&1; then
+  if curl -sf --max-time 3 "$META_HTTP/healthz" >/dev/null 2>&1; then
     break
   fi
   sleep 1
 done
-curl -sf --max-time 3 "$ETCD_ENDPOINT/health" >/dev/null || { echo "etcd not healthy"; exit 1; }
+curl -sf --max-time 3 "$META_HTTP/healthz" >/dev/null || { echo "MetaStore not healthy"; exit 1; }
 wait_compose_postgres || { echo "postgres not healthy"; exit 1; }
-ok "etcd + postgres ready"
+ok "MetaStore + postgres ready"
 
 echo "--- mock engine ---"
 python3 "$ROOT/scripts/mock_openai_engine.py" "$MOCK_PORT" 127.0.0.1 &
@@ -130,7 +126,7 @@ MOCK_STALL_URL="http://127.0.0.1:${MOCK_STALL_PORT}"
 wait_http "$MOCK_STALL_URL/health" "stalling mock engine" 30
 ok "stalling mock engine ready"
 
-echo "--- seed etcd ---"
+echo "--- seed MetaStore ---"
 TS="$(now_ms)"
 SPEC=$(cat <<EOF
 {"model_uid":"$MODEL_UID","model_name":"$MODEL_NAME","model_source":"local","engine_type":"vllm","config":{"served_model_name":"$SERVED_NAME"},"created_at_ms":$TS,"updated_at_ms":$TS}
@@ -148,10 +144,10 @@ EP=$(cat <<EOF
 {"model_uid":"$MODEL_UID","replica_id":0,"plan_version":1,"node_id":"ci-node","endpoint_kind":"native_http","api_flavor":"openai","status":"ready","last_heartbeat_ms":$TS,"base_url":"$MOCK_URL"}
 EOF
 )
-etcdctl_cmd put "/models/$MODEL_UID/spec" "$SPEC" >/dev/null
-etcdctl_cmd put "/deployments/$MODEL_UID" "$DEPLOY" >/dev/null
-etcdctl_cmd put "/placements/$MODEL_UID" "$PLAN" >/dev/null
-etcdctl_cmd put "/endpoints/$MODEL_UID/0" "$EP" >/dev/null
+meta_cmd put "/models/$MODEL_UID/spec" "$SPEC" >/dev/null
+meta_cmd put "/deployments/$MODEL_UID" "$DEPLOY" >/dev/null
+meta_cmd put "/placements/$MODEL_UID" "$PLAN" >/dev/null
+meta_cmd put "/endpoints/$MODEL_UID/0" "$EP" >/dev/null
 ok "seeded spec/deployment/placement/endpoint"
 
 echo "--- start control plane ---"
@@ -161,19 +157,20 @@ env NEBULA_AUTH_DISABLED=1 \
     NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS=1500 \
     "$BIN/router" \
   --listen-addr 127.0.0.1:18081 \
-  --etcd-endpoint "$ETCD_ENDPOINT" \
+  --meta-endpoint "$NEBULA_META_ENDPOINT" \
   --model-uid "$MODEL_UID" >"$ROOT/logs/ci-router.log" 2>&1 &
 PIDS+=("$!")
 
 env NEBULA_AUTH_DISABLED=1 "$BIN/gateway" \
   --listen-addr 127.0.0.1:8081 \
   --router-url "$ROUTER" \
+  --meta-endpoint "$NEBULA_META_ENDPOINT" \
   --bff-url "$BFF" >"$ROOT/logs/ci-gateway.log" 2>&1 &
 PIDS+=("$!")
 
 env OBSERVE_AUTH_MODE=internal "$BIN/bff" \
   --listen-addr 127.0.0.1:18090 \
-  --etcd-endpoint "$ETCD_ENDPOINT" \
+  --meta-endpoint "$NEBULA_META_ENDPOINT" \
   --router-url "$ROUTER" \
   --database-url "$BFF_DB_URL" \
   >"$ROOT/logs/ci-bff.log" 2>&1 &
@@ -202,14 +199,14 @@ retry_spec=$(cat <<EOF
 {"model_uid":"$RETRY_MODEL","model_name":"$SERVED_NAME","model_source":"local","engine_type":"vllm","config":{"served_model_name":"$SERVED_NAME"},"created_at_ms":$TS,"updated_at_ms":$TS}
 EOF
 )
-etcdctl_cmd put "/models/$RETRY_MODEL/spec" "$retry_spec" >/dev/null
+meta_cmd put "/models/$RETRY_MODEL/spec" "$retry_spec" >/dev/null
 for pair in "0:$MOCK_STALL_URL" "1:$MOCK_URL"; do
   rid=${pair%%:*}; base=${pair#*:}
-  etcdctl_cmd put "/endpoints/$RETRY_MODEL/$rid" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":$rid,\"plan_version\":1,\"node_id\":\"ci-node\",\"endpoint_kind\":\"native_http\",\"api_flavor\":\"openai\",\"status\":\"ready\",\"last_heartbeat_ms\":$TS,\"base_url\":\"$base\"}" >/dev/null
+  meta_cmd put "/endpoints/$RETRY_MODEL/$rid" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":$rid,\"plan_version\":1,\"node_id\":\"ci-node\",\"endpoint_kind\":\"native_http\",\"api_flavor\":\"openai\",\"status\":\"ready\",\"last_heartbeat_ms\":$TS,\"base_url\":\"$base\"}" >/dev/null
 done
 TS2="$(now_ms)"
-etcdctl_cmd put "/stats/$RETRY_MODEL/0" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":0,\"last_updated_ms\":$TS2,\"pending_requests\":0}" >/dev/null
-etcdctl_cmd put "/stats/$RETRY_MODEL/1" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":1,\"last_updated_ms\":$TS2,\"pending_requests\":5}" >/dev/null
+meta_cmd put "/stats/$RETRY_MODEL/0" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":0,\"last_updated_ms\":$TS2,\"pending_requests\":0}" >/dev/null
+meta_cmd put "/stats/$RETRY_MODEL/1" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":1,\"last_updated_ms\":$TS2,\"pending_requests\":5}" >/dev/null
 sleep 2
 retry_out=$(curl -sN --max-time 20 -X POST "$ROUTER/v1/chat/completions" -H "Content-Type: application/json" \
   -d "{\"model\":\"$RETRY_MODEL\",\"stream\":true,\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" || true)
@@ -232,13 +229,13 @@ env NEBULA_AUTH_DISABLED=1 NEBULA_ROUTER_MODE=embedded \
     "$BIN/gateway" \
   --listen-addr 127.0.0.1:8082 \
   --router-url "$EMBEDDED_GATEWAY" \
-  --etcd-endpoint "$ETCD_ENDPOINT" >"$ROOT/logs/ci-gateway-embedded.log" 2>&1 &
+  --meta-endpoint "$NEBULA_META_ENDPOINT" >"$ROOT/logs/ci-gateway-embedded.log" 2>&1 &
 PIDS+=("$!")
 sleep 5
 if wait_http "$EMBEDDED_GATEWAY/healthz" "embedded gateway" 20; then
   TS3="$(now_ms)"
-  etcdctl_cmd put "/stats/$RETRY_MODEL/0" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":0,\"last_updated_ms\":$TS3,\"pending_requests\":0}" >/dev/null
-  etcdctl_cmd put "/stats/$RETRY_MODEL/1" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":1,\"last_updated_ms\":$TS3,\"pending_requests\":5}" >/dev/null
+  meta_cmd put "/stats/$RETRY_MODEL/0" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":0,\"last_updated_ms\":$TS3,\"pending_requests\":0}" >/dev/null
+  meta_cmd put "/stats/$RETRY_MODEL/1" "{\"model_uid\":\"$RETRY_MODEL\",\"replica_id\":1,\"last_updated_ms\":$TS3,\"pending_requests\":5}" >/dev/null
   sleep 2
   emb_out=$(curl -sN --max-time 20 -X POST "$EMBEDDED_GATEWAY/v1/chat/completions" -H "Content-Type: application/json" \
     -d "{\"model\":\"$RETRY_MODEL\",\"stream\":true,\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" || true)

@@ -72,7 +72,7 @@ NEBULA_GATEWAY_QUEUE_TENANT_SHARE=0.5
 两种模式，默认走注册表：
 
 - **不设** `NEBULA_GATEWAY_QUOTA_MEMBERS`（默认）：每个 Gateway 注册 `/gateways/{instance_id}`（lease TTL 8s / 刷新 1s，`NEBULA_GATEWAY_MEMBER_TTL_MS` / `..._REFRESH_MS` 可调），按**实时成员数**分片：join/leave 自动重分片，故障副本的分片由存活副本接管，按排位分配余数（Σ 分片 == 限额）。
-- **设了** `NEBULA_GATEWAY_QUOTA_MEMBERS=N`：固定分母，不注册（隔离网络 / 固定拓扑 / 不想让 Gateway 写 etcd 时）。
+- **设了** `NEBULA_GATEWAY_QUOTA_MEMBERS=N`：固定分母，不注册（隔离网络 / 固定拓扑 / 不想让 Gateway 写 MetaStore 时）。
 
 视图超过 `NEBULA_GATEWAY_QUOTA_VIEW_STALE_MS`（默认 3×refresher）未更新即视为不可信：`NEBULA_GATEWAY_QUOTA_DEGRADED=fail_closed`（默认，`503 tenant_quota_unavailable`）或 `fail_open`（按全局限额服务并计入 `nebula_gateway_quota_degraded_total`）。
 
@@ -84,11 +84,11 @@ NEBULA_GATEWAY_QUEUE_TENANT_SHARE=0.5
   → 集群总上限 5+5=10 ≤ 10、2+2=4 ≤ 5（不会出现 20 / 10）
 ```
 
-实现：`nebula_common::quota_shard`（纯函数 + 单测：Σ 分片 ≤ 全局、`allowed_models` 不被切分、未设限额保持未设）。准入路径零 etcd/PG I/O。
+实现：`nebula_common::quota_shard`（纯函数 + 单测：Σ 分片 ≤ 全局、`allowed_models` 不被切分、未设限额保持未设）。准入路径零 MetaStore/PG I/O。
 
-**实测**（`scripts/ha_quota_drill.sh`：真 etcd + 2 个真实 Gateway 进程，10/min 租户配额）：`members=1` 时两副本共放行 20 次（复现 N×），`members=2` 时 5+5=10 次、其余 10 次 `429 tenant_rps_exceeded`；流式请求全程占用并发槽，流结束才释放。证据与未覆盖项见 [`ha/quota-drill.md`](ha/quota-drill.md)。
+**实测**（`scripts/ha_quota_drill.sh`：真 MetaStore + 2 个真实 Gateway 进程，10/min 租户配额）：`members=1` 时两副本共放行 20 次（复现 N×），`members=2` 时 5+5=10 次、其余 10 次 `429 tenant_rps_exceeded`；流式请求全程占用并发槽，流结束才释放。证据与未覆盖项见 [`ha/quota-drill.md`](ha/quota-drill.md)。
 
-**多机复测**（3 台 Railway Sandbox VM：3 节点 etcd + 2 台 Gateway + 1 台 mock 引擎）：T1/T2 数字同上（20 vs 10），并覆盖 `limit < members`、kill etcd 单节点、kill Gateway 后重启。演练中发现并修掉一个真缺陷——死 etcd 节点会让逐请求的租户读取失败并**静默放行**（配额被绕过），现在失败重试一次、仍失败才放行且计入 `nebula_gateway_tenant_lookup_failed_total`。详见 [`ha/railway-drill.md`](ha/railway-drill.md)。
+**多机复测**（3 台 Railway Sandbox VM：3 节点 MetaStore + 2 台 Gateway + 1 台 mock 引擎）：T1/T2 数字同上（20 vs 10），并覆盖 `limit < members`、kill MetaStore 单节点、kill Gateway 后重启。演练中发现并修掉一个真缺陷——死 MetaStore 节点会让逐请求的租户读取失败并**静默放行**（配额被绕过），现在失败重试一次、仍失败才放行且计入 `nebula_gateway_tenant_lookup_failed_total`。详见 [`ha/railway-drill.md`](ha/railway-drill.md)。
 
 已知边界（都是刻意的）：
 

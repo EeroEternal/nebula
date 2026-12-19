@@ -52,7 +52,7 @@
 
 ```text
 业务系统 → Gateway（一致性接入 + 租户缓存隔离/租约）→ Router（按 Placement + KV/Stage 信号选路）→ 引擎进程
-控制与治理：控制台 / CLI → BFF → etcd 声明式期望（含 L1/L2 KV 配额与预热/清理策略）→ Scheduler / Node / Controller
+控制与治理：控制台 / CLI → BFF → MetaStore 声明式期望（含 L1/L2 KV 配额与预热/清理策略）→ Scheduler / Node / Controller
 ```
 
 ---
@@ -61,7 +61,7 @@
 
 ### 3.1 总目标
 
-在**不推倒现有控制面主轴**（etcd 权威、声明式 Placement、Engine-Passthrough、Rust 控制面）的前提下，把 Nebula 建成企业可用的 **统一模型服务平台**，使客户能够：
+在**不推倒现有控制面主轴**（MetaStore 权威、声明式 Placement、Engine-Passthrough、Rust 控制面）的前提下，把 Nebula 建成企业可用的 **统一模型服务平台**，使客户能够：
 
 > **声明模型、服务目标与资源约束 → 系统给出或执行合理的后端方案 → 用同一套 API 与运维面长期运行。**
 
@@ -79,7 +79,7 @@
 ├────────────────────────────────────────────┤
 │  L1  一致性抽象层                            │  统一 API·工具调用·流式·错误·KV 语义·生命周期
 ├────────────────────────────────────────────┤
-│  L0  控制面底座（已有）                       │  Gateway·Router·Scheduler·Node·etcd·BFF
+│  L0  控制面底座（已有）                       │  Gateway·Router·Scheduler·Node·MetaStore·BFF
 └────────────────────────────────────────────┘
 ```
 
@@ -107,10 +107,10 @@
 - Router：按 Placement 代理、熔断重试
 - Scheduler：Deployment → PlacementPlan（CAS）
 - Node：启停引擎、注册 endpoint/capability、Drain
-- etcd：唯一权威元数据
+- MetaStore：唯一权威元数据
 - 默认 Engine-Passthrough；BFF + 控制台
 
-**演进要求**：真机 e2e、多租户压测、生产 etcd 路径、观测 burn —— 作为上层能力的质量门禁，而不是改架构。
+**演进要求**：真机 e2e、多租户压测、生产 MetaStore 路径、观测 burn —— 作为上层能力的质量门禁，而不是改架构。
 
 ---
 
@@ -231,7 +231,7 @@
     Selection / Recommend        Deployments / Tenants        SLO / Audit / Cost
     (L3，非热路径)               Profiles / Pools             (L4)
            │                           │
-           │                    声明式期望写入 etcd
+           │                    声明式期望写入 MetaStore
            │                           │
            │                           ▼
            │                    Scheduler（L2 放置逻辑）
@@ -256,7 +256,7 @@
 
 | 目标层 | 现状基础 | 主要缺口 |
 |--------|----------|----------|
-| L0 | 完整控制面 + 多租户 Batch1 | 真机 e2e、etcd 生产路径、压测证据 |
+| L0 | 完整控制面 + 多租户 Batch1 | 真机 e2e、MetaStore 生产路径、压测证据 |
 | L1 | OpenAI Gateway、Capability、部分协议适配 | 工具调用/错误码/流式契约强制化；多引擎一致性套件 |
 | L2 | platform 过滤、兼容矩阵、单拓扑副本 | HardwarePool、PD/TP 拓扑、池级隔离与迁移规范（设计见 [`pool.md`](./pool.md)） |
 | L3 | P5 recommend + Canary | **独立选择层**、ModelProfile、切换成本、半自动闭环 |
@@ -269,7 +269,7 @@
 ## 7. 不可突破的设计原则
 
 1. **控制面 / 执行面分离**；引擎零侵入，默认 Passthrough。
-2. **etcd 唯一权威**；本地缓存可丢；禁止双权威 reconcile。
+2. **MetaStore 唯一权威**；本地缓存可丢；禁止双权威 reconcile。
 3. **一种状态一个 Owner**（Deployment / Placement / Endpoint 职责不交叉）。
 4. **智能与重治理永不进入推理热路径**。
 5. **无证据不自动选型**；数据不足显式返回。
@@ -285,7 +285,7 @@
 
 | 阶段 | 重点 | 对应层 | 目的 |
 |------|------|--------|------|
-| **Phase 0** | 真机 e2e、多租户压测、观测 burn、etcd HA runbook | L0/L4 地基 | 上层功能可证明 |
+| **Phase 0** | 真机 e2e、多租户压测、观测 burn、MetaStore HA runbook | L0/L4 地基 | 上层功能可证明 |
 | **Phase 1** | 一致性契约套件；ModelProfile；Selection 推荐+草稿；控制台选型向导 | L1 + L3 骨架 | 写一次代码可换后端的前提 + 可解释选型 |
 | **Phase 2** | HardwarePool、池约束、PD/TP（按需）、故障隔离规范 | L2 | 异构资源可调度 |
 | **Phase 3** | SLO→建议→半自动；容量规划；成本与选择联动；企业 SSO/RBAC | L4 + L3 闭环 | 可运营、可问责 |
@@ -312,7 +312,7 @@
 | 文档 | 职责 |
 |------|------|
 | **本文（vision / 总纲）** | 定位、分层目标、原则、路线 |
-| [`architecture.md`](./architecture.md) | L0 组件、etcd、数据面路径 |
+| [`architecture.md`](./architecture.md) | L0 组件、MetaStore、数据面路径 |
 | [`selection.md`](./selection.md) | L3 数据模型、API、打分与切换 |
 | [`../dev/plan.md`](../dev/plan.md) / [`roadmap.md`](./roadmap.md) | 批次状态与验收勾选 |
 | [`../manual/positioning.md`](../manual/positioning.md) / [`../manual/module.md`](../manual/module.md) | 对客户与运维的白话说明 |

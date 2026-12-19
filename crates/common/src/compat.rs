@@ -16,7 +16,7 @@ pub enum CompatVerdict {
 
 /// One row of the compatibility matrix.
 ///
-/// etcd key: `/compat/{id}`
+/// MetaStore key: `/compat/{id}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CompatibilityRule {
     pub id: String,
@@ -287,7 +287,7 @@ pub fn evaluate_compatibility(
     Ok(matched_allows)
 }
 
-/// Seed rules shipped with Nebula (also used when etcd matrix is empty).
+/// Seed rules shipped with Nebula (also used when MetaStore matrix is empty).
 pub fn default_compatibility_rules(now_ms: u64) -> Vec<CompatibilityRule> {
     vec![
         CompatibilityRule {

@@ -790,7 +790,7 @@ async fn run_doctor(
                     check: "meta.connectivity".into(),
                     status: "fail",
                     detail: format!("meta read failed: {e}"),
-                    hint: Some("Verify NEBULA_META_ENDPOINT and metad/etcd health.".into()),
+                    hint: Some("Verify NEBULA_META_ENDPOINT and metad/MetaStore health.".into()),
                 });
                 None
             }

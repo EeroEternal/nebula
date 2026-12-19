@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// A cached model on a specific node.
 ///
-/// Stored in etcd under `/model_cache/{node_id}/{model_name_hash}` (node lease).
+/// Stored in MetaStore under `/model_cache/{node_id}/{model_name_hash}` (node lease).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCacheEntry {
     /// Node that holds this cache.
@@ -47,7 +47,7 @@ pub enum DownloadPhase {
 
 /// Transient download progress for a model replica.
 ///
-/// Stored in etcd under `/download_progress/{model_uid}/{replica_id}` with a 30s TTL.
+/// Stored in MetaStore under `/download_progress/{model_uid}/{replica_id}` with a 30s TTL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgress {
     pub model_uid: String,
@@ -93,7 +93,7 @@ pub struct DownloadProgress {
 
 /// Disk status for a node's model directory.
 ///
-/// Stored in etcd under `/node_disk/{node_id}` (node lease).
+/// Stored in MetaStore under `/node_disk/{node_id}` (node lease).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeDiskStatus {
     pub node_id: String,
@@ -140,7 +140,7 @@ pub enum AlertType {
 
 /// Disk space alert for a node.
 ///
-/// Stored in etcd under `/alerts/{node_id}/disk_warning` or `/alerts/{node_id}/disk_critical` (node lease).
+/// Stored in MetaStore under `/alerts/{node_id}/disk_warning` or `/alerts/{node_id}/disk_critical` (node lease).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiskAlert {
     pub node_id: String,
@@ -163,7 +163,7 @@ pub struct DiskAlert {
 
 /// Engine replica probe alert (OOM, container exit, memory pressure).
 ///
-/// Stored in etcd under `/alerts/{node_id}/engine_{model_uid}_{replica_id}` (node lease).
+/// Stored in MetaStore under `/alerts/{node_id}/engine_{model_uid}_{replica_id}` (node lease).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineAlertType {

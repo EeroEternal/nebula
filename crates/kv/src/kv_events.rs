@@ -1105,7 +1105,7 @@ pub async fn kv_events_loop(
 /// Env-driven KV-event runtime: ingest loop (BIND + optional PUSH_TO fanout),
 /// peer sink (SINK_BIND), and the TTL sweep. **Shared by the standalone router
 /// and the gateway's embedded mode** so both feed the prefix index identically
-/// (assessment P0-2: embedded mode used to start only the etcd sync loops,
+/// (assessment P0-2: embedded mode used to start only the MetaStore sync loops,
 /// leaving the index permanently empty there). Must be called inside a tokio
 /// runtime; no-op spawns nothing when no BIND/SINK is configured.
 pub fn start_kv_runtime(index: Arc<PrefixIndex>) {

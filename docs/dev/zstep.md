@@ -102,7 +102,7 @@ flowchart LR
 
 **为什么这套状态码与 Nebula 完全闭环**：
 - **启动期**：`/health` 与 `/v1/models` 同返 `503`，`wait_engine_ready` 严格等到 CUDA Graph 录制与 Warmup 结束才将副本注册为 `Ready`。
-- **缩容 Drain 期**：Nebula 先在 etcd 将端点标为 `EndpointStatus::Draining`（Router 立即摘流），同时 `zstep` 收到信号后在 `/health` 保持 `200`（使 `heartbeat.rs` 保留 `EndpointStatus::Draining` 并持续抓取 `/metrics` 直至 `pending_requests == 0`），而对任何在途竞态到达的新推理请求返回 `503`（触发 Gateway [`proxy_common.rs:672`](../../crates/nebula-gateway/src/proxy_common.rs#L672) 自动重试到其它健康副本），并在 `/v1/models` 返回 `503`（防止 [`try_reuse`](../../crates/nebula-node/src/engine/tokenspeed.rs#L318) 误复用正在退出的容器）。
+- **缩容 Drain 期**：Nebula 先在 MetaStore 将端点标为 `EndpointStatus::Draining`（Router 立即摘流），同时 `zstep` 收到信号后在 `/health` 保持 `200`（使 `heartbeat.rs` 保留 `EndpointStatus::Draining` 并持续抓取 `/metrics` 直至 `pending_requests == 0`），而对任何在途竞态到达的新推理请求返回 `503`（触发 Gateway [`proxy_common.rs:672`](../../crates/nebula-gateway/src/proxy_common.rs#L672) 自动重试到其它健康副本），并在 `/v1/models` 返回 `503`（防止 [`try_reuse`](../../crates/nebula-node/src/engine/tokenspeed.rs#L318) 误复用正在退出的容器）。
 - **故障期**：一旦 Worker 崩溃或卡死，`/health` 立即变 `503`，`heartbeat.rs` 连续探测失败后自动标记 `Unhealthy` 并按退避预算重启副本。
 
 ---
@@ -231,6 +231,6 @@ Postgres（`nebula-bff`）中 `engine_type` 均为无约束 `TEXT` 列并统一�
    - 投机验证每一步吐出的每个 Token 均严格等于 `M = K + 1` 目标前向在该位置的精确 `argmax`（首处草稿失配即截断并回滚尾部 KV 页与 GDN 状态）。
    - 在 `M = 1` 解码（`cuBLAS` GEMV + split-K Decode Attention）与 `M = K + 1` 验证（Tensor Core `tl.dot` / `b12x` 矩阵乘 + varlen Paged Attention）之间，当两个候选词的 BF16/FP8 logit 差 `< 1 ULP` 时可能翻转单个边缘平局词并导致后续自回归轨迹分叉；在无平局翻转的用例（如 `Qwen3.5` 含约 35 次草稿拒绝回滚的 187-token `json` 及双模型 `ngram`）上与 `none` 保持 100% 逐字符一致。
 
-4. **Nebula 全栈端到端合龙（`etcd` + `scheduler` + `node` + `router` + `gateway` + `zstep dspark K=5`）**：
+4. **Nebula 全栈端到端合龙（`MetaStore` + `scheduler` + `node` + `router` + `gateway` + `zstep dspark K=5`）**：
    - 经 `nebula-gateway` 流式请求实测 `code` **`235.5 tok/s`**、`ngram` **`396.5 tok/s`**、`apc` **`115.3 tok/s`**；
    - `nebula-node` 心跳写回 `/stats/`：`prefix_cache_hit_rate = 0.4927`（`10,624 / 21,562`）、`kv_cache_usage = 0.0`、`num_preemptions_total = 0`，引擎 `zstep:spec_decode_mean_acceptance_length = 3.994`。

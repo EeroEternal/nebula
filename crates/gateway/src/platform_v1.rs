@@ -22,9 +22,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use control::{
     callback_url_from_scale, callback_url_from_start, cluster_counts, create_async_operation,
     create_model, create_operation, create_pool, delete_pool, drain_node, drain_replica,
-    etcd_health, filter_canaries_by_model, get_canary, get_cluster_status, get_model,
-    get_model_deployment, get_operation, get_pool, get_slo, list_canaries, list_models, list_nodes,
-    list_pools, list_replicas, load_model, scale_model, start_model, stop_model, update_pool,
+    filter_canaries_by_model, get_canary, get_cluster_status, get_model, get_model_deployment,
+    get_operation, get_pool, get_slo, list_canaries, list_models, list_nodes, list_pools,
+    list_replicas, load_model, meta_health, scale_model, start_model, stop_model, update_pool,
     ComponentHealth, ComponentStatus, CreateModelRequest, CreatePoolRequest, DrainReplicaRequest,
     HealthSummary, OperationKind, OperationOptions, OperationStatus, ScaleDeploymentRequest,
     ServiceError, StartDeploymentRequest, UpdatePoolRequest,
@@ -118,7 +118,7 @@ pub async fn platform_health_summary(
         return resp;
     }
 
-    let etcd = etcd_health(&*st.store).await;
+    let meta = meta_health(&*st.store).await;
     let cluster = match cluster_counts(&*st.store).await {
         Ok(c) => c,
         Err(e) => return control_error(e),
@@ -153,7 +153,7 @@ pub async fn platform_health_summary(
             status: ComponentStatus::Ok,
             message: None,
         },
-        etcd,
+        meta,
         router,
         cluster,
     };

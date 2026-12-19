@@ -28,38 +28,20 @@ rustc --version
 cargo --version
 ```
 
-### 2. etcd
+### 2. MetaStore
 
-Nebula 使用 etcd 作为元数据存储。
-
-**下载和安装：**
+Nebula 使用内置 MetaStore（`crates/meta`），不需要安装任何外部数据库：
 
 ```bash
-# 创建 bin 目录（如果不存在）并确保在 PATH 中
-mkdir -p ~/bin
-echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
-source ~/.bashrc
+# 单机内嵌 WAL
+nebula serve meta --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
 
-# 下载 etcd (根据您的操作系统选择合适的版本)
-ETCD_VER=v3.5.12
-DOWNLOAD_URL=https://github.com/etcd-io/etcd/releases/download
-
-# Linux
-curl -L ${DOWNLOAD_URL}/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz -o /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz
-tar xzvf /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz -C /tmp
-cp /tmp/etcd-${ETCD_VER}-linux-amd64/etcd* ~/bin/
-
-# macOS
-curl -L ${DOWNLOAD_URL}/${ETCD_VER}/etcd-${ETCD_VER}-darwin-amd64.tar.gz -o /tmp/etcd-${ETCD_VER}-darwin-amd64.tar.gz
-tar xzvf /tmp/etcd-${ETCD_VER}-darwin-amd64.tar.gz -C /tmp
-cp /tmp/etcd-${ETCD_VER}-darwin-amd64/etcd* ~/bin/
+# 或直接构建独立 metad 二进制
+cargo build -p meta --bin metad
+./target/debug/metad --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
 ```
 
-**验证安装：**
-
-```bash
-etcd --version
-```
+默认客户端端点：`NEBULA_META_ENDPOINT=nebula://127.0.0.1:2380`。
 
 ### 3. protoc (Protocol Buffers Compiler)
 
@@ -103,7 +85,7 @@ cargo build --workspace --release
 
 ```bash
 ./scripts/ci.sh
-# 可选：release 构建 gateway/router/bff + mock 引擎冒烟（需 docker compose / etcd）
+# 可选：release 构建 gateway/router/bff + mock 引擎冒烟（需 docker compose / 本地 metad）
 RUN_SMOKE=1 ./scripts/ci.sh
 ```
 

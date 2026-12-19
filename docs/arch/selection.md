@@ -65,9 +65,9 @@
 
 | 方法 | 路径 | 作用 |
 |------|------|------|
-| `PUT/GET` | `/api/v2/model-profiles/{id}` | 可选持久化画像（etcd 最新值） |
+| `PUT/GET` | `/api/v2/model-profiles/{id}` | 可选持久化画像（MetaStore 最新值） |
 | `POST` | `/api/v2/selection/recommend` | Top-K 候选（含切换成本与打分明细） |
-| `POST` | `/api/v2/selection/draft` | 由候选生成 Deployment 草稿（不写 etcd） |
+| `POST` | `/api/v2/selection/draft` | 由候选生成 Deployment 草稿（不写 MetaStore） |
 | `POST` | `/api/v2/selection/apply` | Operator 确认后写 Deployment（半自动） |
 
 流水线：硬过滤（兼容/Capability）→ 召回 PerformanceProfile → 打分 → 切换成本惩罚 → Top-K。

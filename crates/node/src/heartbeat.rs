@@ -626,7 +626,7 @@ pub async fn heartbeat_loop(
                                 model_uid=%target.model_uid,
                                 replica_id=target.replica_id,
                                 error=%e,
-                                "failed to write /stats/ to etcd"
+                                "failed to write /stats/ to MetaStore"
                             );
                         }
                     }

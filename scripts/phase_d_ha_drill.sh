@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase D HA drill on a real GPU host (process multi-replica + etcd 3-node + nginx LB).
+# Phase D HA drill on a real GPU host (process multi-replica + MetaStore 3-node + nginx LB).
 # Designed for /data/nebula on bodesi@host with an existing single-replica stack.
 #
 # Usage (on remote):
@@ -15,7 +15,7 @@ NEBULA_ROOT="${NEBULA_ROOT:-/data/nebula}"
 BIN="$NEBULA_ROOT/target/release"
 LOG_DIR="$NEBULA_ROOT/logs/ha-drill"
 REPORT="$LOG_DIR/report.md"
-ETCD_EP="http://127.0.0.1:2379"
+META_EP="nebula://127.0.0.1:2380"
 MODEL_UID="${MODEL_UID:-gemma4_31b}"
 COMMIT_OR_BUILD="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 START_TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -70,13 +70,13 @@ write_report_header() {
 
 | 字段 | 值 |
 |------|-----|
-| 环境 | 真机 bodesi / 8×RTX 5090 / process multi-replica + docker etcd |
+| 环境 | 真机 bodesi / 8×RTX 5090 / process multi-replica + metad |
 | 主机 | $(hostname) ($(uname -r)) |
 | 执行 | phase_d_ha_drill.sh |
 | 开始 | $START_TS (UTC) |
 | 代码路径 | $NEBULA_ROOT |
 | 模型 | $MODEL_UID (vLLM docker) |
-| 基线拓扑 | 单 etcd + 单 gateway/router/scheduler/node → 扩为 HA 后演练 |
+| 基线拓扑 | 单 MetaStore + 单 gateway/router/scheduler/node → 扩为 HA 后演练 |
 
 ## 场景结果
 
@@ -100,8 +100,8 @@ log "Baseline health"
 GW=$(code http://127.0.0.1:8081/healthz)
 RT=$(code http://127.0.0.1:18081/healthz)
 SC=$(code http://127.0.0.1:18082/healthz)
-ET=$(code http://127.0.0.1:2379/health)
-log "gateway=$GW router=$RT scheduler=$SC etcd=$ET"
+ET=$(code nebula://127.0.0.1:2380/health)
+log "gateway=$GW router=$RT scheduler=$SC MetaStore=$ET"
 BASE_INF=$(inference_once)
 log "baseline inference http=$BASE_INF"
 echo "$BASE_INF" >"$LOG_DIR/baseline-infer.code"
@@ -110,7 +110,7 @@ if [ -f "$LOG_DIR/last-infer.json" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 1. Expand to multi-replica access + dual scheduler (keep same etcd)
+# 1. Expand to multi-replica access + dual scheduler (keep same MetaStore)
 # ---------------------------------------------------------------------------
 log "=== Expand control-plane to multi-replica ==="
 
@@ -143,14 +143,14 @@ sleep 1
 log "Starting router-a/b"
 nohup "$BIN/router" \
   --listen-addr 0.0.0.0:19081 \
-  --etcd-endpoint "$ETCD_EP" \
+  --meta-endpoint "$META_EP" \
   --model-uid "$MODEL_UID" \
   >"$LOG_DIR/router-a.log" 2>&1 &
 echo $! >"$LOG_DIR/router-a.pid"
 
 nohup "$BIN/router" \
   --listen-addr 0.0.0.0:19082 \
-  --etcd-endpoint "$ETCD_EP" \
+  --meta-endpoint "$META_EP" \
   --model-uid "$MODEL_UID" \
   >"$LOG_DIR/router-b.log" 2>&1 &
 echo $! >"$LOG_DIR/router-b.pid"
@@ -172,7 +172,7 @@ echo $! >"$LOG_DIR/gateway-b.pid"
 
 log "Starting scheduler-a/b"
 nohup "$BIN/scheduler" \
-  --etcd-endpoint "$ETCD_EP" \
+  --meta-endpoint "$META_EP" \
   --default-node-id node_gpu0 \
   --default-port 10814 \
   --listen-addr 0.0.0.0:18082 \
@@ -180,7 +180,7 @@ nohup "$BIN/scheduler" \
 echo $! >"$LOG_DIR/scheduler-a.pid"
 
 nohup "$BIN/scheduler" \
-  --etcd-endpoint "$ETCD_EP" \
+  --meta-endpoint "$META_EP" \
   --default-node-id node_gpu0 \
   --default-port 10814 \
   --listen-addr 0.0.0.0:18083 \
@@ -294,7 +294,7 @@ else
   append_row "杀 router 副本 (a)" "FAIL" "${RATE}%" "${RTO}ms" "$PROBE"
   RT_A_RES=FAIL
 fi
-nohup "$BIN/router" --listen-addr 0.0.0.0:19081 --etcd-endpoint "$ETCD_EP" --model-uid "$MODEL_UID" >"$LOG_DIR/router-a.log" 2>&1 &
+nohup "$BIN/router" --listen-addr 0.0.0.0:19081 --meta-endpoint "$META_EP" --model-uid "$MODEL_UID" >"$LOG_DIR/router-a.log" 2>&1 &
 echo $! >"$LOG_DIR/router-a.pid"
 sleep 1
 
@@ -340,10 +340,10 @@ fi
 
 # resurrect old leader (fencing: should become follower 503)
 if [ "$LEADER_PORT" = "18082" ]; then
-  nohup "$BIN/scheduler" --etcd-endpoint "$ETCD_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18082 >"$LOG_DIR/scheduler-a.log" 2>&1 &
+  nohup "$BIN/scheduler" --meta-endpoint "$META_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18082 >"$LOG_DIR/scheduler-a.log" 2>&1 &
   echo $! >"$LOG_DIR/scheduler-a.pid"
 else
-  nohup "$BIN/scheduler" --etcd-endpoint "$ETCD_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18083 >"$LOG_DIR/scheduler-b.log" 2>&1 &
+  nohup "$BIN/scheduler" --meta-endpoint "$META_EP" --default-node-id node_gpu0 --default-port 10814 --listen-addr 0.0.0.0:18083 >"$LOG_DIR/scheduler-b.log" 2>&1 &
   echo $! >"$LOG_DIR/scheduler-b.pid"
 fi
 sleep 3
@@ -362,66 +362,44 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5. etcd 3-node standalone cluster survival (parallel docker)
+# 5. MetaStore 3-node Raft survival (local metad processes)
 # ---------------------------------------------------------------------------
-log "=== Scenario: etcd 3-node member kill (standalone docker cluster) ==="
-ETCD_NET=nebula-ha-etcd-net
-docker network create "$ETCD_NET" 2>/dev/null || true
-for n in 1 2 3; do docker rm -f "ha-etcd$n" 2>/dev/null || true; done
-
-docker run -d --name ha-etcd1 --net "$ETCD_NET" \
-  -p 12379:2379 \
-  quay.io/coreos/etcd:v3.5.16 \
-  /usr/local/bin/etcd --name etcd1 \
-  --data-dir /etcd-data \
-  --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://ha-etcd1:2379 \
-  --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://ha-etcd1:2380 \
-  --initial-cluster etcd1=http://ha-etcd1:2380,etcd2=http://ha-etcd2:2380,etcd3=http://ha-etcd3:2380 \
-  --initial-cluster-token nebula-ha-drill --initial-cluster-state new >/dev/null
-
-docker run -d --name ha-etcd2 --net "$ETCD_NET" \
-  -p 12380:2379 \
-  quay.io/coreos/etcd:v3.5.16 \
-  /usr/local/bin/etcd --name etcd2 \
-  --data-dir /etcd-data \
-  --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://ha-etcd2:2379 \
-  --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://ha-etcd2:2380 \
-  --initial-cluster etcd1=http://ha-etcd1:2380,etcd2=http://ha-etcd2:2380,etcd3=http://ha-etcd3:2380 \
-  --initial-cluster-token nebula-ha-drill --initial-cluster-state new >/dev/null
-
-docker run -d --name ha-etcd3 --net "$ETCD_NET" \
-  -p 12381:2379 \
-  quay.io/coreos/etcd:v3.5.16 \
-  /usr/local/bin/etcd --name etcd3 \
-  --data-dir /etcd-data \
-  --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://ha-etcd3:2379 \
-  --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls http://ha-etcd3:2380 \
-  --initial-cluster etcd1=http://ha-etcd1:2380,etcd2=http://ha-etcd2:2380,etcd3=http://ha-etcd3:2380 \
-  --initial-cluster-token nebula-ha-drill --initial-cluster-state new >/dev/null
-
+log "=== Scenario: MetaStore 3-node Raft member kill (local metad processes) ==="
+META_NET_PIDS_FILE="$LOG_DIR/meta-raft.pids"
+: >"$META_NET_PIDS_FILE"
+PEERS="1=http://127.0.0.1:12379,2=http://127.0.0.1:12380,3=http://127.0.0.1:12381"
+rm -rf "$LOG_DIR/meta-raft-data"
+for id in 1 2 3; do
+  port=$((12378 + id))
+  mkdir -p "$LOG_DIR/meta-raft-data/$id"
+  nohup "$BIN/metad" --node-id "$id" --peers "$PEERS" --bootstrap \
+    --listen "127.0.0.1:$port" --data-dir "$LOG_DIR/meta-raft-data/$id" \
+    >"$LOG_DIR/metad-raft-$id.log" 2>&1 &
+  echo $! >>"$META_NET_PIDS_FILE"
+done
 sleep 5
-ETCDCTL="docker exec ha-etcd1 etcdctl"
-if $ETCDCTL endpoint health --cluster 2>"$LOG_DIR/etcd-health-before.txt"; then
-  log "etcd3 cluster healthy before kill"
+META_CLUSTER_EP="nebula://127.0.0.1:12379,nebula://127.0.0.1:12380,nebula://127.0.0.1:12381"
+META_CTL="$NEBULA_ROOT/scripts/meta_ctl.py --endpoints=$META_CLUSTER_EP"
+if $META_CTL endpoint health 2>"$LOG_DIR/MetaStore-health-before.txt"; then
+  log "MetaStore3 cluster healthy before kill"
 else
-  log "WARN etcd cluster health check noisy; continue"
-  cat "$LOG_DIR/etcd-health-before.txt" || true
+  log "WARN MetaStore cluster health check noisy; continue"
+  cat "$LOG_DIR/MetaStore-health-before.txt" || true
 fi
-# write key
-$ETCDCTL put /ha-drill/ping ok >/dev/null
-docker stop ha-etcd3 >/dev/null
+$META_CTL put /ha-drill/ping ok >/dev/null
+kill "$(sed -n '3p' "$META_NET_PIDS_FILE")" 2>/dev/null || true
 sleep 2
-GET_VAL=$($ETCDCTL get /ha-drill/ping --print-value-only 2>/dev/null || echo FAIL)
-HEALTH_AFTER=$($ETCDCTL endpoint health --cluster 2>&1 | tee "$LOG_DIR/etcd-health-after.txt" || true)
-log "after kill etcd3: get=$GET_VAL"
+GET_VAL=$($META_CTL get /ha-drill/ping --print-value-only 2>/dev/null || echo FAIL)
+HEALTH_AFTER=$($META_CTL endpoint health 2>&1 | tee "$LOG_DIR/MetaStore-health-after.txt" || true)
+log "after kill MetaStore member 3: get=$GET_VAL"
 if [ "$GET_VAL" = "ok" ]; then
-  append_row "杀 etcd 单节点 (成员3)" "PASS" "n/a" "~2s" "standalone 3-node; get still ok; 生产控制面仍用单节点 nebula-etcd"
-  ETCD_RES=PASS
+  append_row "杀 MetaStore 单节点 (成员3)" "PASS" "n/a" "~2s" "3-node Raft; get still ok"
+  META_RES=PASS
 else
-  append_row "杀 etcd 单节点 (成员3)" "FAIL" "n/a" "n/a" "get=$GET_VAL"
-  ETCD_RES=FAIL
+  append_row "杀 MetaStore 单节点 (成员3)" "FAIL" "n/a" "n/a" "get=$GET_VAL"
+  META_RES=FAIL
 fi
-docker start ha-etcd3 >/dev/null || true
+while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$META_NET_PIDS_FILE"
 
 # ---------------------------------------------------------------------------
 # 6. GPU node offline (stop node briefly; keep vLLM container)
@@ -433,13 +411,13 @@ if [ -z "$NODE_PID" ]; then
   NODE_RES=SKIP
 else
   # snapshot endpoints
-  docker exec nebula-etcd etcdctl get --prefix /endpoints/ >"$LOG_DIR/endpoints-before-node-stop.txt" 2>/dev/null || true
+  "$NEBULA_ROOT/scripts/meta_ctl.py" --endpoints="$META_EP" get --prefix /endpoints/ >"$LOG_DIR/endpoints-before-node-stop.txt" 2>/dev/null || true
   kill "$NODE_PID" 2>/dev/null || true
   t0=$(date +%s)
   # wait until node status lease expires / endpoints drop (lease often ~10-30s)
   DROPPED=0
   for i in $(seq 1 60); do
-    NODES=$(docker exec nebula-etcd etcdctl get --prefix --keys-only /nodes/ 2>/dev/null | wc -l || echo 0)
+    NODES=$("$NEBULA_ROOT/scripts/meta_ctl.py" --endpoints="$META_EP" get --prefix --keys-only /nodes/ 2>/dev/null | wc -l || echo 0)
     if [ "${NODES// /}" = "0" ]; then DROPPED=1; break; fi
     sleep 1
   done
@@ -452,7 +430,7 @@ else
   # restart node
   nohup "$BIN/node" \
     --node-id node_gpu0 \
-    --etcd-endpoint "$ETCD_EP" \
+    --meta-endpoint "$META_EP" \
     --vllm-docker-image vllm/vllm-openai:v0.22.1-cu129 \
     --vllm-model-dir /data/models \
     --vllm-port 10814 \
@@ -463,9 +441,9 @@ else
   # wait re-register
   REJOIN=0
   for i in $(seq 1 60); do
-    if docker exec nebula-etcd etcdctl get /nodes/node_gpu0/status >/dev/null 2>&1; then
+    if "$NEBULA_ROOT/scripts/meta_ctl.py" --endpoints="$META_EP" get /nodes/node_gpu0/status >/dev/null 2>&1; then
       # non-empty
-      VAL=$(docker exec nebula-etcd etcdctl get /nodes/node_gpu0/status --print-value-only 2>/dev/null | head -c 20 || true)
+      VAL=$("$NEBULA_ROOT/scripts/meta_ctl.py" --endpoints="$META_EP" get /nodes/node_gpu0/status --print-value-only 2>/dev/null | head -c 20 || true)
       if [ -n "$VAL" ]; then REJOIN=1; break; fi
     fi
     sleep 1
@@ -507,8 +485,8 @@ cat >>"$REPORT" <<EOF
 - gateway 直连: a=\`$(code http://127.0.0.1:18091/healthz)\` b=\`$(code http://127.0.0.1:18092/healthz)\`
 - router 直连: a=\`$(code http://127.0.0.1:19081/healthz)\` b=\`$(code http://127.0.0.1:19082/healthz)\`
 - scheduler healthz: a=\`$(code http://127.0.0.1:18082/healthz)\` b=\`$(code http://127.0.0.1:18083/healthz)\`（leader=200 follower=503）
-- 生产 etcd: 单节点 docker \`nebula-etcd\`（客户端单 endpoint）
-- 并行 etcd 3 节点演练: docker \`ha-etcd1/2/3\` on 12379-12381
+- 生产 MetaStore: 单节点 docker \`nebula-MetaStore\`（客户端单 endpoint）
+- 并行 MetaStore 3 节点演练: docker \`ha-MetaStore1/2/3\` on 12379-12381
 - 日志目录: \`$LOG_DIR\`
 
 ## 拓扑（演练后）
@@ -516,15 +494,15 @@ cat >>"$REPORT" <<EOF
 \`\`\`
 Client → nginx:8081 → gateway-a:18091 / gateway-b:18092
                     → nginx:18081 → router-a:19081 / router-b:19082 → engine :10815
-scheduler-a:18082 + scheduler-b:18083  (etcd election)
-node:9091 + etcd:2379 (nebula-etcd)
+scheduler-a:18082 + scheduler-b:18083  (MetaStore election)
+node:9091 + MetaStore:2380 (metad)
 \`\`\`
 
 ## 问题与跟进
 
-1. 生产控制面 etcd 仍为单节点 \`nebula-etcd\`；3 节点存活验证在并行集群完成。下一步：迁移生产 etcd 至 3 节点 + 客户端多 endpoint（已在源码支持逗号分隔）。
+1. 生产控制面 MetaStore 仍为单节点 \`nebula-MetaStore\`；3 节点存活验证在并行集群完成。下一步：迁移生产 MetaStore 至 3 节点 + 客户端多 endpoint（已在源码支持逗号分隔）。
 2. BFF 未部署，接入面 bff 多副本未演练。
-3. 本机二进制为演练前已编译版本；多 endpoint 客户端需 release 重编后切入生产 etcd 集群。
+3. 本机二进制为演练前已编译版本；多 endpoint 客户端需 release 重编后切入生产 MetaStore 集群。
 4. GPU 节点演练仅停 agent，未销毁 vLLM 容器（验证故障域隔离）。
 
 ## 结论
@@ -533,11 +511,11 @@ node:9091 + etcd:2379 (nebula-etcd)
 |----|------|
 | 接入单副本故障可容忍 (gateway/router) | ${GW_A_RES:-?}/${RT_A_RES:-?} |
 | scheduler 切换 + fencing | ${SCH_RES:-?}/${FENCE_RES:-?} |
-| etcd 多数派存活 | ${ETCD_RES:-?} |
+| MetaStore 多数派存活 | ${META_RES:-?} |
 | GPU node agent 下线/恢复 | ${NODE_RES:-?} |
 | 是否满足 ha_roadmap Definition of Done | 见下 |
 
-**Definition of Done 评估：** 接入多副本与 scheduler HA/fencing 在真机验证通过；etcd 3 节点能力在并行集群验证通过，**生产数据面仍单 etcd**，完整 DoD 需完成生产 etcd 迁移后再签。BFF HA 本环境 SKIP。
+**Definition of Done 评估：** 接入多副本与 scheduler HA/fencing 在真机验证通过；MetaStore 3 节点能力在并行集群验证通过，**生产数据面仍单 MetaStore**，完整 DoD 需完成生产 MetaStore 迁移后再签。BFF HA 本环境 SKIP。
 
 - 开始: $START_TS
 - 结束: $END_TS

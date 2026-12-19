@@ -2,7 +2,6 @@ pub mod cache;
 pub mod command;
 pub mod election;
 pub mod engine;
-pub mod etcd;
 pub mod handle;
 pub mod memory;
 pub mod protocol;
@@ -20,7 +19,6 @@ pub use election::{
     election_step, run_election_loop, ElectionConfig, LeaderGate, SCHEDULER_ELECTION_KEY,
 };
 pub use engine::{LocalMetaConfig, LocalMetaStore};
-pub use etcd::EtcdMetaStore;
 pub use handle::MetaStoreHandle;
 pub use memory::MemoryMetaStore;
 #[cfg(feature = "raft")]

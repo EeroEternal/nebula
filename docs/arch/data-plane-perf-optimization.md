@@ -8,8 +8,8 @@
 
 ## 1. 背景与问题定义
 
-Nebula 采用 Rust + etcd 构建，架构上天然实现了「控制面与数据面解耦」：
-- **控制面**：通过 etcd watch、PlacementPlan CAS 与 NodeActor 进行声明式生命周期管理；
+Nebula 采用 Rust + MetaStore 构建，架构上天然实现了「控制面与数据面解耦」：
+- **控制面**：通过 MetaStore watch、PlacementPlan CAS 与 NodeActor 进行声明式生命周期管理；
 - **数据面**：以无锁 DashMap 内存选路结合 HTTP 反向代理（`Engine-Passthrough`）直达后端推理引擎（vLLM / SGLang）。
 
 在常规请求下，Nebula 已经规避了传统 Python Actor 控制面的跨进程调度阻塞。但在对比**直连 vLLM 裸引擎**的极限压测场景（如 8K/200K 长上下文、30~70 高并发压测）下，当前代码实现仍存在进一步榨干性能、追求与裸引擎零差距（<1%）的优化空间。
@@ -59,7 +59,7 @@ Client ------> [ Gateway (内嵌 In-Process Router) ] (HTTP) --------> [ vLLM En
 ```
 
 - **实施细节**：
-  1. `nebula-gateway` 直接在进程内初始化 `Arc<Router>`，并在后台启动与 etcd 同步的 `endpoints_sync_loop` / `stats_sync_loop`；
+  1. `nebula-gateway` 直接在进程内初始化 `Arc<Router>`，并在后台启动与 MetaStore 同步的 `endpoints_sync_loop` / `stats_sync_loop`；
   2. 请求到达 Gateway 完成鉴权与门控后，直接调用 `router.route(&ctx, &model_uid)` 进行内存原子选路（微秒级），直接获得选中的 `EndpointInfo`；
   3. Gateway 越过内部 HTTP hop 直接打向目标引擎 `endpoint.url`；引擎出站统一走 `nebula_common::UpstreamTransport` 契约（默认 `reqwest` 实现，`NEBULA_UPSTREAM_TRANSPORT=xlite` 可换装，见 issue #80）。
 - **收益**：直接砍掉 1 次内部 HTTP RTT，消除全部内部网络转发损耗。
@@ -89,7 +89,7 @@ Client ------> [ Gateway (内嵌 In-Process Router) ] (HTTP) --------> [ vLLM En
    $$Score = \alpha \cdot \text{ActiveRequests} + \beta \cdot \text{KVCacheUsage} + \gamma \cdot \text{WaitingReqs}$$
 2. **结合 Prefix Cache 亲和性**：
    - 当请求包含较长相同 System Prompt 时，通过哈希指纹（Prompt Hash Affinity）优先将请求调度至已有对应 KV Cache 的副本，大幅降低 Prefill 计算量。
-   - 加权输入为规范化 `EndpointSignals`（none 模式即今日 etcd `/stats/`），不在代理循环里解析外部控制面的 KV 事件总线或 EPP 分数。见 [`control-plane-adapters.md`](./control-plane-adapters.md) §11。
+   - 加权输入为规范化 `EndpointSignals`（none 模式即今日 MetaStore `/stats/`），不在代理循环里解析外部控制面的 KV 事件总线或 EPP 分数。见 [`control-plane-adapters.md`](./control-plane-adapters.md) §11。
 
 ---
 
@@ -105,4 +105,4 @@ Client ------> [ Gateway (内嵌 In-Process Router) ] (HTTP) --------> [ vLLM En
 
 ## 5. 总结
 
-Nebula 凭借 Rust 的高性能异步运行时与 etcd 声明式模型，已经在控制面和数据面奠定了远优于传统 Python Actor 的技术优势。通过本次**架构折叠（嵌入式 Router）**与**零拷贝流式转发**，Nebula 将能够彻底抹平与裸 vLLM 引擎的性能差距，达到极近裸金属的吞吐与延迟。
+Nebula 凭借 Rust 的高性能异步运行时与 MetaStore 声明式模型，已经在控制面和数据面奠定了远优于传统 Python Actor 的技术优势。通过本次**架构折叠（嵌入式 Router）**与**零拷贝流式转发**，Nebula 将能够彻底抹平与裸 vLLM 引擎的性能差距，达到极近裸金属的吞吐与延迟。

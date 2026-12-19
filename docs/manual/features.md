@@ -1,6 +1,6 @@
 # Nebula 核心特性与能力全景（v2.1）
 
-Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL、零 etcd 强依赖**大模型推理编排平台，面向从单卡研发机到千卡/万卡 GPU/NPU 集群的全生命周期运维与高性能推理调度。
+Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL、零 MetaStore 强依赖**大模型推理编排平台，面向从单卡研发机到千卡/万卡 GPU/NPU 集群的全生命周期运维与高性能推理调度。
 
 ---
 
@@ -9,7 +9,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 | 能力域 | 核心特性 | 入口 / 组件 |
 |---|---|---|
 | **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,kv,scheduler,router,gateway,node,mcp}` |
-| **可插拔 MetaStore & HA** | 内存 / CRC32 WAL+Snapshot / 3 节点 OpenRaft 共识 / Watch Fan-out Proxy / etcd 兼容 | `crates/meta`、`nebula serve meta`、`nebula meta` |
+| **可插拔 MetaStore & HA** | 内存 / CRC32 WAL+Snapshot / 3 节点 OpenRaft 共识 / Watch Fan-out Proxy | `crates/meta`、`nebula serve meta`、`nebula meta` |
 | **多引擎与异构算力** | 统一纳管 **vLLM / SGLang / xengine / TokenSpeed**；支持 CUDA、Ascend NPU、T-Head PPU SAIL | `crates/node`、`crates/k8s-controller`、`HardwarePool` |
 | **原生 Rust 分层 KV 缓存** | L1 DRAM + L2 NVMe 真实 KV 存储、跨副本零拷贝前缀去重与共享读、Pin/Unpin 租约、租户配额 | `crates/kv`、`nebula serve kv`、`nebula kv` |
 | **状态感知路由与 PD 分离** | 最长前缀匹配、`sha256_cbor` 哈希对齐、会话亲和与软逃逸、Tool-Pause L1 钉死、`pd_split` | `crates/router`、`nebula observe kv` |
@@ -21,7 +21,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 
 ## 1. 单二进制无头控制面（Zero External Dependencies）
 
-- **一键本地起全栈**：`nebula up` 在单个进程内同时启动 WAL MetaStore、Scheduler 与内置 Router 的 Gateway，无需安装 PostgreSQL、etcd 或前端服务。
+- **一键本地起全栈**：`nebula up` 在单个进程内同时启动 WAL MetaStore、Scheduler 与内置 Router 的 Gateway，无需安装 PostgreSQL、MetaStore 或前端服务。
 - **按角色独立部署**：生产环境可通过同一个 `nebula` 二进制按角色拆分进程部署（`nebula serve meta`、`kv`、`scheduler`、`router`、`gateway`、`node`、`mcp`）。
 - **多集群上下文管理**：通过 `nebula context set/use/list` 在 `~/.config/nebula/contexts.json` 中切换开发、测试与生产集群。
 - **Shell 补全**：`nebula completions <bash|zsh|fish|powershell|elvish>` 一键生成自动补全脚本。
@@ -35,7 +35,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
   1. **纯内存模式**：临时开发/测试零盘开销。
   2. **单机持久化 WAL + Snapshot**：CRC32 校验追加写日志，重启秒级恢复。
   3. **3 节点 OpenRaft 高可用集群**：自动选主、日志复制与节点故障切换；`/stats/`、`/download_progress/` 等高频临时遥测默认走非持久化快速通道，不拖慢 Raft 状态机。
-  4. **Watch Fan-out Proxy + 前缀路由分片**：通过 `--proxy-upstream` 部署无状态扇出代理层并本地镜像热前缀，将千级/万级节点 Watch 连接从共识层隔离；支持通过 `--route prefix=uri` 拆分冷热分片，同时保留原生 `etcd://` 后端兼容。
+  4. **Watch Fan-out Proxy + 前缀路由分片**：通过 `--proxy-upstream` 部署无状态扇出代理层并本地镜像热前缀，将千级/万级节点 Watch 连接从共识层隔离；支持通过 `--route prefix=uri` 拆分冷热分片，同时保留原生 `nebula://` 后端兼容。
 
 ---
 

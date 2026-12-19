@@ -16,9 +16,9 @@
 #
 # Env:
 #   RUN_SMOKE=1   also build release binaries and run mock-engine smoke
-#                 (needs docker compose / etcd, see scripts/ci_smoke.sh)
+#                 (needs docker compose / MetaStore, see scripts/ci_smoke.sh)
 #   RUN_HA_QUOTA=1 also run the two-Gateway cluster-quota drill
-#                 (needs etcd/etcdctl on PATH, see scripts/ha_quota_drill.sh)
+#                 (needs MetaStore/meta_ctl.py on PATH, see scripts/ha_quota_drill.sh)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -48,14 +48,14 @@ echo "========== benchmark protocol tests =========="
 python3 -m unittest discover -s scripts/benchmark -p 'test_*.py'
 
 if [ "${RUN_HA_QUOTA:-0}" = "1" ]; then
-  echo "========== HA cluster-quota drill (issue #68, needs etcd on PATH) =========="
+  echo "========== HA cluster-quota drill (issue #68, needs MetaStore on PATH) =========="
   cargo build -p gateway
   ./scripts/ha_quota_drill.sh
 fi
 
 if [ "${RUN_SMOKE:-0}" = "1" ]; then
   echo "========== smoke (mock engine) =========="
-  cargo build --release -p gateway -p router
+  cargo build --release -p gateway -p router -p meta
   ./scripts/ci_smoke.sh
 fi
 

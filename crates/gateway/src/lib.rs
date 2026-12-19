@@ -90,7 +90,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     })?;
     tracing::info!(transport = upstream.name(), "upstream transport");
 
-    let store = meta::MetaStoreHandle::connect(&args.common.etcd_endpoints())
+    let store = meta::MetaStoreHandle::connect(&args.common.meta_endpoints())
         .await
         .map_err(|e| {
             tracing::error!(error=%e, "failed to connect to meta store");

@@ -3,7 +3,7 @@
 | 字段 | 值 |
 |------|-----|
 | 日期 | 2026-10-26 |
-| 环境 | 单机（Arch / Linux 7.2.5），**真实进程**：1 etcd 3.7.2 + 1 mock 引擎 + 2 nebula-gateway |
+| 环境 | 单机（Arch / Linux 7.2.5），**真实进程**：1 MetaStore 3.7.2 + 1 mock 引擎 + 2 nebula-gateway |
 | 代码 | `feat(common,gateway): cluster tenant quotas no longer multiply by the Gateway count`（`target/debug` 构建） |
 | 复现 | `cargo build -p nebula-gateway && ./scripts/ha_quota_drill.sh` |
 | 原始日志 | `logs/ha-quota-drill/`（`/logs/` 已 gitignore） |
@@ -14,10 +14,10 @@
 curl ─┬─▶ gateway-A 127.0.0.1:18091 ─┬─▶ mock engine 127.0.0.1:19999
       └─▶ gateway-B 127.0.0.1:18092 ─┘
                      │
-                etcd 127.0.0.1:12379  (/tenants/{rps,conc,tiny})
+                MetaStore 127.0.0.1:12380  (/tenants/{rps,conc,tiny})
 ```
 
-两个 Gateway 都是独立进程、各自直连同一 etcd、共享同一份租户配置；`NEBULA_MULTI_TENANT=1` +
+两个 Gateway 都是独立进程、各自直连同一 MetaStore、共享同一份租户配置；`NEBULA_MULTI_TENANT=1` +
 `NEBULA_AUTH_TOKENS=rps-token:operator:rps,...` 把 token 绑到租户。`NEBULA_GATEWAY_QUOTA_MEMBERS`
 只在两次运行之间变化。
 
@@ -42,7 +42,7 @@ curl ─┬─▶ gateway-A 127.0.0.1:18091 ─┬─▶ mock engine 127.0.0.1:1
 ## 这个演练证明了什么 / 没证明什么
 
 **证明了**：多 Gateway 下租户 RPS / 并发配额不再按副本数翻倍；拒绝码与 `x-nebula-deny-code` 稳定；
-准入路径无 etcd/PG 调用（进程内纯算术，etcd 只在启动时读 `/tenants/`）；流式请求的并发槽覆盖
+准入路径无 MetaStore/PG 调用（进程内纯算术，MetaStore 只在启动时读 `/tenants/`）；流式请求的并发槽覆盖
 整个响应生命周期；`limit < N` 的严格行为符合文档。
 
 **没证明**（未覆盖，仍属 #68 未完成部分）：
@@ -51,4 +51,4 @@ curl ─┬─▶ gateway-A 127.0.0.1:18091 ─┬─▶ mock engine 127.0.0.1:1
   「扩缩 Gateway 自动重分片」和「成员变化时旧 permit 的过期/释放」都没有验证 —— 相关代码也不存在。
 - 单 Gateway 崩溃后的重分片/再分配未验证（当前设计下可用量掉到 `(N-1)/N`，不自动补回）。
 - 引擎级队列额度（`NEBULA_GATEWAY_QUEUE_MAX_CONCURRENCY`）仍是 per-Gateway，本演练未涉及。
-- 单机多进程不等于多机：未覆盖 xLB、跨机时钟/网络抖动、etcd 抖动下的降级路径。
+- 单机多进程不等于多机：未覆盖 xLB、跨机时钟/网络抖动、MetaStore 抖动下的降级路径。

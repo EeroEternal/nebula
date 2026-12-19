@@ -45,7 +45,7 @@ pub enum ServingTopologyKind {
     Replicated,
 }
 
-/// Persisted per-replica capability snapshot (etcd `/capabilities/{model_uid}/{replica_id}`).
+/// Persisted per-replica capability snapshot (MetaStore `/capabilities/{model_uid}/{replica_id}`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReplicaCapability {
     pub model_uid: String,

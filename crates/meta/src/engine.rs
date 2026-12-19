@@ -6,7 +6,7 @@
 //! - Bounded ring buffer of recent `WatchEvent`s so `watch_prefix(prefix, Some(rev))`
 //!   replays missed deltas seamlessly before switching to live broadcast events.
 //!   If a watcher falls behind the retained ring window, the stream closes cleanly
-//!   so callers resync via `list_prefix_snapshot` (matching etcd compaction semantics).
+//!   so callers resync via `list_prefix_snapshot` (matching MetaStore compaction semantics).
 //! - Native shared leases & per-key TTLs with deterministic expiry commands.
 //! - Optional `ephemeral_prefixes`: writes under those prefixes skip durable WAL
 //!   append (hot/cold separation for high-frequency telemetry like `/stats/`).
@@ -625,7 +625,7 @@ impl MetaStore for LocalMetaStore {
         };
 
         if compacted {
-            // Closing the stream immediately mirrors etcd's watch cancel on compaction,
+            // Closing the stream immediately mirrors MetaStore's watch cancel on compaction,
             // prompting the caller to resync via `list_prefix_snapshot`.
             drop(tx);
             return Ok(Box::pin(ReceiverStream::new(rx)));

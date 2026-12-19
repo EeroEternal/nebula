@@ -59,7 +59,7 @@
 
 ### 5.3 索引与请求侧
 
-- `PrefixIndex`：内存 DashMap `(model_uid, hash) → (replica, last_seen)`；TTL 默认 300s（`NEBULA_ROUTER_PREFIX_TTL_MS`），30s 扫一次；可丢可重建，不进 etcd。
+- `PrefixIndex`：内存 DashMap `(model_uid, hash) → (replica, last_seen)`；TTL 默认 300s（`NEBULA_ROUTER_PREFIX_TTL_MS`），30s 扫一次；可丢可重建，不进 MetaStore。
 - 请求侧：`Router::body_prompt_hashes()` 仅对 `/v1/completions` 的 `prompt` 字段精确分词（tokenizer 从 `NEBULA_ROUTER_TOKENIZER_DIR/<model_name|model_uid>/tokenizer.json` 加载，带缓存）。
 - **shortcut**: chat bodies 不 hash（引擎侧 chat template 渲染后 token 序列与裸拼接不一致，硬算必 miss）；等 router 能渲染 chat template 时升级。会话内亲和由既有 session_affinity 覆盖。
 

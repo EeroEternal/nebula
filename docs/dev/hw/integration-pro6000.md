@@ -6,7 +6,7 @@
 
 ## 拓扑
 
-控制面：etcd（单节点）+ gateway / router / scheduler / node / bff。  
+控制面：MetaStore（单节点）+ gateway / router / scheduler / node / bff。  
 推理引擎：vLLM `qwen15_moe_vllm`（GPU 0,1 :10826）+ SGLang `qwen15_moe_sglang`（GPU 6,7 :10825），模型 Qwen1.5-MoE-A2.7B-Chat。
 
 Gateway：`NEBULA_AUTH_DISABLED=0`，Postgres API Key（`dev-token`）；Platform 读写在 `/platform/v1`。

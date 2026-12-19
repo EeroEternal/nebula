@@ -97,7 +97,7 @@ pub async fn image_manager_loop(
 }
 
 /// Pull an image if it is not already present locally.
-/// Reports status to etcd under `/image_status/{node_id}/{image_id}`.
+/// Reports status to MetaStore under `/image_status/{node_id}/{image_id}`.
 async fn pull_if_missing(
     store: MetaStoreHandle,
     node_id: String,
@@ -196,7 +196,7 @@ async fn docker_pull(image: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Report image pull status to etcd (node-ephemeral, shared lease).
+/// Report image pull status to MetaStore (node-ephemeral, shared lease).
 async fn report_status(
     store: &MetaStoreHandle,
     node_id: &str,

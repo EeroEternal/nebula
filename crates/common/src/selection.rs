@@ -26,7 +26,7 @@ pub enum ModelArchitecture {
 
 /// Static/derived model traits used as selection input.
 ///
-/// etcd (optional): `/model_profiles/{profile_id}`
+/// MetaStore (optional): `/model_profiles/{profile_id}`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelProfile {
     pub profile_id: String,
