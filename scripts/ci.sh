@@ -16,7 +16,7 @@
 #
 # Env:
 #   RUN_SMOKE=1   also build release binaries and run mock-engine smoke
-#                 (needs docker compose / MetaStore, see scripts/ci_smoke.sh)
+#                 (uses a local metad process, see scripts/ci_smoke.sh)
 #   RUN_HA_QUOTA=1 also run the two-Gateway cluster-quota drill
 #                 (needs MetaStore/meta_ctl.py on PATH, see scripts/ha_quota_drill.sh)
 set -euo pipefail
@@ -57,6 +57,7 @@ if [ "${RUN_SMOKE:-0}" = "1" ]; then
   echo "========== smoke (mock engine) =========="
   cargo build --release -p gateway -p router -p meta
   ./scripts/ci_smoke.sh
+  bash scripts/test_meta_quorum.sh
 fi
 
 echo "========== local CI ok =========="

@@ -365,41 +365,13 @@ fi
 # 5. MetaStore 3-node Raft survival (local metad processes)
 # ---------------------------------------------------------------------------
 log "=== Scenario: MetaStore 3-node Raft member kill (local metad processes) ==="
-META_NET_PIDS_FILE="$LOG_DIR/meta-raft.pids"
-: >"$META_NET_PIDS_FILE"
-PEERS="1=http://127.0.0.1:12379,2=http://127.0.0.1:12380,3=http://127.0.0.1:12381"
-rm -rf "$LOG_DIR/meta-raft-data"
-for id in 1 2 3; do
-  port=$((12378 + id))
-  mkdir -p "$LOG_DIR/meta-raft-data/$id"
-  nohup "$BIN/metad" --node-id "$id" --peers "$PEERS" --bootstrap \
-    --listen "127.0.0.1:$port" --data-dir "$LOG_DIR/meta-raft-data/$id" \
-    >"$LOG_DIR/metad-raft-$id.log" 2>&1 &
-  echo $! >>"$META_NET_PIDS_FILE"
-done
-sleep 5
-META_CLUSTER_EP="nebula://127.0.0.1:12379,nebula://127.0.0.1:12380,nebula://127.0.0.1:12381"
-META_CTL="$NEBULA_ROOT/scripts/meta_ctl.py --endpoints=$META_CLUSTER_EP"
-if $META_CTL endpoint health 2>"$LOG_DIR/MetaStore-health-before.txt"; then
-  log "MetaStore3 cluster healthy before kill"
-else
-  log "WARN MetaStore cluster health check noisy; continue"
-  cat "$LOG_DIR/MetaStore-health-before.txt" || true
-fi
-$META_CTL put /ha-drill/ping ok >/dev/null
-kill "$(sed -n '3p' "$META_NET_PIDS_FILE")" 2>/dev/null || true
-sleep 2
-GET_VAL=$($META_CTL get /ha-drill/ping --print-value-only 2>/dev/null || echo FAIL)
-HEALTH_AFTER=$($META_CTL endpoint health 2>&1 | tee "$LOG_DIR/MetaStore-health-after.txt" || true)
-log "after kill MetaStore member 3: get=$GET_VAL"
-if [ "$GET_VAL" = "ok" ]; then
-  append_row "杀 MetaStore 单节点 (成员3)" "PASS" "n/a" "~2s" "3-node Raft; get still ok"
+meta_start=$SECONDS
+if NEBULA_BIN_DIR="$BIN" bash "$NEBULA_ROOT/scripts/test_meta_quorum.sh" >"$LOG_DIR/meta-raft.log" 2>&1; then
   META_RES=PASS
 else
-  append_row "杀 MetaStore 单节点 (成员3)" "FAIL" "n/a" "n/a" "get=$GET_VAL"
   META_RES=FAIL
 fi
-while read -r pid; do kill "$pid" 2>/dev/null || true; done <"$META_NET_PIDS_FILE"
+append_row "杀 MetaStore 单节点 (成员3)" "$META_RES" "n/a" "$((SECONDS-meta_start))s" "故障后写入并在两个存活节点验证，见 meta-raft.log"
 
 # ---------------------------------------------------------------------------
 # 6. GPU node offline (stop node briefly; keep vLLM container)
@@ -515,7 +487,7 @@ node:9091 + MetaStore:2380 (metad)
 | GPU node agent 下线/恢复 | ${NODE_RES:-?} |
 | 是否满足 ha_roadmap Definition of Done | 见下 |
 
-**Definition of Done 评估：** 接入多副本与 scheduler HA/fencing 在真机验证通过；MetaStore 3 节点能力在并行集群验证通过，**生产数据面仍单 MetaStore**，完整 DoD 需完成生产 MetaStore 迁移后再签。BFF HA 本环境 SKIP。
+**Definition of Done 评估：** 接入多副本与 scheduler HA/fencing 在真机验证通过；独立三节点 MetaStore 故障后写入验证结果为 $META_RES，**生产数据面仍单 MetaStore**，完整 DoD 需完成生产 MetaStore 迁移后再签。BFF HA 本环境 SKIP。
 
 - 开始: $START_TS
 - 结束: $END_TS
@@ -524,3 +496,5 @@ EOF
 log "Report written to $REPORT"
 log "=== Phase D HA drill done ==="
 cat "$REPORT"
+
+[[ "$META_RES" = PASS ]]
