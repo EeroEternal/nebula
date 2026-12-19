@@ -85,7 +85,7 @@ P1 + P3 ─→ P7 扩展引擎；EngineShim 按门禁启用
 - 上游指标名或格式变化会触发 fixture 测试失败，并指出受影响版本。
 - Prometheus、xtrace、BFF、UI 和文档对统一指标使用相同单位。
 - 引擎不可达、指标不支持和数据陈旧在 API / UI 中可区分。
-- 观测后端故障不影响推理热路径与 etcd 实时控制面。
+- 观测后端故障不影响推理热路径与 MetaStore 实时控制面。
 
 ## 6. P1：Engine Capability 与 Adapter 基座
 
@@ -113,7 +113,7 @@ P1 + P3 ─→ P7 扩展引擎；EngineShim 按门禁启用
 
 ## 7. P2：原生 Serving Cell 只读接入（已移除）
 
-该阶段曾规划将 SGLang Model Gateway / vLLM Router 等原生入口以整 Cell Ingress 只读接入 Nebula。**Serving Cell（CellIngress / etcd `/cells/` / BFF `/api/v2/cells` / Router 整入口选路）已从产品与代码路径下线**，不再作为交付或演进目标。
+该阶段曾规划将 SGLang Model Gateway / vLLM Router 等原生入口以整 Cell Ingress 只读接入 Nebula。**Serving Cell（CellIngress / MetaStore `/cells/` / BFF `/api/v2/cells` / Router 整入口选路）已从产品与代码路径下线**，不再作为交付或演进目标。
 
 ## 8. P3：镜像兼容矩阵与加速器资源平面
 
@@ -163,7 +163,7 @@ P1 + P3 ─→ P7 扩展引擎；EngineShim 按门禁启用
 
 - 统一请求量、错误、abort、端到端延迟、TTFT、TPOT、token、吞吐、队列、KV 和 GPU 语义。
 - 指标标明来源：代理测量、引擎指标或 Node 采集，禁止混成同一序列。
-- 原始引擎指标使用 allowlist 和独立命名空间，不进入 etcd `/stats/`。
+- 原始引擎指标使用 allowlist 和独立命名空间，不进入 MetaStore `/stats/`。
 - 建立模型级 SLO 对象：TTFT、TPOT、可用性、吞吐和可选预算约束。
 - 完成 SLO / 告警 runbook，明确 abort / 主动 Drain 不计入 5xx 错误预算。 ✅（[`../manual/module.md`](../manual/module.md)、O8）
 - BFF 聚合 Gateway、Router、Engine、Node 与部署变更事件。
@@ -198,7 +198,7 @@ P1 + P3 ─→ P7 扩展引擎；EngineShim 按门禁启用
 ### 交付物
 
 - 在 `scripts/` 下建立标准 benchmark workload、执行器和结果 schema。 ✅（`scripts/benchmark/` + `nebula_common::benchmark`）
-- 建立 `模型 × 引擎 × 版本 × 硬件 × 参数` 性能画像。 ✅（etcd `/benchmarks/profiles/`）
+- 建立 `模型 × 引擎 × 版本 × 硬件 × 参数` 性能画像。 ✅（MetaStore `/benchmarks/profiles/`）
 - 结果至少包含 TTFT、TPOT、吞吐、错误率、显存和单位有效 token 成本。 ✅（`BenchmarkRun` 字段；真机填数 ⏸）
 - 推荐 API 输入模型、SLO、预算和可用硬件，输出候选方案、证据和置信度。 ✅（`POST /api/v2/benchmarks/recommend`）
 - 无足够画像时返回“数据不足”，不静默选择默认引擎。 ✅
@@ -233,7 +233,7 @@ P1 + P3 ─→ P7 扩展引擎；EngineShim 按门禁启用
 
 ### 交付物
 
-- 建立租户实体及 token / API key 映射。 ✅（etcd `/tenants/`；`NEBULA_AUTH_TOKENS=token:role[:tenant_id]`）
+- 建立租户实体及 token / API key 映射。 ✅（MetaStore `/tenants/`；`NEBULA_AUTH_TOKENS=token:role[:tenant_id]`）
 - `ExecutionContext` 全链路携带 `tenant_id`、priority、deadline 和预算信息。 ✅（`x-nebula-*` headers；auth tenant 覆盖客户端伪造）
 - 支持租户级 RPS、并发、token 和模型访问配额。 ✅（`TenantQuota` + Gateway `TenantAdmission`）
 - 准入控制在 Gateway / Router 边界执行，不把租户策略推入原生引擎。 ✅（Gateway 边界；引擎透传）
@@ -288,9 +288,9 @@ TensorRT-LLM、MLX、llama.cpp 或其他引擎只有满足以下条件才进入�
 
 ### 兼容与迁移
 
-- 新字段使用向后兼容默认值，etcd schema 变更必须提供迁移和回滚。
+- 新字段使用向后兼容默认值，MetaStore schema 变更必须提供迁移和回滚。
 - 新能力先以显式 feature flag 或 capability gate 发布。
-- BFF 是控制台唯一后端；前端不直连 etcd、xtrace、Prometheus 或引擎管理 API。
+- BFF 是控制台唯一后端；前端不直连 MetaStore、xtrace、Prometheus 或引擎管理 API。
 
 ### 性能与可靠性
 

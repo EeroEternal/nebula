@@ -126,7 +126,7 @@ vllm bench serve --backend openai-chat --base-url http://<engine>/v1 \
 | B3 | k8s QoS：`BestEffort` → Burstable/Guaranteed | 主机压力下不被抢/被逐 | 尾延迟稳定 |
 | B4 | GPU ↔ NIC ↔ NUMA 对齐 | 小 | 延迟 |
 
-### 9.3 Nebula 控制面（env / etcd）
+### 9.3 Nebula 控制面（env / MetaStore）
 
 | # | 手段 | 预期 | 影响面 |
 |---|------|------|--------|
@@ -149,7 +149,7 @@ vllm bench serve --backend openai-chat --base-url http://<engine>/v1 \
 |------|------|------|------|
 | 高 | **A1** `VLLM_USE_RUST_FRONTEND=1` | 零代码 | TTFT 砍 1/3~1/2（已实测） |
 | 高 | **B2** 多副本（用上空闲卡） | 改部署 | 吞吐线性 ×N |
-| 中 | **C2** 并发准入钳在 C≈8–16 | etcd/env | P99 从秒级回落 |
+| 中 | **C2** 并发准入钳在 C≈8–16 | MetaStore/env | P99 从秒级回落 |
 | 中 | **B1** 网关与引擎同机 | 改部署 | 收回部分 +19% TTFT P99 |
 | 中 | **D2** FP8 权重 | 换模型 | decode ~2× |
 | 低 | A2/A3/A4 | 改参数 | 个位数~几十% |

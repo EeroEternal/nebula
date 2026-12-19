@@ -3,11 +3,8 @@
 set -euo pipefail
 
 GATEWAY="${GATEWAY:-http://127.0.0.1:8081}"
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
-ETCDCTL="${ETCDCTL:-etcdctl}"
-if ! command -v "$ETCDCTL" >/dev/null 2>&1 && [ -x "$HOME/bin/etcdctl" ]; then
-  ETCDCTL="$HOME/bin/etcdctl"
-fi
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
+META_CTL="${META_CTL:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
 AUTH_HEADER="${AUTH_HEADER:-}"
 if [ -z "$AUTH_HEADER" ] && [ -n "${NEBULA_AUTH_TOKEN:-}" ]; then
   AUTH_HEADER="Authorization: Bearer $NEBULA_AUTH_TOKEN"
@@ -39,7 +36,7 @@ wait_endpoint() {
   local deadline=$((SECONDS + WAIT_SECS))
   while [ "$SECONDS" -lt "$deadline" ]; do
     local raw
-    raw=$("$ETCDCTL" --endpoints="$ETCD_ENDPOINT" get "$key" 2>/dev/null | tail -1 || true)
+    raw=$("$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" get "$key" 2>/dev/null | tail -1 || true)
     if [ -n "$raw" ] && echo "$raw" | grep -q '"status":"ready"'; then
       echo "ready: $key"
       return 0
@@ -77,8 +74,8 @@ completion_once() {
   echo ""
 }
 
-echo "=== etcd endpoints ==="
-"$ETCDCTL" --endpoints="$ETCD_ENDPOINT" get --prefix /endpoints/ 2>/dev/null || true
+echo "=== MetaStore endpoints ==="
+"$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" get --prefix /endpoints/ 2>/dev/null || true
 
 echo ""
 echo "=== Docker engine containers ==="

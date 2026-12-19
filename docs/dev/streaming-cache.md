@@ -46,7 +46,7 @@
 
 测试机保留：`nebula/vllm:0.23.0-probe`（vLLM 0.23.0 + nebula-kv 0.5.5）、`~/models/Qwen2.5-7B-Instruct`、`~/nebula-tok/qwen/`（router 分词器）、`~/ab3.sh`（A/B：controller 先就绪 + `/stats/` 写入 + C 扫描）、`~/stats_writer.py`（替代 `nebula-node` 的 stats 抓取，**仅 harness 用**）。
 
-顺序：etcd → `nebula serve kv` → `nebula serve kv`（等端口）→ 引擎 → stats 写入 → router。任何一步顺序错，`pd_lookup_warm_total` 与 `stage_stats_missing_total` 会立刻告诉你是哪一步。
+顺序：MetaStore → `nebula serve kv` → `nebula serve kv`（等端口）→ 引擎 → stats 写入 → router。任何一步顺序错，`pd_lookup_warm_total` 与 `stage_stats_missing_total` 会立刻告诉你是哪一步。
 
 ## 7. 门禁
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify live control-plane metrics after etcd-based stats sync (P0-2+).
+# Verify live control-plane metrics after MetaStore-based stats sync (P0-2+).
 # Legacy xtrace-as-routing-signal probes were removed with dead
 # nebula_{router,scheduler}_xtrace_* counters.
 set -euo pipefail

@@ -1,6 +1,6 @@
 # Nebula
 
-**Headless, CLI-first, zero-PostgreSQL, zero-etcd-required** LLM inference orchestration platform written in Rust.
+**Headless, CLI-first, zero-PostgreSQL, zero-external-database** LLM inference orchestration platform written in Rust.
 
 Nebula orchestrates black-box inference engines (**vLLM**, **SGLang**, **XEngine**, **TokenSpeed**) from a single GPU workstation (`nebula up`) to 1,000–10,000+ GPU clusters (`nebula serve meta` Raft HA + Watch Fan-out Proxy + KV-aware routing & `pd_split`).
 
@@ -15,7 +15,7 @@ Use `nebula up --xengine-url http://xengine:8000 --xengine-model chat` on a priv
 # Build the single unified CLI binary (embeds MetaStore, Scheduler, Router, Gateway, and MCP Server)
 cargo build --bin nebula
 
-# Start an all-in-one single-binary local stack (zero sibling binaries, zero etcd, zero Postgres)
+# Start an all-in-one single-binary local stack (zero sibling binaries, no external database, zero Postgres)
 ./target/debug/nebula up --data-dir /tmp/nebula-meta --auth-disabled
 
 # Connect Claude / Cursor / Antigravity / OpenClaw directly via built-in MCP Server (stdio)
@@ -45,7 +45,7 @@ All 10 crates live under `crates/` with zero PostgreSQL and zero Web UI dependen
 | Crate | Role |
 | --- | --- |
 | `crates/cli` (`nebula`) | Single-binary unified CLI (`nebula up`, `nebula serve meta\|scheduler\|router\|gateway\|mcp\|node`, `plan`, `apply`, `observe`, `top`, `benchmark`, `context`, `completions`) |
-| `crates/meta` (`metad`) | Pluggable `MetaStore`: in-memory, CRC32 WAL+Snapshot, 3-node OpenRaft HA with ephemeral telemetry fast-path (`/stats/`, `/download_progress/`), Prefix Router, Watch Fan-out Cache Proxy, and optional etcd compatibility |
+| `crates/meta` (`metad`) | Pluggable `MetaStore`: in-memory, CRC32 WAL+Snapshot, 3-node OpenRaft HA with ephemeral telemetry fast-path (`/stats/`, `/download_progress/`), Prefix Router, and Watch Fan-out Cache Proxy |
 | `crates/common` | Shared domain types: placement, endpoints, pools, KV governance, SLOs, admission, quota sharding, auth, telemetry |
 | `crates/control` | Shared control-plane services (models, deployments, operations, pools, Nebula KV client, SLO/canary evaluation) |
 | `crates/kv` | Native Rust KV Cache Manager (`nebula serve kv`: L1 DRAM / L2 NVMe storage, cross-replica prefix dedup, lookup/pin/unpin/clear) |

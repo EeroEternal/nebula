@@ -160,7 +160,7 @@ impl BenchmarkRun {
 
 /// Aggregated performance profile for recommend.
 ///
-/// etcd: `/benchmarks/profiles/{hash}`
+/// MetaStore: `/benchmarks/profiles/{hash}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PerformanceProfile {
     pub profile_key: ProfileKey,
@@ -246,7 +246,7 @@ pub enum CanaryState {
 
 /// Canary release of a candidate image/engine against a stable baseline.
 ///
-/// etcd: `/canaries/{canary_id}`
+/// MetaStore: `/canaries/{canary_id}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CanaryRelease {
     pub canary_id: String,

@@ -30,7 +30,7 @@ pub enum TemplateCategory {
 
 /// Reusable model configuration template for one-click deployment.
 ///
-/// Stored in etcd under `/templates/{template_id}`.
+/// Stored in MetaStore under `/templates/{template_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelTemplate {
     /// Globally unique template identifier (user-specified or auto-generated).

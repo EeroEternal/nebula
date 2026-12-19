@@ -17,7 +17,7 @@ HA 是 Nebula 的初始架构约束，不是性能完成后的增强功能。
 ### 可复用基础
 
 - Scheduler 选主和 fencing、Gateway/Router 多副本及既有 HA 真机报告，见 [`../dev/ha/report.md`](../dev/ha/report.md)。
-- etcd 是声明式协调权威，endpoint/stats/capability 使用 lease；BFF 业务与历史数据在 PostgreSQL，见 [`../dev/etcd.md`](../dev/etcd.md)。
+- MetaStore 是声明式协调权威，endpoint/stats/capability 使用 lease；BFF 业务与历史数据在 PostgreSQL，见 [`../dev/metastore.md`](../dev/metastore.md)。
 - 前缀索引是**多 Owner 索引**：`(model_uid, block_hash) → {replica_id: (last_seen_ms, epoch, generation)}`，带 per-replica 墓碑与 `(epoch, generation)` 水位防乱序覆盖。设计见 [`../dev/direction.md`](../dev/direction.md) §11.2-2 与 [`pool.md`](./pool.md)「两级局部性」，代码见 [`kv_events.rs`](../../crates/nebula-router/src/kv_events.rs) 的 `OwnerMap`。
 - 首字节前重试、流式错误帧、abort 与上游错误区分已有契约基础，见 [`../dev/streaming-cache.md`](../dev/streaming-cache.md)。
 - Tool-Pause、会话骨骼 pin、租户配额和 Nebula KV 生命周期已有实现基础，但不等于多实例 HA 已成立。
@@ -47,7 +47,7 @@ Client → VIP/Cloud LB  │                       ├→ Gateway A / Gateway B
                                                        │
                                                selected Engine Replicas
 
-Control plane: 3-node etcd + PostgreSQL HA + multi-owner prefix index
+Control plane: 3-node MetaStore + PostgreSQL HA + multi-owner prefix index
 ```
 
 约束：
@@ -62,12 +62,12 @@ Control plane: 3-node etcd + PostgreSQL HA + multi-owner prefix index
 
 | 状态 | 目标权威 | 热路径方式 | 关键约束 |
 |---|---|---|---|
-| Deployment / Placement / Canary | etcd | watch 后不可变快照 | 一个请求只使用一个完整 plan_version |
+| Deployment / Placement / Canary | MetaStore | watch 后不可变快照 | 一个请求只使用一个完整 plan_version |
 | ModelRecipe / Prompt/KV ABI | 与 Placement 同事务的 resolved snapshot | digest 和只读快照 | 禁止新旧 Recipe 与 Placement 混用 |
-| Endpoint / Capability | Node 写 etcd lease，Router 消费快照 | `/endpoints/` 只读快照 | 缺失 digest 是 Unknown，不视为同 ABI |
-| Tenant 配置 | BFF 写，Gateway 快照 | 禁止逐请求 etcd/PG | 热路径读取失败不能静默放行 |
+| Endpoint / Capability | Node 写 MetaStore lease，Router 消费快照 | `/endpoints/` 只读快照 | 缺失 digest 是 Unknown，不视为同 ABI |
+| Tenant 配置 | BFF 写，Gateway 快照 | 禁止逐请求 MetaStore/PG | 热路径读取失败不能静默放行 |
 
-> 2026-10-26 多机演练发现：Gateway 至今仍是**逐请求**读 `/tenants/{id}`（表内目标是快照），且死 etcd 节点会让读失败后**静默放行**（配额可绕过）。已加一次重试 + `nebula_gateway_tenant_lookup_failed_total` 计数（见 [`../dev/ha/railway-drill.md`](../dev/ha/railway-drill.md)），后台租户快照仍属 HA-P1 未完成项。
+> 2026-10-26 多机演练发现：Gateway 至今仍是**逐请求**读 `/tenants/{id}`（表内目标是快照），且死 MetaStore 节点会让读失败后**静默放行**（配额可绕过）。已加一次重试 + `nebula_gateway_tenant_lookup_failed_total` 计数（见 [`../dev/ha/railway-drill.md`](../dev/ha/railway-drill.md)），后台租户快照仍属 HA-P1 未完成项。
 | Tenant 配额 | 集群一致配额视图 | 首版确定性配额分片，后续按证据优化 | 分片总和不超过全局限制，禁止 N× |
 | Tool-Pause lease | 共享租约记录，单写 Owner + CAS | 仅 Tool-Pause 提交/续接/过期等低频转移 | TTL、epoch、fencing、一次性消费 |
 | Session/pin | 共享租约与幂等键驱动引擎控制 API | 后台执行，响应不被 pin 阻塞 | 重复提交不重复 pin，失败只降级性能 |
@@ -86,7 +86,7 @@ Control plane: 3-node etcd + PostgreSQL HA + multi-owner prefix index
 5. 预留故障接管余量；未使用分片是否动态再分配由后续真实负载决定，不在首版引入逐请求分布式锁。
 6. 对无法保证硬上限的降级状态必须显式标记，按资源选择 fail-open 或 fail-closed，并记录审计。
 
-**已落地（2026-10-26，#68 部分）**：第 1/2/4 条以**静态成员数**实现——每个 Gateway 强制执行 `limit / N`（`NEBULA_GATEWAY_QUOTA_MEMBERS`，默认 1 = 不分片），整数余数丢弃，所以任意时刻 Σ 分片 ≤ 全局上限，准入路径零 etcd/PG I/O；租户并发 guard 现已覆盖整个流式响应。第 3/5 条也已落地（2026-10-26 第二轮）：`/gateways/{instance_id}` lease 注册表 + 后台视图，成员变化自动重分片、故障副本的分片由存活副本接管、优雅退出立即注销；视图不可信时默认 `fail_closed`（`503 tenant_quota_unavailable`），逐请求无协调。仍未实现：全体 etcd 失联时逐请求读租户仍是 fail-open（HA-P1 租户快照才是根治），以及 LB 分发不均导致的容量浪费。多机实测见 [`../dev/ha/railway-drill-2.md`](../dev/ha/railway-drill-2.md)。因此扩缩 Gateway **必须**同步改该变量，`limit < N` 的租户被拒而不是超卖。详见 [`../dev/queue-admission.md`](../dev/queue-admission.md) §7.1；实测（真 etcd + 2 个真实 Gateway 进程，`members=1` 放行 20 / `members=2` 放行 10）见 [`../dev/ha/quota-drill.md`](../dev/ha/quota-drill.md)，复现脚本 `scripts/ha_quota_drill.sh`。
+**已落地（2026-10-26，#68 部分）**：第 1/2/4 条以**静态成员数**实现——每个 Gateway 强制执行 `limit / N`（`NEBULA_GATEWAY_QUOTA_MEMBERS`，默认 1 = 不分片），整数余数丢弃，所以任意时刻 Σ 分片 ≤ 全局上限，准入路径零 MetaStore/PG I/O；租户并发 guard 现已覆盖整个流式响应。第 3/5 条也已落地（2026-10-26 第二轮）：`/gateways/{instance_id}` lease 注册表 + 后台视图，成员变化自动重分片、故障副本的分片由存活副本接管、优雅退出立即注销；视图不可信时默认 `fail_closed`（`503 tenant_quota_unavailable`），逐请求无协调。仍未实现：全体 MetaStore 失联时逐请求读租户仍是 fail-open（HA-P1 租户快照才是根治），以及 LB 分发不均导致的容量浪费。多机实测见 [`../dev/ha/railway-drill-2.md`](../dev/ha/railway-drill-2.md)。因此扩缩 Gateway **必须**同步改该变量，`limit < N` 的租户被拒而不是超卖。详见 [`../dev/queue-admission.md`](../dev/queue-admission.md) §7.1；实测（真 MetaStore + 2 个真实 Gateway 进程，`members=1` 放行 20 / `members=2` 放行 10）见 [`../dev/ha/quota-drill.md`](../dev/ha/quota-drill.md)，复现脚本 `scripts/ha_quota_drill.sh`。
 
 ### 4.2 Tool-Pause 租约
 
@@ -145,7 +145,7 @@ Nebula 的稳定错误 envelope、Retry-After、abort 和上游 5xx 语义必须
 
 交付：
 
-- 固定最小生产拓扑：2×接入 LB、2×Gateway、2×Router、3×etcd、PostgreSQL HA、2+ Engine Replica。
+- 固定最小生产拓扑：2×接入 LB、2×Gateway、2×Router、3×MetaStore、PostgreSQL HA、2+ Engine Replica。
 - 建立配置、attempt、客户端错误、上游错误和会话事件的统一关联字段。
 - 建立 HA 故障注入矩阵和客户端证据格式，复用 [#62 Benchmark v2](https://github.com/EeroEternal/nebula/issues/62)。
 - 将 HA 验收加入 `scripts/ci.sh` 的可选多实例套件；普通单元测试不强制启动完整集群。
@@ -164,14 +164,14 @@ Nebula 的稳定错误 envelope、Retry-After、abort 和上游 5xx 语义必须
 - RoutePreparation 与同 ABI retry，对应 [#76](https://github.com/EeroEternal/nebula/issues/76)。
 - Responses/Messages 的会话、真实 usage、finish 和异常 EOF 修复，对应 [#77](https://github.com/EeroEternal/nebula/issues/77)。
 - 统一 NormalizedInferenceEvent 和 ToolPauseCommitted。
-- Gateway 后台快照替代热路径 etcd/tenant 读取，读取失败按明确政策拒绝或降级，不静默放行。
+- Gateway 后台快照替代热路径 MetaStore/tenant 读取，读取失败按明确政策拒绝或降级，不静默放行。
 
 验收：
 
 - 两个 Gateway 对同一请求产生一致协议、usage 和错误行为。
 - 不同 Prompt/KV ABI 不共享缓存，不成为同请求 fallback 候选。
 - 任意 SSE 切分、length、异常 EOF、取消均不会生成正常完成。
-- 热路径无逐请求 etcd/PG I/O。
+- 热路径无逐请求 MetaStore/PG I/O。
 
 ### HA-P2：共享配额、会话与 Tool-Pause
 
@@ -211,7 +211,7 @@ Nebula 的稳定错误 envelope、Retry-After、abort 和上游 5xx 语义必须
 必须覆盖：
 
 - kill Gateway/Router/xLB/Engine/Prefix Owner 各至少一次。
-- 一个 etcd 节点失联及多数派恢复。
+- 一个 MetaStore 节点失联及多数派恢复。
 - prefill、流式输出、Tool-Pause 提交和续接期间故障。
 - 配置发布中部分实例短暂不同步。
 - 配额协调故障、旧 permit/lease 恢复和重复消费竞争。
@@ -249,7 +249,7 @@ Nebula 的稳定错误 envelope、Retry-After、abort 和上游 5xx 语义必须
 ## 8. 非目标
 
 - 不以副本数量代替共享状态和故障语义。
-- 不在请求热路径引入逐请求 etcd/PostgreSQL 写入。
+- 不在请求热路径引入逐请求 MetaStore/PostgreSQL 写入。
 - 不做 per-request KV handoff、Decode 中途迁移或跨 Recipe 透明重放。
 - 不让 xLB 选择最终 Engine Replica 或成为另一个集群权威。
 - 不把多集群 Fleet 当作单集群 HA 的前置。

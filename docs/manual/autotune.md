@@ -142,8 +142,8 @@ bin/nebula-autotune \
 {"owner":"创建时的 UUID","epoch":1,"operation":{"action":"rollback"}}
 ```
 
-实验历史、控制租约和待应用意图在 PostgreSQL；短期写许可位于 etcd `/autotune/permits/` 并带服务器 TTL，不存历史。部署仍走 etcd CAS，由原 Scheduler 生成放置。多个 BFF 通过行锁和可重放意图恢复中途失败，不引入第二个放置写入者。人工修改使旧实验失去写权限，不会被覆盖；若人工接管了实验部署，其新所有者需自行停止它。
+实验历史、控制租约和待应用意图在 PostgreSQL；短期写许可位于 MetaStore `/autotune/permits/` 并带服务器 TTL，不存历史。部署仍走 MetaStore CAS，由原 Scheduler 生成放置。多个 BFF 通过行锁和可重放意图恢复中途失败，不引入第二个放置写入者。人工修改使旧实验失去写权限，不会被覆盖；若人工接管了实验部署，其新所有者需自行停止它。
 
-若卡在 `restoring` 或 `cleaning`，检查 Scheduler、Node、引擎启动与端点租约，不要直接删数据库记录来解除预留。数据库或 etcd 无法访问时，自动恢复只能等服务恢复，不能保证在网络隔离期间完成。结束后保留停止的实验 spec/deployment 供检查，不自动删除历史对象。
+若卡在 `restoring` 或 `cleaning`，检查 Scheduler、Node、引擎启动与端点租约，不要直接删数据库记录来解除预留。数据库或 MetaStore 无法访问时，自动恢复只能等服务恢复，不能保证在网络隔离期间完成。结束后保留停止的实验 spec/deployment 供检查，不自动删除历史对象。
 
 实现已验证数据库恢复、重复应用、并发控制器和配置冲突契约；模拟流不证明真实引擎收益。生产启用前仍需在自己的 GPU、镜像和负载上实测。

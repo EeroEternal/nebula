@@ -2,7 +2,7 @@
 //!
 //! Leader record is stored at a well-known key with an expiry timestamp. The
 //! holder renews before expiry; a new holder increments `epoch` (fencing token)
-//! when leadership changes. Works with both EtcdMetaStore (TTL put as crash
+//! when leadership changes. Works with both MetaStoreMetaStore (TTL put as crash
 //! safety) and MemoryMetaStore (expiry checked in-process).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use tracing::{info, warn};
 
 use crate::types::MetaStore;
 
-/// Default etcd/memory key for scheduler leadership.
+/// Default MetaStore/memory key for scheduler leadership.
 pub const SCHEDULER_ELECTION_KEY: &str = "/nebula/election/scheduler";
 
 #[derive(Clone, Debug, Default)]
@@ -174,7 +174,7 @@ async fn try_acquire<S: MetaStore + ?Sized>(
     };
     let val = serde_json::to_vec(&record)?;
 
-    // Prefer CAS; also attach TTL on put path for etcd crash safety when creating.
+    // Prefer CAS; also attach TTL on put path for MetaStore crash safety when creating.
     let (ok, _) = store.compare_and_swap(&cfg.key, expected_rev, val).await?;
 
     if ok {

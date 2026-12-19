@@ -248,7 +248,7 @@ pub fn rate_limit_key(tenant_id: Option<&str>, principal: &str) -> String {
     }
 }
 
-/// Merge optional override onto defaults (used when tenant missing from etcd).
+/// Merge optional override onto defaults (used when tenant missing from MetaStore).
 pub fn effective_quota(tenant: Option<&Tenant>, fallback: &TenantQuota) -> TenantQuota {
     tenant
         .map(|t| t.quotas.clone())

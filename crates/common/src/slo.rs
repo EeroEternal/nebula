@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// Thresholds for a model's service objectives.
 ///
-/// etcd key: `/slos/{model_uid}`
+/// MetaStore key: `/slos/{model_uid}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelSlo {
     pub model_uid: String,

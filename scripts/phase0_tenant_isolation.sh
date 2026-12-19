@@ -2,14 +2,14 @@
 # Phase 0: multi-tenant isolation gate (Gateway admission).
 #
 # Prerequisites:
-#   - etcd up; Gateway with NEBULA_MULTI_TENANT=1 and
+#   - MetaStore up; Gateway with NEBULA_MULTI_TENANT=1 and
 #     NEBULA_AUTH_TOKENS=tokA:operator:a,tokB:operator:b (auth NOT disabled)
 #   - Router + at least one ready OpenAI-compatible model behind Gateway
 #
 # Usage:
 #   MODEL=qwen35-4b-sglang \
 #   GATEWAY_URL=http://127.0.0.1:8081 \
-#   ETCDCTL_API=3 ETCDCTL_ENDPOINTS=http://127.0.0.1:2379 \
+#   META_CTL_API=3 META_URLS=nebula://127.0.0.1:2380 \
 #   ./scripts/phase0_tenant_isolation.sh
 set -euo pipefail
 
@@ -18,8 +18,8 @@ METRICS_URL="${METRICS_URL:-${GATEWAY_URL}/metrics}"
 MODEL="${MODEL:-}"
 TOKEN_A="${TOKEN_A:-tokA}"
 TOKEN_B="${TOKEN_B:-tokB}"
-ETCDCTL_BIN="${ETCDCTL_BIN:-etcdctl}"
-command -v "${ETCDCTL_BIN}" >/dev/null 2>&1 || ETCDCTL_BIN="${HOME}/bin/etcdctl"
+META_CTL_BIN="${META_CTL_BIN:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
+META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 
 if [[ -z "${MODEL}" ]]; then
   echo "MODEL is required (served model id / uid)" >&2
@@ -41,7 +41,7 @@ put_tenant() {
 {"tenant_id":"${id}","display_name":"phase0-${id}","enabled":true,"quotas":{"rps_per_minute":${rps},"max_concurrency":${conc}},"api_token_principals":[],"created_at_ms":${ts},"updated_at_ms":${ts}}
 EOF
 )
-  "${ETCDCTL_BIN}" put "/tenants/${id}" "${json}" >/dev/null
+  "${META_CTL_BIN}" --endpoints="$META_ENDPOINT" put "/tenants/${id}" "${json}" >/dev/null
   echo "wrote /tenants/${id} rps=${rps} concurrency=${conc}"
 }
 
@@ -162,7 +162,7 @@ acl_json=$(cat <<EOF
 {"tenant_id":"a","display_name":"phase0-a-acl","enabled":true,"quotas":{"rps_per_minute":600,"max_concurrency":32,"allowed_models":["__phase0_deny_all__"]},"api_token_principals":[],"created_at_ms":${ts},"updated_at_ms":${ts}}
 EOF
 )
-"${ETCDCTL_BIN}" put "/tenants/a" "${acl_json}" >/dev/null
+"${META_CTL_BIN}" --endpoints="$META_ENDPOINT" put "/tenants/a" "${acl_json}" >/dev/null
 # Gateway loads tenant per request — no restart needed.
 acl_code="$(chat "${TOKEN_A}")"
 echo "A with ACL HTTP ${acl_code}"

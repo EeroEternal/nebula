@@ -7,9 +7,9 @@
 
 ## 总体判断
 
-**架构主轴（Zone C 状态与阶段感知编排、etcd 唯一控制面权威、流式首包承诺）清晰扎实；本地门禁全绿（`cargo fmt` / `clippy -D warnings` / 267 个 Rust 测试 / 前端 `tsc` + `eslint`）。** 上一轮的 P0（Nebula KV `instance_id` 寻址）已在 #59 闭环。
+**架构主轴（Zone C 状态与阶段感知编排、MetaStore 唯一控制面权威、流式首包承诺）清晰扎实；本地门禁全绿（`cargo fmt` / `clippy -D warnings` / 267 个 Rust 测试 / 前端 `tsc` + `eslint`）。** 上一轮的 P0（Nebula KV `instance_id` 寻址）已在 #59 闭环。
 
-剩余问题集中在三处：**Router 侧 `pd_split` 暖信号没有跟上 BFF 的修复**（不按模型过滤、关键环境变量未写进手册且未配置时连告警都不触发）、**Gateway 热路径仍逐请求读 etcd 且租户查询失败时放行**、以及 #59 后残留的**配置提示与代码不一致**。
+剩余问题集中在三处：**Router 侧 `pd_split` 暖信号没有跟上 BFF 的修复**（不按模型过滤、关键环境变量未写进手册且未配置时连告警都不触发）、**Gateway 热路径仍逐请求读 MetaStore 且租户查询失败时放行**、以及 #59 后残留的**配置提示与代码不一致**。
 
 ---
 
@@ -42,11 +42,11 @@
   - 存在 `pd_split` 角色池但未配置 `NEBULA_PD_SPLIT_LOOKUP_URL` 时，启动日志告警并计入 `stage_stats_missing_total`；同时把两个变量补进 §7.6 部署矩阵。
   - 为 `/lookup` 增加连续失败后的短期熔断；返回命中 token 数按 roadmap 6.4 推进。
 
-### 2. Gateway 热路径逐请求读 etcd，且租户查询失败时放行（P1 / major）
+### 2. Gateway 热路径逐请求读 MetaStore，且租户查询失败时放行（P1 / major）
 
 - **现状：**
-  - [`prepare_upstream`](../../crates/nebula-gateway/src/proxy_common.rs) 在 `NEBULA_MULTI_TENANT=1` 时每个请求调用 [`load_tenant`](../../crates/nebula-gateway/src/proxy_common.rs)（`store.get("/tenants/{id}")`）；[`check_tooling_gate`](../../crates/nebula-gateway/src/interface/gate.rs) 与 [`check_score_gate`](../../crates/nebula-gateway/src/interface/gate.rs) 经 [`resolve_engine_type_for_model`](../../crates/nebula-gateway/src/interface/gate.rs) 逐请求读 etcd。违背 [`AGENTS.md`](../../AGENTS.md) Rule #8（*Gateway/Router hot path reads `/endpoints/` only*）。
-  - `load_tenant` 出错时只打 `warn`（`tenant lookup failed; allowing request`）并放行，没有计数器。etcd 抖动期间所有租户配额（RPS、并发、token）同时失效，且事后无法从指标发现。
+  - [`prepare_upstream`](../../crates/nebula-gateway/src/proxy_common.rs) 在 `NEBULA_MULTI_TENANT=1` 时每个请求调用 [`load_tenant`](../../crates/nebula-gateway/src/proxy_common.rs)（`store.get("/tenants/{id}")`）；[`check_tooling_gate`](../../crates/nebula-gateway/src/interface/gate.rs) 与 [`check_score_gate`](../../crates/nebula-gateway/src/interface/gate.rs) 经 [`resolve_engine_type_for_model`](../../crates/nebula-gateway/src/interface/gate.rs) 逐请求读 MetaStore。违背 [`AGENTS.md`](../../AGENTS.md) Rule #8（*Gateway/Router hot path reads `/endpoints/` only*）。
+  - `load_tenant` 出错时只打 `warn`（`tenant lookup failed; allowing request`）并放行，没有计数器。MetaStore 抖动期间所有租户配额（RPS、并发、token）同时失效，且事后无法从指标发现。
   - [`ConcurrencyGuard::drop`](../../crates/nebula-common/src/admission.rs) 每个请求结束时 `tokio::spawn` 一个任务去拿 `tokio::sync::Mutex` 递减计数；在 runtime 之外 drop 会 panic。
 - **建议：**
   - Gateway 后台 watch `/tenants/`、`/deployments/`、`/model_requests/`，热路径只读内存快照。
@@ -93,7 +93,7 @@
 | 优先级 | 事项 | 涉及模块 | 预期收益 |
 | :--- | :--- | :--- | :--- |
 | **P1** | Router 暖信号按模型过滤（共享解析下沉 `nebula-common`）；未配置 `NEBULA_PD_SPLIT_LOOKUP_URL` 时告警并补手册；`/lookup` 熔断 | [`nebula-router/src/lib.rs`](../../crates/nebula-router/src/lib.rs)、[`nebula-control/src/kv.rs`](../../crates/nebula-control/src/kv.rs)、[`deployment.md`](../manual/deployment.md) | 多模型下冷暖判定正确；`pd_split` 不再静默退化 |
-| **P1** | Gateway 租户 / Gate 查询改 watch 快照；租户查询失败策略显式化并计数；`ConcurrencyGuard` 改原子计数 | [`proxy_common.rs`](../../crates/nebula-gateway/src/proxy_common.rs)、[`interface/gate.rs`](../../crates/nebula-gateway/src/interface/gate.rs)、[`admission.rs`](../../crates/nebula-common/src/admission.rs) | 对齐 Rule #8；etcd 抖动不再让配额整体失效 |
+| **P1** | Gateway 租户 / Gate 查询改 watch 快照；租户查询失败策略显式化并计数；`ConcurrencyGuard` 改原子计数 | [`proxy_common.rs`](../../crates/nebula-gateway/src/proxy_common.rs)、[`interface/gate.rs`](../../crates/nebula-gateway/src/interface/gate.rs)、[`admission.rs`](../../crates/nebula-common/src/admission.rs) | 对齐 Rule #8；MetaStore 抖动不再让配额整体失效 |
 | **P2** | 校验层拒绝 `replicated + kv_sharing` | [`model_deployment.rs`](../../crates/nebula-common/src/model_deployment.rs) | 声明即生效，避免静默忽略 |
 | **P2** | 修正 `kv.rs` 模块注释与 BFF `cache_controller` 报错文案 / 注释 | [`kv.rs`](../../crates/nebula-control/src/kv.rs)、[`handlers_v2.rs`](../../crates/nebula-bff/src/handlers_v2.rs) | 运维按提示配置即可生效 |
 | **P2** | k8s-controller 异步化 `kubectl`、对齐 `/placements/` 与 `plan_version`；remote 模式 Tool-Pause | [`nebula-k8s-controller`](../../crates/nebula-k8s-controller/src/main.rs)、[`handlers.rs`](../../crates/nebula-gateway/src/handlers.rs) | 控制器不阻塞 runtime；两种 Router 模式行为一致 |

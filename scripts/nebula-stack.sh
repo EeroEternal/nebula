@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
 # nebula-stack.sh — start / stop / status for the Nebula control plane,
-# the etcd container, and the k8s-controller-managed model Pod.
+# the MetaStore container, and the k8s-controller-managed model Pod.
 #
-# Run this on the control-plane host (etcd + gateway/router/bff + k8s-controller).
+# Run this on the control-plane host (MetaStore + gateway/router/bff + k8s-controller).
 # Defaults match the "xinference" control node; override via env vars as needed.
 #
 #   ./scripts/nebula-stack.sh status   # show current state (safe, read-only)
-#   ./scripts/nebula-stack.sh stop     # drop pod expectation -> delete pod -> stop control plane -> stop etcd
-#   ./scripts/nebula-stack.sh start    # start etcd -> start control plane -> restore pod expectation
+#   ./scripts/nebula-stack.sh stop     # drop pod expectation -> delete pod -> stop control plane -> stop MetaStore
+#   ./scripts/nebula-stack.sh start    # start MetaStore -> start control plane -> restore pod expectation
 #
-# Why delete the etcd deployment first on stop: k8s-controller reconciles
+# Why delete the MetaStore deployment first on stop: k8s-controller reconciles
 # `/deployments/{model_uid}` into Pods, so deleting the Pod alone gets recreated.
 set -euo pipefail
 
 # ---- config (override with env vars) -----------------------------------------
 BIN_DIR="${BIN_DIR:-$HOME/nebula-src/target/release}"
 LOG_DIR="${LOG_DIR:-$HOME/nebula-stack-logs}"
-ETCD_CONTAINER="${ETCD_CONTAINER:-nebula-etcd}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+META_DATA_DIR="${META_DATA_DIR:-$HOME/nebula-meta-data}"
 # Native Rust Nebula KV Cache Manager (optional; used for shared-KV prefix dedup & pd_split)
 NEBULA_KV_ENABLED="${NEBULA_KV_ENABLED:-0}"
 NEBULA_KV_PORT="${NEBULA_KV_PORT:-9000}"
 export NEBULA_KV_MANAGER_URL="${NEBULA_KV_MANAGER_URL:-http://127.0.0.1:${NEBULA_KV_PORT}}"
 KV_HASH_SEED="${NEBULA_KV_HASH_SEED:-42}"
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:12379}"   # host -> etcd (docker -p 12379:2379)
-ETCDCTL_ENDPOINT="${ETCDCTL_ENDPOINT:-127.0.0.1:2379}"     # inside the etcd container
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 GATEWAY_PORT="${GATEWAY_PORT:-8081}"
 ROUTER_PORT="${ROUTER_PORT:-18081}"
 BFF_PORT="${BFF_PORT:-18090}"
@@ -37,21 +37,22 @@ DEPLOYMENT_JSON="${DEPLOYMENT_JSON:-{\"model_uid\":\"${MODEL_UID}\",\"desired_st
 # ---- helpers -----------------------------------------------------------------
 log() { printf '[nebula-stack] %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
-etcd_container_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$ETCD_CONTAINER"; }
-etcdctl_() { docker exec "$ETCD_CONTAINER" etcdctl --endpoints="$ETCDCTL_ENDPOINT" "$@"; }
+metad_running() { pgrep -f "$BIN_DIR/metad" >/dev/null 2>&1; }
+meta_ctl_() { "$SCRIPT_DIR/meta_ctl.py" --endpoints="$NEBULA_META_ENDPOINT" "$@"; }
 proc_running() { pgrep -f "$BIN_DIR/$1" >/dev/null 2>&1; }
 
-ensure_etcd_up() {
-  if ! etcd_container_running; then
-    log "starting etcd container ($ETCD_CONTAINER)"
-    docker start "$ETCD_CONTAINER" >/dev/null
+ensure_meta_up() {
+  if ! metad_running; then
+    log "starting metad ($META_DATA_DIR)"
+    mkdir -p "$META_DATA_DIR" "$LOG_DIR"
+    nohup "$BIN_DIR/metad" --listen 0.0.0.0:2380 --data-dir "$META_DATA_DIR" >"$LOG_DIR/metad.log" 2>&1 &
   fi
   local i
   for i in $(seq 1 30); do
-    etcdctl_ endpoint health >/dev/null 2>&1 && return 0
+    meta_ctl_ endpoint health >/dev/null 2>&1 && return 0
     sleep 1
   done
-  log "WARN: etcd did not report healthy within 30s"
+  log "WARN: MetaStore did not report healthy within 30s"
   return 1
 }
 
@@ -66,23 +67,23 @@ start_one_proc() {
     router)
       log "starting router :$ROUTER_PORT"
       nohup "$BIN_DIR/router" --listen-addr "0.0.0.0:$ROUTER_PORT" \
-        --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/router.log" 2>&1 &
+        --meta-endpoint "$NEBULA_META_ENDPOINT" >"$LOG_DIR/router.log" 2>&1 &
       ;;
     gateway)
       log "starting gateway :$GATEWAY_PORT"
       nohup "$BIN_DIR/gateway" --listen-addr "0.0.0.0:$GATEWAY_PORT" \
         --router-url "http://127.0.0.1:$ROUTER_PORT" \
-        --etcd-endpoint "$ETCD_ENDPOINT" >"$LOG_DIR/gateway.log" 2>&1 &
+        --meta-endpoint "$NEBULA_META_ENDPOINT" >"$LOG_DIR/gateway.log" 2>&1 &
       ;;
     bff)
       log "starting bff :$BFF_PORT"
       nohup "$BIN_DIR/bff" --listen-addr "0.0.0.0:$BFF_PORT" \
-        --etcd-endpoint "$ETCD_ENDPOINT" \
+        --meta-endpoint "$NEBULA_META_ENDPOINT" \
         --database-url "$BFF_DATABASE_URL" >"$LOG_DIR/bff.log" 2>&1 &
       ;;
     k8s-controller)
       log "starting k8s-controller (namespace=$K8S_NAMESPACE gpu-node=$GPU_NODE)"
-      nohup "$BIN_DIR/k8s-controller" --etcd-endpoint "$ETCD_ENDPOINT" \
+      nohup "$BIN_DIR/k8s-controller" --meta-endpoint "$NEBULA_META_ENDPOINT" \
         --namespace "$K8S_NAMESPACE" --gpu-node "$GPU_NODE" >"$LOG_DIR/k8s-controller.log" 2>&1 &
       ;;
   esac
@@ -98,8 +99,8 @@ start_procs() {
 }
 
 cmd_status() {
-  echo "--- etcd container ---"
-  docker ps -a --filter "name=^/${ETCD_CONTAINER}$" --format '{{.Names}}  {{.Status}}' 2>/dev/null || true
+  echo "--- MetaStore (metad) ---"
+  pgrep -af "$BIN_DIR/metad" || echo "(not running)"
   echo "--- nebula-kv ---"
   pgrep -af "nebula serve kv" || echo "(not running)"
   echo "--- control plane ---"
@@ -111,10 +112,10 @@ cmd_status() {
     echo "(kubectl not available)"
   fi
   echo "--- /deployments/$MODEL_UID ---"
-  if etcd_container_running; then
-    etcdctl_ get "/deployments/$MODEL_UID" --print-value-only 2>/dev/null || echo "(unset)"
+  if metad_running; then
+    meta_ctl_ get "/deployments/$MODEL_UID" --print-value-only 2>/dev/null || echo "(unset)"
   else
-    echo "(etcd stopped)"
+    echo "(MetaStore stopped)"
   fi
 }
 
@@ -146,16 +147,16 @@ ensure_kv_up() {
 }
 
 cmd_start() {
-  ensure_etcd_up
+  ensure_meta_up
   ensure_kv_up
   start_procs
   local existing=""
-  existing="$(etcdctl_ get "/deployments/$MODEL_UID" --print-value-only 2>/dev/null || true)"
+  existing="$(meta_ctl_ get "/deployments/$MODEL_UID" --print-value-only 2>/dev/null || true)"
   if [ -n "$existing" ] && [ "${FORCE_DEPLOYMENT_RESET:-0}" != "1" ]; then
     log "preserving existing deployment expectation /deployments/$MODEL_UID (set FORCE_DEPLOYMENT_RESET=1 to overwrite)"
   else
     log "seeding default deployment expectation /deployments/$MODEL_UID"
-    etcdctl_ put "/deployments/$MODEL_UID" "$DEPLOYMENT_JSON" >/dev/null
+    meta_ctl_ put "/deployments/$MODEL_UID" "$DEPLOYMENT_JSON" >/dev/null
   fi
   log "done — k8s-controller will reconcile pod(s) for $MODEL_UID"
   cmd_status
@@ -163,10 +164,10 @@ cmd_start() {
 
 # Rolling control-plane binary restart: restarts each binary one at a time,
 # waiting for the old process to release its listening port before starting the
-# new binary, while keeping etcd, /deployments/$MODEL_UID, nebula-kv,
+# new binary, while keeping MetaStore, /deployments/$MODEL_UID, nebula-kv,
 # and running engine Pods untouched.
 cmd_restart_control_plane() {
-  ensure_etcd_up
+  ensure_meta_up
   local p i failed=0
   for p in router gateway bff k8s-controller; do
     if proc_running "$p"; then
@@ -199,9 +200,9 @@ cmd_restart_control_plane() {
 
 cmd_stop() {
   # 1) drop desired state first so the controller does not recreate the pod
-  if ensure_etcd_up; then
+  if ensure_meta_up; then
     log "deleting deployment expectation /deployments/$MODEL_UID"
-    etcdctl_ del "/deployments/$MODEL_UID" >/dev/null || true
+    meta_ctl_ del "/deployments/$MODEL_UID" >/dev/null || true
   fi
   # 2) delete all replica pods (label selector) + the legacy single pod name
   if have kubectl; then
@@ -224,10 +225,10 @@ cmd_stop() {
     fi
   done
   sleep 2
-  # 4) stop the etcd container
-  if etcd_container_running; then
-    log "stopping etcd container ($ETCD_CONTAINER)"
-    docker stop "$ETCD_CONTAINER" >/dev/null || true
+  # 4) stop metad
+  if metad_running; then
+    log "stopping metad"
+    pkill -f "$BIN_DIR/metad" || true
   fi
   cmd_status
 }

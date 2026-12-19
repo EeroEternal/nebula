@@ -16,7 +16,7 @@
 | [`manual/cli.md`](manual/cli.md) | **Nebula CLI 使用手册**：全局参数、模型/节点/端点/MetaStore 命令、JSON 输出与退出码 |
 | [`manual/observability.md`](manual/observability.md) | **观测与排障指南**：`observe overview/doctor/metrics/watch`、Raft 状态与故障决策树 |
 | [`manual/autotune.md`](manual/autotune.md) | 独立 GPU 实验、vLLM 有界调参、证据门禁与故障回退 |
-| [`manual/etcd-ha.md`](manual/etcd-ha.md) | 生产 etcd 三节点：拓扑、迁移要点、演练与排障 |
+| [`manual/meta-ha.md`](manual/meta-ha.md) | 生产 MetaStore 三节点：拓扑、迁移要点、演练与排障 |
 
 ## 版本（`versions/`）
 
@@ -65,7 +65,7 @@
 | [`dev/plan.md`](dev/plan.md) | 开发计划 |
 | [`dev/setup.md`](dev/setup.md) | 开发环境 |
 | [`dev/ownership.md`](dev/ownership.md) | 接口归属 |
-| [`dev/etcd.md`](dev/etcd.md) | etcd 放什么 / 不放什么 |
+| [`dev/metastore.md`](dev/metastore.md) | MetaStore 放什么 / 不放什么 |
 | [`dev/metad.md`](dev/metad.md) | 可插拔 MetaStore 与 `nebula serve meta`：单机 WAL / 3 节点 Raft / 千卡万卡分片与 Watch 扇出代理 |
 | [`dev/contracts.md`](dev/contracts.md) | L1 一致性契约套件验收条目 |
 | [`dev/hotpath-takeover.md`](dev/hotpath-takeover.md) | **网关热路径接管与通用契约架构**：Nebula 与 PowerLLM 等推理系统协同、收益、双模兼容与改造细节 |
@@ -77,7 +77,7 @@
 | [`dev/unigateway.md`](dev/unigateway.md) | 接口层规范（UG 协议适配 + C5 tooling 门控） |
 | [`dev/ha/report.md`](dev/ha/report.md) | 高可用验收报告 |
 | [`dev/ha/quota-drill.md`](dev/ha/quota-drill.md) | 集群租户配额实测（issue #68 第一切片） |
-| [`dev/ha/railway-drill.md`](dev/ha/railway-drill.md) | 多机（3 台 Railway VM）配额与故障演练：etcd 单节点、Gateway 故障、fail-open 缺陷 |
+| [`dev/ha/railway-drill.md`](dev/ha/railway-drill.md) | 多机（3 台 Railway VM）配额与故障演练：MetaStore 单节点、Gateway 故障、fail-open 缺陷 |
 | [`dev/ha/railway-drill-2.md`](dev/ha/railway-drill-2.md) | 多机第二轮：自动成员发现/重分片、分片回收、队列成员分片、真实引擎、LB 摘流 |
 | [`dev/hw/phase0-pro6000.md`](dev/hw/phase0-pro6000.md) | Phase 0 真机（pro6000 / RTX PRO 6000）验证摘要 |
 | [`dev/hw/vllm-serving-perf.md`](dev/hw/vllm-serving-perf.md) | vLLM 服务层（Rust 前端 vs Python）与 Nebula 数据面性能实验（RTX 5090） |

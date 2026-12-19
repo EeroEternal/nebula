@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Seed /models/{uid}/spec and /deployments/{uid} into etcd for declarative scheduling.
-# Requires etcdctl on PATH (or ~/bin/etcdctl) and a running etcd.
+# Seed /models/{uid}/spec and /deployments/{uid} into MetaStore for declarative scheduling.
+# Requires meta_ctl.py on PATH (or ~/bin/meta_ctl.py) and a running MetaStore.
 set -euo pipefail
 
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
-ETCDCTL="${ETCDCTL:-etcdctl}"
-if ! command -v "$ETCDCTL" >/dev/null 2>&1 && [ -x "$HOME/bin/etcdctl" ]; then
-  ETCDCTL="$HOME/bin/etcdctl"
-fi
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
+META_CTL="${META_CTL:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
 
 MODEL_UID="${MODEL_UID:-}"
 MODEL_NAME="${MODEL_NAME:-}"
@@ -77,7 +74,7 @@ SPEC=$(cat <<EOF
 EOF
 )
 
-"$ETCDCTL" --endpoints="$ETCD_ENDPOINT" put "/models/$MODEL_UID/spec" "$SPEC"
+"$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" put "/models/$MODEL_UID/spec" "$SPEC"
 echo "seeded /models/$MODEL_UID/spec"
 
 if [ "$AUTO_START" != "1" ]; then
@@ -109,5 +106,5 @@ DEPLOY=$(cat <<EOF
 EOF
 )
 
-"$ETCDCTL" --endpoints="$ETCD_ENDPOINT" put "/deployments/$MODEL_UID" "$DEPLOY"
+"$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" put "/deployments/$MODEL_UID" "$DEPLOY"
 echo "seeded /deployments/$MODEL_UID (desired_state=running)"

@@ -8,7 +8,7 @@ Nebula 采用无头 CLI + 结构化遥测的观测体系，所有观测与排障
 
 | 观测层 | 数据来源 | CLI 入口 |
 | --- | --- | --- |
-| **控制面协调态** | MetaStore（`nebula serve meta` / etcd）：`/nodes/`、`/endpoints/`、`/deployments/`、`/placements/`、`/nebula/election/` | `nebula observe overview`、`nebula capacity`、`nebula meta list`、`nebula observe watch` |
+| **控制面协调态** | MetaStore（`nebula serve meta` / MetaStore）：`/nodes/`、`/endpoints/`、`/deployments/`、`/placements/`、`/nebula/election/` | `nebula observe overview`、`nebula capacity`、`nebula meta list`、`nebula observe watch` |
 | **共识与存储健康** | `metad` `/v1/raft/metrics` & `/healthz` | `nebula meta raft-status`、`nebula observe doctor` |
 | **引擎实时遥测** | `/stats/`（`running_requests`、`waiting_requests`、`kv_cache_usage`、`prefix_cache_hit_rate`）与 `/nodes/*/status`（GPU 显存/利用率/温度） | `nebula top`、`nebula node list/get`、`nebula endpoint list`、`nebula disk status` |
 | **数据面指标、KV 与治理** | Gateway/Router/Scheduler/Node `/metrics` & `/healthz`、`/platform/v1/{slo,canaries,audit-logs,operations}` | `nebula observe kv`、`nebula observe latency`、`nebula observe metrics`、`nebula slo eval`、`nebula canary list`、`nebula audit` |

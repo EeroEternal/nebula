@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Phase 0: light SLO burn — traffic, etcd ModelSlo + offline evaluate, abort contract.
+# Phase 0: light SLO burn — traffic, MetaStore ModelSlo + offline evaluate, abort contract.
 #
 # Does not require BFF/Postgres. Writes /slos/{MODEL} and /models/{MODEL}/spec,
 # scrapes Router metrics, mirrors evaluate_slo low-traffic rules, then runs
@@ -18,8 +18,8 @@ GATEWAY_URL="${GATEWAY_URL:-http://127.0.0.1:8081}"
 ROUTER_URL="${ROUTER_URL:-http://127.0.0.1:18081}"
 MODEL="${MODEL:-}"
 TOKEN="${TOKEN:-tokB}"
-ETCDCTL_BIN="${ETCDCTL_BIN:-etcdctl}"
-command -v "${ETCDCTL_BIN}" >/dev/null 2>&1 || ETCDCTL_BIN="${HOME}/bin/etcdctl"
+META_CTL_BIN="${META_CTL_BIN:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 TRAFFIC_N="${TRAFFIC_N:-12}"
 
 if [[ -z "${MODEL}" ]]; then
@@ -33,15 +33,15 @@ now_ms() {
 
 ts="$(now_ms)"
 
-echo "== ensure ModelSpec + ModelSlo in etcd =="
+echo "== ensure ModelSpec + ModelSlo in MetaStore =="
 spec=$(cat <<EOF
 {"model_uid":"${MODEL}","model_name":"${MODEL}","model_source":"local","engine_type":"sglang","updated_at_ms":${ts}}
 EOF
 )
 # ModelSpec may require more fields — use minimal known shape.
 # Prefer keep existing spec if present.
-if ! "${ETCDCTL_BIN}" get "/models/${MODEL}/spec" --print-value-only 2>/dev/null | grep -q model_uid; then
-  "${ETCDCTL_BIN}" put "/models/${MODEL}/spec" "${spec}" >/dev/null
+if ! "${META_CTL_BIN}" get "/models/${MODEL}/spec" --print-value-only 2>/dev/null | grep -q model_uid; then
+  "${META_CTL_BIN}" put "/models/${MODEL}/spec" "${spec}" >/dev/null
   echo "wrote /models/${MODEL}/spec"
 else
   echo "kept existing /models/${MODEL}/spec"
@@ -51,7 +51,7 @@ slo=$(cat <<EOF
 {"model_uid":"${MODEL}","availability_target":0.99,"ttft_p95_ms":5000.0,"latency_p95_ms":60000.0,"window":"15m","exclude_abort_from_error_budget":true,"exclude_drain_from_error_budget":true,"notes":"phase0 burn","updated_at_ms":${ts}}
 EOF
 )
-"${ETCDCTL_BIN}" put "/slos/${MODEL}" "${slo}" >/dev/null
+"${META_CTL_BIN}" put "/slos/${MODEL}" "${slo}" >/dev/null
 echo "wrote /slos/${MODEL}"
 
 echo "== generate traffic via Gateway (n=${TRAFFIC_N}) =="

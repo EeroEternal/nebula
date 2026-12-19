@@ -137,7 +137,7 @@ pub async fn placement_sync_loop(
     }
 }
 
-/// P0-2: control-plane hot path — watch etcd `/stats/` (not xtrace).
+/// P0-2: control-plane hot path — watch MetaStore `/stats/` (not xtrace).
 pub async fn stats_sync_loop(
     store: MetaStoreHandle,
     router: Arc<crate::Router>,

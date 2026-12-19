@@ -75,7 +75,7 @@ pub fn unsupported_score_response(engine_type: Option<&str>) -> Response {
     )
 }
 
-/// Cold-start fallback: look up model spec `engine_type` directly from etcd (`/models/{uid}/spec`),
+/// Cold-start fallback: look up model spec `engine_type` directly from MetaStore (`/models/{uid}/spec`),
 /// resolving an omitted `engine_type` on an existing `ModelSpec` to `DEFAULT_ENGINE_TYPE` (`"vllm"`).
 pub async fn resolve_engine_type_for_model(
     store: &dyn MetaStore,
@@ -96,7 +96,7 @@ pub async fn resolve_engine_type_for_model(
 }
 
 /// Look up model spec `engine_type` from the in-memory snapshot (hot-path Rule #8).
-/// Once `/models/` has completed initial sync, a miss is authoritative and never queries etcd.
+/// Once `/models/` has completed initial sync, a miss is authoritative and never queries MetaStore.
 pub async fn resolve_engine_type_from_snapshot(
     snapshot: &crate::sync::GatewayMetaSnapshot,
     store: &dyn MetaStore,
@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(
             resolve_engine_type_from_snapshot(&snap, &store, Some("store-only")).await,
             None,
-            "synced snapshot miss must not fall back to etcd"
+            "synced snapshot miss must not fall back to MetaStore"
         );
         assert_eq!(
             resolve_engine_type_from_snapshot(&snap, &store, Some("served-alias"))

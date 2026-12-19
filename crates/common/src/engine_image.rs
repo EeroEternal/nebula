@@ -14,7 +14,7 @@ pub enum VersionPolicy {
 
 /// A registered engine image in the cluster image registry.
 ///
-/// Stored in etcd under `/images/{id}`.
+/// Stored in MetaStore under `/images/{id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EngineImage {
     /// Unique identifier, e.g. "vllm-cuda124" or "sglang-ascend".
@@ -66,7 +66,7 @@ pub enum ImagePullStatus {
     Failed,
 }
 
-/// Per-node image pull state, stored in etcd under `/image_status/{node_id}/{image_id}`.
+/// Per-node image pull state, stored in MetaStore under `/image_status/{node_id}/{image_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeImageStatus {
     pub node_id: String,

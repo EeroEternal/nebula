@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# HA cluster-quota drill (issue #68), single host: 1 etcd + 1 mock engine + 2 gateways.
+# HA cluster-quota drill (issue #68), single host: 1 MetaStore + 1 mock engine + 2 gateways.
 #
 # Fixed-divisor mode (NEBULA_GATEWAY_QUOTA_MEMBERS):
 #   T1 control  — members=1 reproduces the N x oversell (10/min quota, 20 admitted).
@@ -17,14 +17,17 @@
 #   T9 queue     — the engine in-flight cap is divided by the member count, so two
 #                  Gateways cannot each admit the engine's full sweet spot.
 #
-# Usage: ./scripts/ha_quota_drill.sh   (needs etcd/etcdctl, python3, curl)
+# Usage: ./scripts/ha_quota_drill.sh   (needs MetaStore/meta_ctl.py, python3, curl)
 # Logs:  logs/ha-quota-drill/
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN=${BIN:-$ROOT/target/debug/gateway}
 W=${W:-$ROOT/logs/ha-quota-drill}
-ETCD_EP=http://127.0.0.1:12379
+META_EP=nebula://127.0.0.1:12379
+META_HTTP=http://127.0.0.1:12379
+META_CTL="$ROOT/scripts/meta_ctl.py"
+METAD=${METAD:-$ROOT/target/debug/metad}
 GA=http://127.0.0.1:18091
 GB=http://127.0.0.1:18092
 ENGINE=http://127.0.0.1:19999
@@ -47,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 
 [ -x "$BIN" ] || { echo "gateway binary missing: $BIN (cargo build -p gateway)" >&2; exit 1; }
-command -v etcd >/dev/null || { echo "etcd not installed" >&2; exit 1; }
+[ -x "$METAD" ] || { echo "metad binary missing: $METAD (cargo build -p meta --bin metad)" >&2; exit 1; }
 mkdir -p "$W"
 
 wait_tcp() { # host port tries
@@ -66,20 +69,15 @@ wait_http() { # url tries
   return 1
 }
 
-start_etcd() {
-  rm -rf "$W/etcd-data"
-  etcd --name drill --data-dir "$W/etcd-data" \
-    --listen-client-urls "$ETCD_EP" --advertise-client-urls "$ETCD_EP" \
-    --listen-peer-urls http://127.0.0.1:12380 \
-    --initial-advertise-peer-urls http://127.0.0.1:12380 \
-    --initial-cluster drill=http://127.0.0.1:12380 \
-    --log-level error >"$W/etcd.log" 2>&1 &
+start_metad() {
+  rm -rf "$W/meta-data"
+  "$METAD" --listen 127.0.0.1:12379 --data-dir "$W/meta-data" >"$W/metad.log" 2>&1 &
   pids+=($!)
-  wait_http "$ETCD_EP/health" 60 || { echo "etcd did not start" >&2; exit 1; }
+  wait_http "$META_HTTP/healthz" 60 || { echo "MetaStore did not start" >&2; exit 1; }
 }
 
 seed() { # tenant_id quotas-json
-  etcdctl --endpoints="$ETCD_EP" put "/tenants/$1" \
+  "$META_CTL" --endpoints="$META_EP" put "/tenants/$1" \
     "{\"tenant_id\":\"$1\",\"display_name\":\"$1\",\"enabled\":true,\"quotas\":$2}" >/dev/null
 }
 
@@ -90,7 +88,7 @@ start_gateway() { # name addr [pinned-members]
   NEBULA_MULTI_TENANT=1 \
   NEBULA_AUTH_TOKENS="$TOKENS" \
   NEBULA_AUTH_RATE_LIMIT_PER_MINUTE=100000 \
-  ETCD_ENDPOINT=$ETCD_EP RUST_LOG=info \
+  NEBULA_META_ENDPOINT=$META_EP RUST_LOG=info \
     "$BIN" --listen-addr "$addr" --router-url "$ENGINE" \
     --log-path "$W/$name.log" >"$W/$name.out" 2>&1 &
   pids+=($!)
@@ -131,12 +129,13 @@ for port in 18091 18092 18093; do
   fi
 done
 
-say "start etcd + mock engine"
-start_etcd
+say "start MetaStore + mock engine"
+start_metad
 python3 "$ROOT/scripts/mock_openai_engine.py" 19999 >"$W/engine.log" 2>&1 &
 pids+=($!)
 wait_tcp 127.0.0.1 19999 30 || { echo "mock engine did not start" >&2; exit 1; }
-ok "etcd healthy: $(etcdctl --endpoints=$ETCD_EP endpoint health 2>&1 | head -1)"
+HEALTH_LINE=$("$META_CTL" --endpoints="$META_EP" endpoint health 2>&1 | head -1)
+ok "MetaStore healthy: $HEALTH_LINE"
 seed rps   '{"rps_per_minute":10,"max_concurrency":100,"max_tokens_per_minute":1000000,"max_pin_requests_per_minute":1000}'
 seed conc  '{"rps_per_minute":1000,"max_concurrency":2,"max_tokens_per_minute":1000000,"max_pin_requests_per_minute":1000}'
 seed tiny  '{"rps_per_minute":1000,"max_concurrency":1,"max_tokens_per_minute":1000000,"max_pin_requests_per_minute":1000}'
@@ -287,7 +286,7 @@ for _ in $(seq 1 6); do
 done
 sleep 2.5
 # Wait only for the request subshells: `wait` with no args would also wait for
-# the etcd/gateway children and hang the drill.
+# the MetaStore/gateway children and hang the drill.
 for pid in "${req_pids[@]}"; do wait "$pid" 2>/dev/null; done
 admitted=$(grep -c '^200 ' "$codes" || true)
 denied=$(grep -c '^429 queue_' "$codes" || true)

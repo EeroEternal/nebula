@@ -85,8 +85,8 @@ pub async fn run(args: Args) -> Result<()> {
     );
     info!("nebula-scheduler starting...");
 
-    let store = MetaStoreHandle::connect(&args.common.etcd_endpoints()).await?;
-    info!("connected to etcd at {}", args.common.etcd_endpoint);
+    let store = MetaStoreHandle::connect(&args.common.meta_endpoints()).await?;
+    info!("connected to MetaStore at {}", args.common.meta_endpoint);
 
     let leader = LeaderGate::new();
     let holder_id = format!("scheduler-{}", uuid::Uuid::new_v4());

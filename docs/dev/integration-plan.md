@@ -18,15 +18,15 @@ Nebula 是 **跨引擎推理控制面**：声明式部署与放置、统一接�
 | **Inference API** | `/v1/*` | 业务 / 应用 | OpenAI 兼容接入；鉴权、租户、trace、转发 Router |
 | **Control API** | `/platform/v1/*`（目标） | 自动化 / 平台编排 | 模型与副本生命周期；读节点与运行态；异步任务与错误 |
 
-**Console（BFF + 前端）** 是人类运维 UI，不是机机集成的主契约。BFF 与 Control API 应共享同一套业务逻辑，而不是两套写 etcd 的路径。
+**Console（BFF + 前端）** 是人类运维 UI，不是机机集成的主契约。BFF 与 Control API 应共享同一套业务逻辑，而不是两套写 MetaStore 的路径。
 
-**不对外承诺：** etcd / Router 直连、引擎 Pod 级操作、Serving Cell、训练、公有云 API 聚合（与 [`../manual/positioning.md`](../manual/positioning.md) 一致）。
+**不对外承诺：** MetaStore / Router 直连、引擎 Pod 级操作、Serving Cell、训练、公有云 API 聚合（与 [`../manual/positioning.md`](../manual/positioning.md) 一致）。
 
 ---
 
 ## 2. 自评：今天暴露得怎样
 
-| Nebula 内在对象 | 控制面真相（etcd） | 今天对外 | 问题 |
+| Nebula 内在对象 | 控制面真相（MetaStore） | 今天对外 | 问题 |
 |-----------------|-------------------|----------|------|
 | 模型规格 | `/models/{uid}/spec` | Admin load 顺带写 | 无独立 Model 资源；legacy 命名 |
 | 部署期望 | `/deployments/{uid}` | `/v1/admin/models/load` | Gateway 与 BFF **行为不一致**（compat） |
@@ -73,7 +73,7 @@ Nebula 是 **跨引擎推理控制面**：声明式部署与放置、统一接�
 | Per-replica 放置 spec | PlacementAssignment 已 per-replica | 多副本 **必须** 异构落位时扩展 deployment schema；否则 Scheduler 自动放置即可 |
 | Webhook / SSE | Operation 事件 | 集成方强烈反对轮询时加；不是 v1 阻塞项 |
 | 治理读 API | SLO / Canary / Benchmark 结果 | 只读摘要进 `/platform/v1/...` 子路径，写操作仍走控制台或后续批次 |
-| 租户 / 定价 CRUD | BFF + etcd `/tenants/` | 多租户平台要自助开户时再暴露；非所有部署需要 |
+| 租户 / 定价 CRUD | BFF + MetaStore `/tenants/` | 多租户平台要自助开户时再暴露；非所有部署需要 |
 
 ### Tier D — 不暴露给 Control API（Console 专用）
 
@@ -87,7 +87,7 @@ Benchmark 向导、Selection 草稿 UI、用户密码、前端偏好等 — 留�
 Inference   Gateway  /v1/*                 OpenAI 生态，长期稳定
 Control     Gateway  /platform/v1/*         Nebula 原生 REST + Operation + API Key
 Console     BFF + 前端                      人机；调用与 Control 相同的 service 层
-Internal    Router / Scheduler / etcd       永不对外
+Internal    Router / Scheduler / MetaStore       永不对外
 ```
 
 ---
@@ -217,7 +217,7 @@ I0 阻塞 I1。I2 各项独立排期，**不**作为 v1 完成前提。
 ## 7. 明确不做
 
 - 第三方推理框架 API / ID 兼容  
-- 暴露 etcd、Router 管理口、引擎直连 URL 作为业务发现  
+- 暴露 MetaStore、Router 管理口、引擎直连 URL 作为业务发现  
 - Tier D 控制台能力整体搬进 Control API  
 - 推理热路径嵌入 compat / 部署逻辑  
 - 用 K8s Service 替代 `/endpoints/` 热路径发现  

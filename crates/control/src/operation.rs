@@ -7,7 +7,7 @@ use crate::error::ServiceError;
 use crate::inventory::{count_ready_replicas, list_replicas};
 use crate::store::{get_model_deployment, now_ms};
 
-/// Operation records live in etcd with a short TTL (see `OPERATION_TTL_MS`).
+/// Operation records live in MetaStore with a short TTL (see `OPERATION_TTL_MS`).
 pub const OPERATION_PREFIX: &str = "/operations/";
 pub const OPERATION_TTL_MS: u64 = 86_400_000; // 24h
 

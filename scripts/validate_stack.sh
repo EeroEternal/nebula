@@ -5,13 +5,10 @@ set -euo pipefail
 GATEWAY="${GATEWAY:-http://127.0.0.1:8081}"
 ENGINE="${ENGINE_URL:-http://127.0.0.1:10825}"
 NODE_METRICS="${NODE_METRICS:-http://127.0.0.1:9090/metrics}"
-ETCD_ENDPOINT="${ETCD_ENDPOINT:-http://127.0.0.1:2379}"
+NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 MODEL_UID="${MODEL_UID:-deepseek_v4_flash_0731}"
 MODEL_NAME="${MODEL_NAME:-deepseek-v4-flash-0731}"
-ETCDCTL="${ETCDCTL:-etcdctl}"
-if ! command -v "$ETCDCTL" >/dev/null 2>&1 && [ -x "$HOME/bin/etcdctl" ]; then
-  ETCDCTL="$HOME/bin/etcdctl"
-fi
+META_CTL="${META_CTL:-$(cd "$(dirname "$0")" && pwd)/meta_ctl.py}"
 
 pass=0
 fail=0
@@ -24,8 +21,8 @@ echo "========== Nebula stack validation =========="
 echo "gateway=$GATEWAY engine=$ENGINE model=$MODEL_NAME"
 echo ""
 
-echo "--- 1. etcd endpoint ---"
-ep=$("$ETCDCTL" --endpoints="$ETCD_ENDPOINT" get "/endpoints/${MODEL_UID}/0" 2>/dev/null | tail -1 || true)
+echo "--- 1. MetaStore endpoint ---"
+ep=$("$META_CTL" --endpoints="$NEBULA_META_ENDPOINT" get "/endpoints/${MODEL_UID}/0" 2>/dev/null | tail -1 || true)
 if echo "$ep" | grep -q '"status":"ready"'; then note "endpoint ready"; else bad "endpoint not ready: $ep"; fi
 
 echo "--- 2. direct engine health ---"

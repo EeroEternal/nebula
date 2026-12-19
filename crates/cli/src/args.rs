@@ -56,10 +56,9 @@ pub struct Args {
     )]
     pub kv_url: String,
 
-    /// MetaStore endpoint(s): `nebula://host:2380`, `etcd://host:2379`, `local:///path`, `memory://`
+    /// MetaStore endpoint(s): `nebula://host:2380`, `local:///path`, `memory://`
     #[arg(
         long = "meta-endpoint",
-        visible_alias = "etcd-endpoint",
         env = "NEBULA_META_ENDPOINT",
         default_value = "nebula://127.0.0.1:2380"
     )]
@@ -106,14 +105,7 @@ impl Args {
     }
 
     pub fn meta_endpoints(&self) -> Vec<String> {
-        if self.meta_endpoint == "nebula://127.0.0.1:2380" {
-            if let Ok(legacy) = std::env::var("ETCD_ENDPOINT") {
-                if !legacy.trim().is_empty() {
-                    return common::parse_etcd_endpoints(&legacy);
-                }
-            }
-        }
-        common::parse_etcd_endpoints(&self.meta_endpoint)
+        common::parse_meta_endpoints(&self.meta_endpoint)
     }
 }
 

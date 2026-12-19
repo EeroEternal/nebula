@@ -37,7 +37,7 @@ pub struct RunningModel {
     pub drain_started_ms: Option<u64>,
     /// Recovery budget exhausted — skip further restarts.
     pub failed: bool,
-    /// Last runtime/static capability snapshot (refreshed into etcd by heartbeat).
+    /// Last runtime/static capability snapshot (refreshed into MetaStore by heartbeat).
     pub capability: Option<common::ReplicaCapability>,
 }
 
@@ -276,7 +276,7 @@ async fn drain_then_stop(
     };
 
     if just_started {
-        // etcd write outside running lock
+        // MetaStore write outside running lock
         mark_endpoint_draining(
             store,
             endpoint_state,
@@ -288,7 +288,7 @@ async fn drain_then_stop(
         return Ok(());
     }
 
-    // etcd stats read outside running lock
+    // MetaStore stats read outside running lock
     let pending = pending_requests(store, model_uid, replica_id)
         .await
         .unwrap_or(0);
@@ -620,7 +620,7 @@ async fn start_replica(
 
 /// Reconcile local replicas for one model against the desired placement plan.
 ///
-/// C2: holds `running` only for snapshot / commit; download / start / stop / etcd
+/// C2: holds `running` only for snapshot / commit; download / start / stop / MetaStore
 /// side-effects run outside the lock.
 #[allow(clippy::too_many_arguments)] // reconcile entrypoint wired from node runtime
 pub async fn reconcile_model(

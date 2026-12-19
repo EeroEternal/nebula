@@ -270,7 +270,7 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
             };
 
             let primary: Arc<dyn MetaStore> = if let Some(upstream_raw) = proxy_upstream {
-                let endpoints = common::parse_etcd_endpoints(&upstream_raw);
+                let endpoints = common::parse_meta_endpoints(&upstream_raw);
                 let upstream = MetaStoreHandle::connect(&endpoints).await?;
                 let cached: Vec<String> = cache_prefixes
                     .split(',')
@@ -451,7 +451,7 @@ async fn wrap_routes(
         let (prefix, uri) = spec.split_once('=').ok_or_else(|| {
             CliError::general(format!("invalid --route '{spec}': expected 'prefix=uri'"))
         })?;
-        let endpoints = common::parse_etcd_endpoints(uri);
+        let endpoints = common::parse_meta_endpoints(uri);
         let backend = MetaStoreHandle::connect(&endpoints).await?;
         router = router.with_route(prefix.to_string(), backend.as_arc());
     }

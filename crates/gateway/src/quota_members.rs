@@ -122,7 +122,7 @@ impl MemberRegistry {
         }
     }
 
-    /// Background refresher; stops reporting to the view once etcd stops answering
+    /// Background refresher; stops reporting to the view once MetaStore stops answering
     /// (the view then goes stale on its own and admission degrades per policy).
     pub fn spawn_refresher(self: Arc<Self>) {
         tokio::spawn(async move {

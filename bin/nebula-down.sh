@@ -29,8 +29,8 @@ stop_by_pattern "Router" "router"
 stop_by_pattern "Node Daemon" "node"
 stop_by_pattern "vLLM Engine" "vllm"
 
-# Optional: Stop Etcd? Usually we might want to keep it running, but for dev simplicity:
-# echo "Stopping Etcd..."
-# pkill -x "etcd" || echo "Etcd not running"
+# Optional: stop built-in metad for dev cleanup.
+# echo "Stopping metad..."
+# pkill -x "metad" || echo "metad not running"
 
 echo "Cleanup complete."

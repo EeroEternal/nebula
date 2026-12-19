@@ -5,7 +5,7 @@
 
 ## 拓扑
 
-控制面：etcd（单节点）+ gateway / router / scheduler / node / bff。  
+控制面：MetaStore（单节点）+ gateway / router / scheduler / node / bff。  
 引擎（已有容器复用）：vLLM `qwen15_moe_vllm`（GPU 0,1 :10826）+ SGLang `qwen15_moe_sglang`（GPU 6,7 :10824），模型均为 Qwen1.5-MoE-A2.7B-Chat。
 
 ## 结果
@@ -23,11 +23,11 @@
 | `phase0_tenant_isolation` | PASS（A 限流 429 / B 隔离 / ACL 403） |
 | abort 契约（`test_cancel_sse` / 主动断流） | FAIL → 已修脚本（硬关 TCP）；Router 路径本身可用 |
 | BFF `slos/*/evaluate` 的 ttft/latency | FAIL → 根因：多 `model_uid` histogram 未按 `le` 合并；已修解析 + 按模型过滤 |
-| 生产 etcd 三节点切入 | ⏸ |
+| 生产 MetaStore 三节点切入 | ⏸ |
 | Prometheus 告警实触发 | ⏸ |
 
 ## 结论
 
 pro6000 上 **Gateway→Router→双引擎** 主路径与 **多租户隔离** 已通过；控制面可滚动升级且复用引擎。
 
-跟进（同 PR）：histogram 分位数合并 + 按 `model_uid` 过滤；`test_cancel_sse.sh` 改为中途硬关连接。生产 etcd HA 与告警实触发仍待维护窗。
+跟进（同 PR）：histogram 分位数合并 + 按 `model_uid` 过滤；`test_cancel_sse.sh` 改为中途硬关连接。生产 MetaStore HA 与告警实触发仍待维护窗。

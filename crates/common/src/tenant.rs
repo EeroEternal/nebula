@@ -58,7 +58,7 @@ pub struct TenantQuota {
     pub allowed_models: Option<Vec<String>>,
 }
 
-/// Tenant entity. etcd: `/tenants/{tenant_id}`
+/// Tenant entity. MetaStore: `/tenants/{tenant_id}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tenant {
     pub tenant_id: String,
@@ -84,7 +84,7 @@ fn default_true() -> bool {
 }
 
 /// Engine / hardware price table for cost attribution.
-/// etcd: `/pricing/{price_id}`
+/// MetaStore: `/pricing/{price_id}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CostPriceConfig {
     pub price_id: String,
@@ -108,7 +108,7 @@ fn default_currency() -> String {
 }
 
 /// Aggregated usage for a tenant in a fixed window.
-/// etcd: `/usage/{tenant_id}/{window_start_ms}`
+/// MetaStore: `/usage/{tenant_id}/{window_start_ms}`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageWindow {
     pub tenant_id: String,

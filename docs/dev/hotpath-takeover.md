@@ -80,7 +80,7 @@ Nebula 对下游推理服务保持**零业务侵入与通用契约假定**：
    - **C3（标准错误码）**：502/504/429/413 等统一 Envelope，下游返回标准 OpenAI JSON 时原样透传。
    - **C4/C5（能力门控）**：根据下游注册的 `capabilities` 对 `tool_calling` 等高级能力进行网关前置门控拦截（拒绝静默丢参）。
 2. **端点注册契约（Discovery Contract）**：
-   - Nebula Router 仅通过 etcd 监听 `/endpoints/{model_uid}/{replica_id}`：
+   - Nebula Router 仅通过 MetaStore 监听 `/endpoints/{model_uid}/{replica_id}`：
      ```json
      {
        "base_url": "http://<powerllm_ip>:<port>",
@@ -120,11 +120,11 @@ backend/powerllm/v2/
 ├── plugins/
 │   └── nebula/
 │       ├── __init__.py
-│       └── registrar.py        # 可选组件：向 etcd /endpoints/ 注册带 Lease 的心跳
+│       └── registrar.py        # 可选组件：向 MetaStore /endpoints/ 注册带 Lease 的心跳
 ```
 
 1. **端点注册插件 (`NebulaRegistrar`)**：
-   - **配置驱动**：读取 `NEBULA_ETCD_ENDPOINTS`（未配置时不导入任何 etcd 依赖，零侵入）；
+   - **配置驱动**：读取 `NEBULA_NEBULA_META_ENDPOINTS`（未配置时不导入任何 MetaStore 依赖，零侵入）；
    - **生命周期挂钩**：当 Supervisor/Worker 确认 Model Replica 状态变为 `READY` 时，写入 `/endpoints/{model_uid}/{replica_id}` 并挂载 TTL 租约（5~10s）；当模型卸载或进程退出时主动撤销。
 2. **网关信任与上下文透传 (`restful_api.py`)**：
    - 当检测到受信任网关请求头（如 `X-Nebula-Internal-Auth`）时，跳过重复的客户 Token 解析校验；
@@ -139,6 +139,6 @@ backend/powerllm/v2/
 1. **第一阶段（PowerLLM 自身底座优化）**：
    - 落地 Phase 1~4，确保 PowerLLM 在独立无网关状态下单机短文本/长文本性能达到极致。
 2. **第二阶段（Nebula 端点契约验证）**：
-   - 在测试集群启动 Nebula Gateway 与 Router，手动向 etcd `/endpoints/` 注入 PowerLLM 服务的端点，验证 OpenAI / Anthropic 格式互转及 Abort 级联表现。
+   - 在测试集群启动 Nebula Gateway 与 Router，手动向 MetaStore `/endpoints/` 注入 PowerLLM 服务的端点，验证 OpenAI / Anthropic 格式互转及 Abort 级联表现。
 3. **第三阶段（自动注册插件接入）**：
    - 在 PowerLLM 中激活 `NebulaRegistrar`，实现集群实例上线、扩缩容、故障下线时在 Nebula 路由池的毫秒级自动化感知。

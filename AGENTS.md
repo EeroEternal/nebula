@@ -33,7 +33,7 @@ Hard limit **80 lines**, machine-checked by [`scripts/check_agents_budget.sh`](s
 3. **Safe Stash**: Honest names; `git diff --stat` before stash; `cargo check --tests` after pop; never stash lockfiles or build scripts.
 4. **Release Guardrail**: No merge to main and no release tags without explicit human approval.
 5. **CLI-First & Headless**: No Web UI (`frontend/` removed). All ops use `nebula` CLI (`--json`, `--dry-run`, `--wait`, deterministic exit codes `0..5`) and HTTP/OpenAI APIs.
-6. **MetaStore is control-plane authority**: 准入三问; one write owner; Gateway/Router hot path reads `/endpoints/` via reactive snapshot only. Pluggable via `crates/meta` (`nebula serve meta` WAL/Raft or etcd).
+6. **MetaStore is control-plane authority**: 准入三问; one write owner; Gateway/Router hot path reads `/endpoints/` via reactive snapshot only. Pluggable via `crates/meta` (`nebula serve meta` WAL/Raft).
 7. **K8s is execution plane only**: do not replace MetaStore with the kube API; no dual-reconcile of Node vs controller.
 8. **Local CI only**: Never add or revive GitHub Actions test workflows. Push gate is `./scripts/ci.sh`.
 9. **Plugin/middleware** for custom data-plane logic. Never hardcode tenant branches into the core pipeline.

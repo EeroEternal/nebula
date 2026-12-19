@@ -5,7 +5,6 @@
 //! - `local:///path/to/dir` or `file:///path/to/dir` — embedded WAL+Snapshot `LocalMetaStore`
 //! - `nebula://host:port` (or comma-separated list) — `RemoteMetaStore` to `nebula-metad` (HTTP)
 //! - `nebula+https://host:port` — `RemoteMetaStore` over HTTPS
-//! - `etcd://host:port` or legacy `http://...` / `https://...` — `EtcdMetaStore`
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +12,6 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::engine::{LocalMetaConfig, LocalMetaStore};
-use crate::etcd::EtcdMetaStore;
 use crate::remote::RemoteMetaStore;
 use crate::types::{spawn_lease_keepalive_task, MetaStore, WatchStream};
 
@@ -86,19 +84,7 @@ impl MetaStoreHandle {
             return Ok(Self::from_store(RemoteMetaStore::connect(&http_urls)?));
         }
 
-        // Legacy `http://` / `https://` or explicit `etcd://` routes to EtcdMetaStore.
-        let etcd_urls: Vec<String> = cleaned
-            .iter()
-            .map(|ep| {
-                if let Some(rest) = ep.strip_prefix("etcd://") {
-                    format!("http://{rest}")
-                } else {
-                    ep.clone()
-                }
-            })
-            .collect();
-        let etcd = EtcdMetaStore::connect(&etcd_urls).await?;
-        Ok(Self::from_store(etcd))
+        anyhow::bail!("unsupported MetaStore endpoint scheme: {first}")
     }
 
     /// Spawn a background lease keepalive loop for `lease_id`.
@@ -179,5 +165,30 @@ impl MetaStore for MetaStoreHandle {
 
     async fn revoke_lease(&self, lease_id: i64) -> Result<u64> {
         self.inner.revoke_lease(lease_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_unsupported_endpoint_scheme() {
+        let error = MetaStoreHandle::connect(&["http://127.0.0.1:9999".to_string()])
+            .await
+            .err()
+            .expect("unsupported scheme must fail closed");
+        assert!(error
+            .to_string()
+            .contains("unsupported MetaStore endpoint scheme"));
+    }
+
+    #[tokio::test]
+    async fn accepts_memory_endpoint() {
+        let store = MetaStoreHandle::connect(&["memory://".to_string()])
+            .await
+            .unwrap();
+        store.put("/k", b"v".to_vec(), None).await.unwrap();
+        assert!(store.get("/k").await.unwrap().is_some());
     }
 }

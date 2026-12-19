@@ -8,7 +8,7 @@ Nebula 是纯无头（Headless）、CLI-First、零 BFF 依赖的推理编排平
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `--meta-endpoint`（别名 `--etcd-endpoint`） | `NEBULA_META_ENDPOINT`（兼容 `ETCD_ENDPOINT`） | `nebula://127.0.0.1:2380` | MetaStore 地址，支持 `nebula://`、`etcd://`、`local://`、`memory://`（逗号分隔多端点） |
+| `--meta-endpoint` | `NEBULA_META_ENDPOINT` | `nebula://127.0.0.1:2380` | MetaStore 地址，支持 `nebula://`、`nebula+https://`、`local://`、`file://`、`memory://`（逗号分隔多端点） |
 | `--gateway-url` | `NEBULA_GATEWAY_URL` | `http://127.0.0.1:8081` | Gateway HTTP 入口 |
 | `--router-url` | `NEBULA_ROUTER_URL` | `http://127.0.0.1:8080` | Router HTTP 入口 |
 | `--scheduler-url` | `NEBULA_SCHEDULER_URL` | `http://127.0.0.1:8082` | Scheduler HTTP 入口 |

@@ -31,7 +31,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         &args.common.log_format,
     );
 
-    let store = meta::MetaStoreHandle::connect(&args.common.etcd_endpoints()).await?;
+    let store = meta::MetaStoreHandle::connect(&args.common.meta_endpoints()).await?;
 
     let strategy = crate::strategy::parse_strategy(&args.routing_strategy).unwrap_or_else(|e| {
         tracing::error!(error=%e, "invalid routing strategy");

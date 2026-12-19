@@ -8,7 +8,7 @@
 | 入口 | 地址（默认） | 用途 |
 |------|--------------|------|
 | `nebula` CLI | 本地命令 + `NEBULA_META_ENDPOINT` | 部署模型、扩缩容、排空、观测与诊断 |
-| MetaStore | `nebula://127.0.0.1:2380`（或 etcd `:2379`） | 控制面协调层（`nebula serve meta` WAL/Raft） |
+| MetaStore | `nebula://127.0.0.1:2380` | 控制面协调层（`nebula serve meta` WAL/Raft） |
 | 推理 API | `http://<主机>:8081` | 业务系统调用大模型（OpenAI/Anthropic 兼容） |
 
 单机体验可直接用 `nebula up` 一键拉起全套控制面与数据面；生产环境推荐 `nebula serve <role>` 或 `./bin/nebula-up.sh`。
@@ -18,7 +18,7 @@
 | 依赖 | 版本/说明 |
 |------|-----------|
 | **Rust** | stable（用于编译 nebula 各组件） |
-| **MetaStore** | 内置 `nebula serve meta`（零外部依赖 WAL/Raft），或兼容 etcd v3.x |
+| **MetaStore** | 内置 `nebula serve meta`（零外部依赖 WAL/Raft） |
 | **推理引擎** | vLLM / SGLang / xengine / TokenSpeed |
 | **NVIDIA GPU** | 需要足够显存加载目标模型 |
 | **CUDA** | 与引擎兼容的版本 |
@@ -33,24 +33,21 @@ cargo build --workspace
 - `nebula`（主 CLI 与 `nebula serve <meta|scheduler|router|gateway>`、`nebula up`）
 - `metad` / `scheduler` / `router` / `gateway` / `node` / `k8s-controller`（独立角色二进制）
 
-## 3. 启动 etcd
+## 3. 启动 MetaStore
 
-使用 Docker 快速启动：
+使用内置 MetaStore（无需外部数据库）：
 
 ```bash
-docker run -d --name etcd \
-  -p 2379:2379 -p 2380:2380 \
-  quay.io/coreos/etcd:v3.5.0 \
-  /usr/local/bin/etcd \
-  --advertise-client-urls http://0.0.0.0:2379 \
-  --listen-client-urls http://0.0.0.0:2379
+./target/debug/metad \
+  --listen 0.0.0.0:2380 \
+  --data-dir /var/lib/nebula/meta
 ```
 
 验证健康：
 
 ```bash
-curl http://127.0.0.1:2379/health
-# 预期：{"health":"true","reason":""}
+curl http://127.0.0.1:2380/healthz
+# 预期：ok
 ```
 
 ## 4. 按顺序启动服务
@@ -73,7 +70,7 @@ curl http://127.0.0.1:2379/health
 ```bash
 ./target/debug/nebula-node \
   --node-id $(hostname) \
-  --etcd-endpoints http://127.0.0.1:2379
+  --meta-endpoint nebula://127.0.0.1:2380
 ```
 
 Node 会：
@@ -95,7 +92,7 @@ curl http://127.0.0.1:10814/v1/models
 ```bash
 ./target/debug/nebula-router \
   --listen 0.0.0.0:18081 \
-  --etcd-endpoints http://127.0.0.1:2379
+  --meta-endpoint nebula://127.0.0.1:2380
 ```
 
 验证健康：
@@ -143,7 +140,7 @@ export NEBULA_AUTH_TOKENS="devtoken:admin,viewtoken:viewer,acme-token:operator:a
 # 可选：每分钟每 token（或每租户）的请求上限
 export NEBULA_AUTH_RATE_LIMIT_PER_MINUTE=120
 
-# 可选：开启多租户配额准入（读 etcd /tenants/）；关闭时保持单 token 兼容
+# 可选：开启多租户配额准入（读 MetaStore /tenants/）；关闭时保持单 token 兼容
 # export NEBULA_MULTI_TENANT=1
 ```
 
@@ -178,7 +175,7 @@ export OBSERVE_AUTH_MODE=internal
 
 ./target/debug/nebula-bff \
   --listen-addr 0.0.0.0:18090 \
-  --etcd-endpoint http://127.0.0.1:2379 \
+  --meta-endpoint nebula://127.0.0.1:2380 \
   --router-url http://127.0.0.1:18081
 ```
 
@@ -191,7 +188,7 @@ export OBSERVE_TOKEN=<your-internal-service-token>
 
 ./target/debug/nebula-bff \
   --listen-addr 0.0.0.0:18090 \
-  --etcd-endpoint http://127.0.0.1:2379 \
+  --meta-endpoint nebula://127.0.0.1:2380 \
   --router-url http://127.0.0.1:18081
 ```
 
@@ -274,7 +271,7 @@ curl -s http://127.0.0.1:8081/v1/score \
 
 | 服务 | 默认端口 | 说明 |
 |------|----------|------|
-| etcd | 2379 | 元数据存储 |
+| MetaStore | 2380 | 元数据存储（内置 `metad`） |
 | vLLM | 10814 | 模型推理（由 node 自动启动） |
 | Router | 18081 | 请求路由 |
 | BFF | 18090 | 管理与 v2 API（审计/观测/模型管理） |
@@ -290,7 +287,7 @@ curl -s http://127.0.0.1:8081/v1/score \
 | nebula 控制面 | workspace 版本（当前 1.10.0） | `./scripts/ci.sh`（本地全量） |
 | 引擎镜像（vLLM / SGLang / xengine） | 任意受支持引擎版本 | `cargo test -p kv` / `nebula serve kv` |
 | Nebula KV Manager（`crates/kv`） | 内置于 `nebula` 单二进制 | `nebula serve kv --listen 0.0.0.0:9000` |
-| etcd | `quay.io/coreos/etcd:v3.5.17` | `etcdctl endpoint health` |
+| MetaStore | 内置于 `nebula` 单二进制 / `metad` | `meta_ctl.py endpoint health` |
 | kv-events 线上格式 | v0.23 字节级校准（map-form/int-hash） | 换引擎版本 = 重跑 prefix-affinity §5 校准 |
 
 > **升级纪律**：先在测试环境过门禁 → 再改生产 pin。禁止跳门禁直接升。
@@ -340,36 +337,32 @@ curl -s http://127.0.0.1:8081/v1/score \
 - `nebula_router_stage_prefill_spillover_total`：`pd_split` Prefill 池饱和时溢出至空闲 Decode 副本计数。
 - `nebula_router_stage_stats_missing_total{decision="short_bypass"|"prefill_spillover"|"warm_signal_cold"}`：**因缺少新鲜 `/stats/` 而无法评估**的阶段决策计数。非零意味着 `/stats/` 管道没通（`nebula-node` / `k8s-controller` 的 scrape 没跑或副本不上报），此时短请求旁路与 Prefill 溢流**静默失效**，`pd_split` 会退化成"全部走 Prefill"——排查顺序见下方「数值先看它」。
 
-## 7.7 etcd 备份与恢复
+## 7.7 MetaStore 备份与恢复
 
 ```bash
-# 备份（cron 建议每小时）
-docker exec nebula-etcd etcdctl --endpoints=127.0.0.1:12379 \
-  snapshot save /backup/etcd-$(date +%Y%m%d%H%M).db
+# 备份（cron 建议每小时）：复制 WAL/Snapshot data-dir
+tar czf /backup/nebula-meta-$(date +%Y%m%d%H%M).tar.gz -C /var/lib/nebula meta
 
-# 验证快照
-etcdctl snapshot status /backup/etcd-xxx.db
-
-# 恢复（新数据目录起空集群）
-etcdctl snapshot restore /backup/etcd-xxx.db --data-dir /var/lib/etcd-restore
-# 然后用该 data-dir 重启 etcd 容器
+# 恢复：停 metad 后解压到新 data-dir，再以同一路径启动
+tar xzf /backup/nebula-meta-xxx.tar.gz -C /var/lib/nebula
+./target/release/metad --listen 0.0.0.0:2380 --data-dir /var/lib/nebula/meta
 ```
 
-> 模型/部署期望态全在 etcd；Postgres（BFF 业务数据）用 `pg_dump` 常规备份。**KV 前缀索引不在备份范围**（可丢可重建缓存）。
+> 模型/部署期望态全在 MetaStore；Postgres（BFF 业务数据）用 `pg_dump` 常规备份。**KV 前缀索引不在备份范围**（可丢可重建缓存）。
 
 ## 7.8 升级与回滚
 
 **升级（控制面二进制）**：
 1. 测试环境过 `./scripts/ci.sh`；
 2. 目标机 `git pull && cargo build --release`（注意 GLIBC：在目标机或同基镜像内构建）；
-3. `./scripts/nebula-stack.sh restart-control-plane`（仅滚动重启 Router / Gateway / BFF / k8s-controller，保留 etcd 中的 `/deployments/{model_uid}` 期望与运行中的引擎 Pod；注意不要使用 `stop`，`stop` 为全栈下线，会删除 deployment 期望与模型 Pod）；
+3. `./scripts/nebula-stack.sh restart-control-plane`（仅滚动重启 Router / Gateway / BFF / k8s-controller，保留 MetaStore 中的 `/deployments/{model_uid}` 期望与运行中的引擎 Pod；注意不要使用 `stop`，`stop` 为全栈下线，会删除 deployment 期望与模型 Pod）；
 4. 验证：`probe_stack.sh` + 发一条推理请求 + Router `/metrics` 无 error 计数增长。
 
 **升级（引擎镜像 / Nebula KV）**：
 1. 运行 `./scripts/ci.sh` 验证 `crates/kv` 单测与端到端测试；
 2. 更新 ModelSpec 的 `docker_image` → controller 感知 → pod 重建（声明式，无需手动删 pod）。
 
-**回滚** = 反向重跑上述步骤（版本回退 + 重启）；etcd 数据无需回滚（结构体 serde-default 向后兼容）。引擎回滚后**必须**抽查 `no_signal` 计数（线上格式校准风险点）。
+**回滚** = 反向重跑上述步骤（版本回退 + 重启）；MetaStore 数据无需回滚（结构体 serde-default 向后兼容）。引擎回滚后**必须**抽查 `no_signal` 计数（线上格式校准风险点）。
 
 ## 7.9 多 gateway 前置接入：xLB（TLS 卸载 + 整机故障切换）
 
@@ -398,7 +391,7 @@ export NEBULA_GATEWAY_QUOTA_MEMBERS=2   # 默认 1 = 单副本，行为与以前
 ```
 
 - 默认**不设**这个变量：每个 Gateway 会注册 `/gateways/{instance_id}`（lease，`NEBULA_GATEWAY_MEMBER_TTL_MS` 默认 15000、`..._REFRESH_MS` 默认 2000），按实时成员数自动分片并在成员进出时重分片；视图不可信时默认 `fail_closed`（`503`，可用 `NEBULA_GATEWAY_QUOTA_DEGRADED=fail_open` 改成按全局限额服务并计数）。
-- 设了它就变成**固定分母**（不写 etcd）：隔离网络/固定拓扑时用；此时**扩缩 Gateway 必须同步改这个值**，否则调小了会真超卖。
+- 设了它就变成**固定分母**（不写 MetaStore）：隔离网络/固定拓扑时用；此时**扩缩 Gateway 必须同步改这个值**，否则调小了会真超卖。
 - `limit < N` 的租户会被全部拒绝（一个槽位不能切开），整数余数也丢弃——严格优先于可用性。
 - 单个 Gateway 挂掉后，剩下副本仍只用自己的分片，可用量掉到 `(N-1)/N`，不会自动再分配。
 - 引擎级队列额度 `NEBULA_GATEWAY_QUEUE_MAX_CONCURRENCY` 不受此变量影响，仍是 per-Gateway。
@@ -554,14 +547,14 @@ kill -9 <pid>
 Router 如果绑定端口失败会静默退出。启动时建议加 `RUST_BACKTRACE=1`：
 
 ```bash
-RUST_BACKTRACE=1 ./target/debug/nebula-router --listen 0.0.0.0:18081 --etcd-endpoints http://127.0.0.1:2379
+RUST_BACKTRACE=1 ./target/debug/nebula-router --listen 0.0.0.0:18081 --meta-endpoint nebula://127.0.0.1:2380
 ```
 
 ---
 
 ## 9. Docker Compose（控制面）
 
-提供基础控制面编排（含 etcd/gateway/router/scheduler/bff，不含 GPU 的 nebula-node / vLLM）。
+提供基础控制面编排（含 MetaStore/gateway/router/scheduler/bff，不含 GPU 的 nebula-node / vLLM）。
 
 ```bash
 docker compose up -d --build

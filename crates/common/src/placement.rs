@@ -11,7 +11,7 @@ pub struct PlacementAssignment {
     pub engine_config_path: String,
     pub port: u16,
 
-    /// Legacy single-GPU field (kept for backward compatibility with existing etcd data)
+    /// Legacy single-GPU field (kept for backward compatibility with existing MetaStore data)
     #[serde(default)]
     pub gpu_index: Option<u32>,
 

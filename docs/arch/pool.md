@@ -12,7 +12,7 @@
 
 - 全自动跨池搬进程、热路径原地迁移
 - 引擎内部 prefill/decode 线程或 cache-aware 调度
-- 用 Kubernetes API 替代 etcd 作为 Nebula 元数据权威
+- 用 Kubernetes API 替代 MetaStore 作为 Nebula 元数据权威
 - 无引擎原生能力时开放跨节点 TP / PD（矩阵拒绝即可）
 
 ## 概念
@@ -38,7 +38,7 @@ Router 只读 endpoints；不知「池」也可选路
 
 ## 数据模型（v0 草案）
 
-**HardwarePool**（拟 etcd `/pools/{pool_id}`，BFF 写、Scheduler 读）：
+**HardwarePool**（拟 MetaStore `/pools/{pool_id}`，BFF 写、Scheduler 读）：
 
 - `pool_id`、`display_name`
 - `platform`（如 `nvidia-cuda`）、可选 `device_class`
@@ -60,16 +60,16 @@ Router 只读 endpoints；不知「池」也可选路
 
 节点不进池：仅 `/nodes/…/status` lease 心跳；池是控制面配置，不是 Node 自报权威。
 
-## Owner 与 etcd
+## Owner 与 MetaStore
 
 | 对象 | 写者 | 说明 |
 |------|------|------|
-| `/pools/` | BFF | 持久配置；实现时写入 [`../dev/etcd.md`](../dev/etcd.md) 与 Keyspace 表 |
+| `/pools/` | BFF | 持久配置；实现时写入 [`../dev/metastore.md`](../dev/metastore.md) 与 Keyspace 表 |
 | Deployment 池/拓扑字段 | BFF | 期望状态唯一写入口不变 |
 | Placement | Scheduler | 唯一放置写入口；拒绝双 reconcile |
 | `/endpoints/` | Node | lease；Router 热路径只看这里 |
 
-池水位/历史利用率 → Prometheus 或 Postgres，**不**进 etcd 时序。
+池水位/历史利用率 → Prometheus 或 Postgres，**不**进 MetaStore 时序。
 
 ## 调度规则（实现时）
 

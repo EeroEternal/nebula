@@ -960,7 +960,7 @@ pub async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("etcd error: {}", e),
+                format!("MetaStore error: {}", e),
             )
                 .into_response();
         }

@@ -147,8 +147,8 @@ async fn reconcile_once(
         }
     }
 
-    // 4. Load stats from etcd (control-plane hot path for autoscaling)
-    let stats_by_model = fetch_stats_from_etcd(store).await?;
+    // 4. Load stats from MetaStore (control-plane hot path for autoscaling)
+    let stats_by_model = fetch_stats_from_meta(store).await?;
 
     // 5. For each placement, reconcile
     for plan in &plans {
@@ -230,7 +230,7 @@ async fn reconcile_once(
             }
         }
 
-        // Clean up stale endpoint / stats keys from etcd
+        // Clean up stale endpoint / stats keys from MetaStore
         for replica_id in &stale_replica_ids {
             let ep_key = format!("/endpoints/{}/{}", plan.model_uid, replica_id);
             let _ = store.delete(&ep_key).await;
@@ -665,8 +665,8 @@ async fn add_replacement_replicas_from_plan(
     }
 }
 
-/// P0-2: load EndpointStats from etcd `/stats/`, grouped by model_uid.
-async fn fetch_stats_from_etcd(
+/// P0-2: load EndpointStats from MetaStore `/stats/`, grouped by model_uid.
+async fn fetch_stats_from_meta(
     store: &MetaStoreHandle,
 ) -> anyhow::Result<HashMap<String, Vec<EndpointStats>>> {
     let mut stats_by_model: HashMap<String, Vec<EndpointStats>> = HashMap::new();

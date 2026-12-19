@@ -46,7 +46,7 @@ pub struct SharedL2PoolSpec {
     /// Optional Mooncake master RPC endpoint (`host:port`) or mock root path.
     #[serde(default)]
     pub master_addr: Option<String>,
-    /// Optional Mooncake HTTP/etcd metadata server URL (`http://host:port/metadata`).
+    /// Optional Mooncake HTTP/MetaStore metadata server URL (`http://host:port/metadata`).
     #[serde(default)]
     pub metadata_server: Option<String>,
     /// Shared L2 transport protocol (`"rdma"` or `"tcp"`, default `"rdma"`).
@@ -214,7 +214,7 @@ pub struct ReplicaPlacementSpec {
 
 /// Declares how a model should run — similar to a K8s Deployment spec.
 ///
-/// Stored in etcd under `/deployments/{model_uid}`.
+/// Stored in MetaStore under `/deployments/{model_uid}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelDeployment {
     /// References the ModelSpec's model_uid.

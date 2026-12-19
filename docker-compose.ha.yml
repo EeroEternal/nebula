@@ -1,8 +1,8 @@
 # Nebula HA topology (optimization N1 / ha_roadmap Phase C)
 #
-# - etcd 3-node cluster
+# - built-in metad 3-node Raft cluster
 # - gateway / router ×2 (stateless) behind Caddy LB
-# - scheduler ×2 (etcd election; follower /healthz = 503)
+# - scheduler ×2 (metad leader election; follower /healthz = 503)
 #
 # Usage:
 #   docker compose -f docker-compose.ha.yml up -d --build
@@ -10,82 +10,89 @@
 # External ports:
 #   8081  → gateway LB
 #   18081 → router LB
-#   2379  → etcd client (etcd1)
+#   12379 → metad client (meta1)
 #
 # Drill checklist: docs/manual/module.md（高可用）
 
 version: "3.9"
 
-x-etcd-endpoints: &etcd-endpoints
-  ETCD_ENDPOINT: http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+x-meta-endpoints: &meta-endpoints
+  NEBULA_META_ENDPOINT: nebula://meta1:2381,nebula://meta2:2381,nebula://meta3:2381
 
 x-gateway-env: &gateway-env
-  <<: *etcd-endpoints
+  <<: *meta-endpoints
   NEBULA_ROUTER_URL: http://router-lb:18081
   NEBULA_GATEWAY_ADDR: 0.0.0.0:8081
   NEBULA_AUTH_TOKENS: "devtoken:admin,viewtoken:viewer"
 
 x-router-env: &router-env
-  <<: *etcd-endpoints
+  <<: *meta-endpoints
   RUST_LOG: info
 
 services:
-  # --- etcd 3-node ---
-  etcd1:
-    image: quay.io/coreos/etcd:v3.5.16
+  # --- metad 3-node Raft ---
+  meta1:
+    build:
+      context: .
+      dockerfile: crates/meta/Dockerfile
     command:
-      - /usr/local/bin/etcd
-      - --name=etcd1
-      - --data-dir=/etcd-data
-      - --listen-client-urls=http://0.0.0.0:2379
-      - --advertise-client-urls=http://etcd1:2379
-      - --listen-peer-urls=http://0.0.0.0:2380
-      - --initial-advertise-peer-urls=http://etcd1:2380
-      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      - --initial-cluster-token=nebula-etcd
-      - --initial-cluster-state=new
+      - --node-id
+      - "1"
+      - --listen
+      - 0.0.0.0:2381
+      - --data-dir
+      - /data
+      - --bootstrap
+      - --peers
+      - 1=http://meta1:2381,2=http://meta2:2381,3=http://meta3:2381
     ports:
-      - "2379:2379"
+      - "12379:2381"
+    volumes:
+      - meta1-data:/data
     healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health", "--endpoints=http://127.0.0.1:2379"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2381/healthz"]
       interval: 5s
       timeout: 5s
       retries: 12
 
-  etcd2:
-    image: quay.io/coreos/etcd:v3.5.16
+  meta2:
+    build:
+      context: .
+      dockerfile: crates/meta/Dockerfile
     command:
-      - /usr/local/bin/etcd
-      - --name=etcd2
-      - --data-dir=/etcd-data
-      - --listen-client-urls=http://0.0.0.0:2379
-      - --advertise-client-urls=http://etcd2:2379
-      - --listen-peer-urls=http://0.0.0.0:2380
-      - --initial-advertise-peer-urls=http://etcd2:2380
-      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      - --initial-cluster-token=nebula-etcd
-      - --initial-cluster-state=new
+      - --node-id
+      - "2"
+      - --listen
+      - 0.0.0.0:2381
+      - --data-dir
+      - /data
+      - --peers
+      - 1=http://meta1:2381,2=http://meta2:2381,3=http://meta3:2381
+    volumes:
+      - meta2-data:/data
     healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health", "--endpoints=http://127.0.0.1:2379"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2381/healthz"]
       interval: 5s
       timeout: 5s
       retries: 12
 
-  etcd3:
-    image: quay.io/coreos/etcd:v3.5.16
+  meta3:
+    build:
+      context: .
+      dockerfile: crates/meta/Dockerfile
     command:
-      - /usr/local/bin/etcd
-      - --name=etcd3
-      - --data-dir=/etcd-data
-      - --listen-client-urls=http://0.0.0.0:2379
-      - --advertise-client-urls=http://etcd3:2379
-      - --listen-peer-urls=http://0.0.0.0:2380
-      - --initial-advertise-peer-urls=http://etcd3:2380
-      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
-      - --initial-cluster-token=nebula-etcd
-      - --initial-cluster-state=new
+      - --node-id
+      - "3"
+      - --listen
+      - 0.0.0.0:2381
+      - --data-dir
+      - /data
+      - --peers
+      - 1=http://meta1:2381,2=http://meta2:2381,3=http://meta3:2381
+    volumes:
+      - meta3-data:/data
     healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health", "--endpoints=http://127.0.0.1:2379"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:2381/healthz"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -98,11 +105,11 @@ services:
     environment:
       <<: *gateway-env
     depends_on:
-      etcd1:
+      meta1:
         condition: service_healthy
-      etcd2:
+      meta2:
         condition: service_healthy
-      etcd3:
+      meta3:
         condition: service_healthy
 
   gateway-b:
@@ -112,11 +119,11 @@ services:
     environment:
       <<: *gateway-env
     depends_on:
-      etcd1:
+      meta1:
         condition: service_healthy
-      etcd2:
+      meta2:
         condition: service_healthy
-      etcd3:
+      meta3:
         condition: service_healthy
 
   # --- router ×2 ---
@@ -130,10 +137,14 @@ services:
       - /app/router
       - --listen-addr
       - 0.0.0.0:18081
-      - --etcd-endpoint
-      - http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      - --meta-endpoint
+      - nebula://meta1:2381,nebula://meta2:2381,nebula://meta3:2381
     depends_on:
-      etcd1:
+      meta1:
+        condition: service_healthy
+      meta2:
+        condition: service_healthy
+      meta3:
         condition: service_healthy
 
   router-b:
@@ -146,10 +157,14 @@ services:
       - /app/router
       - --listen-addr
       - 0.0.0.0:18081
-      - --etcd-endpoint
-      - http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      - --meta-endpoint
+      - nebula://meta1:2381,nebula://meta2:2381,nebula://meta3:2381
     depends_on:
-      etcd1:
+      meta1:
+        condition: service_healthy
+      meta2:
+        condition: service_healthy
+      meta3:
         condition: service_healthy
 
   # --- scheduler ×2 (leader election) ---
@@ -158,11 +173,11 @@ services:
       context: .
       dockerfile: crates/scheduler/Dockerfile
     environment:
-      <<: *etcd-endpoints
+      <<: *meta-endpoints
     command:
       - /app/scheduler
-      - --etcd-endpoint
-      - http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      - --meta-endpoint
+      - nebula://meta1:2381,nebula://meta2:2381,nebula://meta3:2381
       - --default-node-id
       - node_gpu0
       - --default-port
@@ -170,7 +185,11 @@ services:
       - --listen-addr
       - 0.0.0.0:18082
     depends_on:
-      etcd1:
+      meta1:
+        condition: service_healthy
+      meta2:
+        condition: service_healthy
+      meta3:
         condition: service_healthy
 
   scheduler-b:
@@ -178,11 +197,11 @@ services:
       context: .
       dockerfile: crates/scheduler/Dockerfile
     environment:
-      <<: *etcd-endpoints
+      <<: *meta-endpoints
     command:
       - /app/scheduler
-      - --etcd-endpoint
-      - http://etcd1:2379,http://etcd2:2379,http://etcd3:2379
+      - --meta-endpoint
+      - nebula://meta1:2381,nebula://meta2:2381,nebula://meta3:2381
       - --default-node-id
       - node_gpu0
       - --default-port
@@ -190,7 +209,11 @@ services:
       - --listen-addr
       - 0.0.0.0:18082
     depends_on:
-      etcd1:
+      meta1:
+        condition: service_healthy
+      meta2:
+        condition: service_healthy
+      meta3:
         condition: service_healthy
 
   # --- L7 load balancers ---
@@ -213,3 +236,8 @@ services:
     depends_on:
       - router-a
       - router-b
+
+volumes:
+  meta1-data:
+  meta2-data:
+  meta3-data:

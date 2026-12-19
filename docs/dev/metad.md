@@ -1,6 +1,6 @@
 # Pluggable MetaStore & `nebula-metad`
 
-> 控制面元数据与协调内核：可插拔、可组合、从单机平滑演进至千卡/万卡集群。Keyspace 边界见 [`etcd.md`](./etcd.md)。
+> 控制面元数据与协调内核：可插拔、可组合、从单机平滑演进至千卡/万卡集群。Keyspace 边界见 [`metastore.md`](./metastore.md)。
 
 ## 1. 分层与边界
 
@@ -45,5 +45,5 @@ nebula-metad --node-id 3 --listen 0.0.0.0:2383 --peers "$PEERS" --data-dir /var/
      --cache-prefixes /endpoints/,/placements/,/models/,/deployments/,/tenants/
    ```
 
-### 兼容现有 etcd
-保留 `etcd://host:2379` 与传统 `http://...`（及 `--etcd-endpoint` / `ETCD_ENDPOINT` 别名），支持无缝灰度切换。
+### 支持的后端
+只支持内置 MetaStore 后端：`memory://`、`local:///path`、`file:///path`、`nebula://host:2380`、`nebula+https://host:2380` 与逗号分隔多端点。其他 URI scheme 会在连接时 fail-closed。

@@ -15,7 +15,7 @@ pub enum PoolRole {
 }
 
 /// A logical resource pool grouping physical nodes.
-/// Stored in etcd under `/pools/{pool_id}`.
+/// Stored in MetaStore under `/pools/{pool_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HardwarePool {
     /// Unique pool identifier, e.g. "pool-prod-a800", "pool-dev-4090".

@@ -2,7 +2,7 @@
 
 > **读者：** 要把 Nebula 当作「推理控制面」嵌入自有平台（算电、ISV、业务中台等）的集成工程师。  
 > **基线：** Nebula v1.6.0 · Gateway 默认 `:8081`  
-> **边界：** 本文只描述 **Nebula 原生契约**。热路径（Gateway `:8081` / Router）与 etcd 控制面不引入任何平台专有兼容分支；PowerLLM 与 Nebula **双边可选**（各自默认不依赖对方）。唯一的例外在 BFF 边缘：`nebula-bff`（`:18090`）自 v1.9.0 起常驻挂载一层 **PowerLLM 控制台协议兼容层**（[`powerllm_compat.rs`](../../crates/nebula-bff/src/powerllm_compat.rs)），仅供 `admin/` 控制台接入，**不属于**本文件的机机契约、也不进入热路径（见 §8、§12）。若要将外部控制面的发现/鉴权投影进数据面，见草案 [`../arch/control-plane-adapters.md`](../arch/control-plane-adapters.md)。  
+> **边界：** 本文只描述 **Nebula 原生契约**。热路径（Gateway `:8081` / Router）与 MetaStore 控制面不引入任何平台专有兼容分支；PowerLLM 与 Nebula **双边可选**（各自默认不依赖对方）。唯一的例外在 BFF 边缘：`nebula-bff`（`:18090`）自 v1.9.0 起常驻挂载一层 **PowerLLM 控制台协议兼容层**（[`powerllm_compat.rs`](../../crates/nebula-bff/src/powerllm_compat.rs)），仅供 `admin/` 控制台接入，**不属于**本文件的机机契约、也不进入热路径（见 §8、§12）。若要将外部控制面的发现/鉴权投影进数据面，见草案 [`../arch/control-plane-adapters.md`](../arch/control-plane-adapters.md)。  
 > **相关：** 安装见 [`../manual/deployment.md`](../manual/deployment.md)；错误码见 [`contracts.md`](./contracts.md)；架构见 [`../arch/architecture.md`](../arch/architecture.md)。  
 > **演进计划：** [`integration-plan.md`](./integration-plan.md)（**I0–I6 ✅**）。  
 > **OpenAPI：** [`openapi-control.yaml`](./openapi-control.yaml)（仅 `/platform/v1`）。
@@ -19,7 +19,7 @@
 | **编排** | 上层平台 | Gateway `/platform/v1/*` | 低 |
 | **节点执行** | 运维 / 平台下发 | 各 GPU 机器跑 `nebula-node` | 常驻 |
 
-Router、Scheduler、etcd **不对上层暴露**。上层不要直连 `:18081` Router 或 `:2379` etcd。
+Router、Scheduler、MetaStore **不对上层暴露**。上层不要直连 `:18081` Router 或 `:2380` MetaStore。
 
 ```
 上层平台 / 业务
@@ -41,11 +41,11 @@ Router、Scheduler、etcd **不对上层暴露**。上层不要直连 `:18081` R
 
 ### 2.1 控制面已就绪
 
-至少运行：etcd、Scheduler、Router、Gateway；GPU 节点上运行 `nebula-node`。一键本地栈见 [`../manual/deployment.md`](../manual/deployment.md) 第 10 节。
+至少运行：MetaStore、Scheduler、Router、Gateway；GPU 节点上运行 `nebula-node`。一键本地栈见 [`../manual/deployment.md`](../manual/deployment.md) 第 10 节。
 
 生产集成建议：
 
-- Gateway 可多副本（接入面 HA）；etcd 三节点见 [`../manual/etcd-ha.md`](../manual/etcd-ha.md)。
+- Gateway 可多副本（接入面 HA）；MetaStore 三节点见 [`../manual/meta-ha.md`](../manual/meta-ha.md)。
 - 开启鉴权：`NEBULA_AUTH_TOKENS`，**不要**在生产使用 `NEBULA_AUTH_DISABLED=1`。
 
 ### 2.2 节点 ID 对齐
@@ -55,10 +55,10 @@ Router、Scheduler、etcd **不对上层暴露**。上层不要直连 `:18081` R
 ```bash
 nebula-node \
   --node-id <平台 nodeId> \
-  --etcd-endpoints http://etcd:2379
+  --meta-endpoint nebula://MetaStore:2380
 ```
 
-Node 心跳写入 etcd `/nodes/{node_id}/status`。部署 API 里的 `node_id` **必须**与 `--node-id` 相同，Scheduler 才能把副本落到该机器。
+Node 心跳写入 MetaStore `/nodes/{node_id}/status`。部署 API 里的 `node_id` **必须**与 `--node-id` 相同，Scheduler 才能把副本落到该机器。
 
 `model_uid` 规则：`[a-z0-9][a-z0-9-]*`，最长 63 字符，创建后不可改。
 
@@ -120,7 +120,7 @@ curl -s http://<gateway>:8081/platform/v1/whoami \
 `NEBULA_MULTI_TENANT=1` 时：
 
 - 租户身份由 token 第三段绑定（`token:role:tenant_id`），**不可**用客户端 header 伪造。
-- Gateway 读 etcd `/tenants/{id}` 做配额准入；拒绝时 header `x-nebula-deny-code` + JSON 错误体（见 [`contracts.md`](./contracts.md) C3）。
+- Gateway 读 MetaStore `/tenants/{id}` 做配额准入；拒绝时 header `x-nebula-deny-code` + JSON 错误体（见 [`contracts.md`](./contracts.md) C3）。
 
 ### 3.5 Postgres API Key（可选，I1）
 
@@ -300,7 +300,7 @@ curl -s http://127.0.0.1:8081/platform/v1/operations/op_… \
 | BFF `:18090/api/v2/*` | 鉴权为控制台登录 session，非机机 API Key |
 | Gateway `/v1/admin/*` | **v1.6.0 已移除**；用 `/platform/v1/*` |
 | Router `:18081` | 无 Gateway 鉴权 / 审计 / 租户门控；破坏安全边界 |
-| etcd | 无稳定对外契约；写入口归属见 [`ownership.md`](./ownership.md) |
+| MetaStore | 无稳定对外契约；写入口归属见 [`ownership.md`](./ownership.md) |
 
 控制台能力（Benchmark、SLO 写、模板、租户 CRUD、镜像注册表）走 BFF；机机集成用 `/platform/v1/*`。
 
@@ -340,7 +340,7 @@ curl -s http://127.0.0.1:8081/platform/v1/operations/op_… \
 | **Scheduler 在跑** 且 watch `/deployments/` | 仅 `load` 无 placement，Node 不会起引擎 |
 | **Router 在跑** 且 Gateway `NEBULA_ROUTER_URL` 正确 | 推理 502 / 连不上 |
 | **目标机 `nebula-node` 在跑** 且 `--node-id` 与部署 `node_id` 一致 | 有 placement 无 endpoint |
-| **etcd 可达** | 部署与状态查询均失败 |
+| **MetaStore 可达** | 部署与状态查询均失败 |
 | **生产开启鉴权**（勿用 `NEBULA_AUTH_DISABLED`） | 裸奔，非集成契约 |
 
 首次部署常含模型下载，ready 可能需数分钟；须轮询 `GET /platform/v1/operations/{id}` 或 `…/replicas`，不能假设 `load` 响应即 ready。
@@ -388,7 +388,7 @@ curl -s http://127.0.0.1:8081/platform/v1/operations/op_… \
 | `NEBULA_MULTI_TENANT` | Gateway | 租户配额 |
 | `NEBULA_AUTH_RATE_LIMIT_PER_MINUTE` | Gateway | 每分钟限流 |
 | `OBSERVE_URL` / `OBSERVE_TOKEN` | Gateway / 各组件 | xtrace / OTLP |
-| `ETCD_ENDPOINT` | 各组件 | 元数据（上层不直连） |
+| `NEBULA_META_ENDPOINT` | 各组件 | 元数据（上层不直连） |
 | `NODE_ID` | nebula-up / Node | 与 `--node-id` 等价配置 |
 
 完整列表：`deploy/nebula.env.example`、`docs/manual/deployment.md`。

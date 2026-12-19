@@ -34,7 +34,7 @@ pub struct ClusterCounts {
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthSummary {
     pub gateway: ComponentHealth,
-    pub etcd: ComponentHealth,
+    pub meta: ComponentHealth,
     pub router: ComponentHealth,
     #[serde(flatten)]
     pub cluster: ClusterCounts,
@@ -73,7 +73,7 @@ pub async fn cluster_counts(store: &dyn MetaStore) -> Result<ClusterCounts, Serv
     })
 }
 
-pub async fn etcd_health(store: &dyn MetaStore) -> ComponentHealth {
+pub async fn meta_health(store: &dyn MetaStore) -> ComponentHealth {
     match store.list_prefix("/nodes/").await {
         Ok(_) => ComponentHealth {
             status: ComponentStatus::Ok,
@@ -81,7 +81,7 @@ pub async fn etcd_health(store: &dyn MetaStore) -> ComponentHealth {
         },
         Err(e) => ComponentHealth {
             status: ComponentStatus::Unavailable,
-            message: Some(format!("etcd unreachable: {e}")),
+            message: Some(format!("MetaStore unreachable: {e}")),
         },
     }
 }

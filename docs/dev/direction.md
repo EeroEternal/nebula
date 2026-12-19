@@ -18,9 +18,9 @@
 
 ### 主线 1（守）：把「不依赖 K8s」做成产品级护城河
 
-Nebula 是**单二进制 + etcd 权威 + 快速起栈**；Dynamo / llm-d 都要求 K8s。
+Nebula 是**单二进制 + MetaStore 权威 + 快速起栈**；Dynamo / llm-d 都要求 K8s。
 
-- 落地：一键起栈、etcd HA / fencing、生产 etcd 切入、无 K8s 运维 runbook。
+- 落地：一键起栈、MetaStore HA / fencing、生产 MetaStore 切入、无 K8s 运维 runbook。
 - 衡量：**起栈门槛**（依赖数、时间）、无 K8s 环境的可运维性。
 - 对应现有 roadmap：Phase 0 收尾 + Phase 2/3 的运维面。
 

@@ -75,8 +75,8 @@ pub async fn prepare_upstream(
     let _conc_guard = if st.auth.env.multi_tenant {
         if let Some(ref tenant_id) = ctx.tenant_id {
             // Read tenant from in-memory reactive snapshot (Rule #8: hot path reads /endpoints/ only).
-            // Once synced, `None` is authoritative (zero etcd I/O on nonexistent tenants).
-            // Only fall back to etcd during cold boot before the initial snapshot completes,
+            // Once synced, `None` is authoritative (zero MetaStore I/O on nonexistent tenants).
+            // Only fall back to MetaStore during cold boot before the initial snapshot completes,
             // and never write back into `meta_snapshot` (single-writer: `gateway_tenants_sync_loop`).
             // Acquire `synced` BEFORE reading the snapshot so that `synced == true`
             // strictly happens-after `replace_all_tenants` populated the map (no TOCTOU miss).

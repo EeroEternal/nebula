@@ -18,7 +18,7 @@ pub enum ModelSource {
 /// Once created, persists until the user explicitly deletes it.
 /// Independent of runtime state.
 ///
-/// Stored in etcd under `/models/{model_uid}/spec`.
+/// Stored in MetaStore under `/models/{model_uid}/spec`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSpec {
     /// Globally unique identifier (e.g. "qwen2-5-7b-instruct").
