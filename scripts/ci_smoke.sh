@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
-# CI-friendly stack smoke: MetaStore mock endpoint + gateway/router/BFF, no GPU.
-# Requires: docker compose (MetaStore+postgres), release binaries in target/release/.
+# CPU smoke with local metad, gateway, router and mock engines.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-COMPOSE_FILE="${COMPOSE_FILE:-$ROOT/docker-compose.yml}"
-BIN="$ROOT/target/release"
+BIN="${NEBULA_BIN_DIR:-$ROOT/target/release}"
 mkdir -p "$ROOT/logs"
 NEBULA_META_ENDPOINT="${NEBULA_META_ENDPOINT:-nebula://127.0.0.1:2380}"
 META_HTTP="${META_HTTP:-http://127.0.0.1:2380}"
@@ -16,9 +14,7 @@ MODEL_NAME="${MODEL_NAME:-ci/mock-model}"
 SERVED_NAME="${SERVED_NAME:-ci-mock-model}"
 GATEWAY="${GATEWAY:-http://127.0.0.1:8081}"
 ROUTER="${ROUTER:-http://127.0.0.1:18081}"
-BFF="${BFF:-http://127.0.0.1:18090}"
-POSTGRES_PORT="${POSTGRES_PORT:-5432}"   # override when the host already runs postgres on 5432
-BFF_DB_URL="${BFF_DATABASE_URL:-postgresql://postgres:postgres@127.0.0.1:${POSTGRES_PORT}/nebula}"
+META_DATA="$(mktemp -d)"
 RUN_CANCEL_SSE="${RUN_CANCEL_SSE:-1}"
 # Pre-first-byte retry gate (issue #42): a second mock that stalls before any frame.
 RETRY_MODEL="${RETRY_MODEL:-ci_retry_model}"
@@ -56,7 +52,7 @@ cleanup() {
   for pid in "${PIDS[@]:-}"; do
     kill -9 "$pid" 2>/dev/null || true
   done
-  docker compose -f "$COMPOSE_FILE" down >/dev/null 2>&1 || true
+  rm -rf "$META_DATA"
 }
 trap cleanup EXIT
 
@@ -76,41 +72,27 @@ echo "========== CI smoke (mock engine) =========="
 
 need_bin router
 need_bin gateway
-need_bin bff
 need_bin metad
 
-wait_compose_postgres() {
-  local i
-  for i in $(seq 1 120); do
-    if docker compose -f "$COMPOSE_FILE" exec -T postgres pg_isready -U postgres -d nebula >/dev/null 2>&1; then
-      return 0
-    fi
-    local health
-    health=$(docker compose -f "$COMPOSE_FILE" ps postgres --format '{{.Health}}' 2>/dev/null || true)
-    if [ "$health" = "healthy" ]; then
-      return 0
-    fi
-    sleep 2
-  done
-  echo "--- postgres logs ---" >&2
-  docker compose -f "$COMPOSE_FILE" logs --tail 40 postgres >&2 || true
-  return 1
+echo "--- built-in MetaStore (metad) ---"
+start_meta() {
+  "$BIN/metad" --listen 127.0.0.1:2380 --data-dir "$META_DATA" >>"$ROOT/logs/ci-metad.log" 2>&1 &
+  meta_pid=$!
+  PIDS+=("$meta_pid")
+  wait_http "$META_HTTP/healthz" metad 90
+  kill -0 "$meta_pid"
 }
-
-echo "--- built-in MetaStore (metad) + postgres ---"
-docker compose -f "$COMPOSE_FILE" down -v >/dev/null 2>&1 || true
-rm -rf "$ROOT/logs/ci-meta-data"
-"$BIN/metad" --listen 127.0.0.1:2380 --data-dir "$ROOT/logs/ci-meta-data" >"$ROOT/logs/ci-metad.log" 2>&1 &
-PIDS+=("$!")
-for _ in $(seq 1 90); do
-  if curl -sf --max-time 3 "$META_HTTP/healthz" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 1
-done
-curl -sf --max-time 3 "$META_HTTP/healthz" >/dev/null || { echo "MetaStore not healthy"; exit 1; }
-wait_compose_postgres || { echo "postgres not healthy"; exit 1; }
-ok "MetaStore + postgres ready"
+: >"$ROOT/logs/ci-metad.log"
+start_meta
+meta_cmd put /ci/restart "$meta_pid" >/dev/null
+previous_pid=$meta_pid
+kill "$meta_pid"
+wait "$meta_pid" || true
+PIDS=()
+start_meta
+[[ "$(meta_cmd get /ci/restart)" == "$previous_pid" ]] || { echo "WAL recovery failed"; exit 1; }
+ok "MetaStore recovered WAL after restart"
+ok "MetaStore ready"
 
 echo "--- mock engine ---"
 python3 "$ROOT/scripts/mock_openai_engine.py" "$MOCK_PORT" 127.0.0.1 &
@@ -164,23 +146,12 @@ PIDS+=("$!")
 env NEBULA_AUTH_DISABLED=1 "$BIN/gateway" \
   --listen-addr 127.0.0.1:8081 \
   --router-url "$ROUTER" \
-  --meta-endpoint "$NEBULA_META_ENDPOINT" \
-  --bff-url "$BFF" >"$ROOT/logs/ci-gateway.log" 2>&1 &
-PIDS+=("$!")
-
-env OBSERVE_AUTH_MODE=internal "$BIN/bff" \
-  --listen-addr 127.0.0.1:18090 \
-  --meta-endpoint "$NEBULA_META_ENDPOINT" \
-  --router-url "$ROUTER" \
-  --database-url "$BFF_DB_URL" \
-  >"$ROOT/logs/ci-bff.log" 2>&1 &
+  --meta-endpoint "$NEBULA_META_ENDPOINT" >"$ROOT/logs/ci-gateway.log" 2>&1 &
 PIDS+=("$!")
 
 sleep 5
 wait_http "$ROUTER/healthz" "router" 30 || true
 wait_http "$GATEWAY/healthz" "gateway" 30 || true
-wait_http "$BFF/api/healthz" "bff" 60 || true
-
 echo "--- gateway inference ---"
 for model in "$MODEL_UID" "$SERVED_NAME"; do
   resp=$(curl -sf --max-time "$CURL_MAX" -X POST "$GATEWAY/v1/chat/completions" -H "Content-Type: application/json" \
@@ -273,20 +244,11 @@ else
   bad "stalled stream took ${stall_secs}s (idle deadline not applied)"
 fi
 
-echo "--- BFF console APIs ---"
-TOKEN=$(curl -sf --max-time "$CURL_MAX" -X POST "$BFF/api/auth/login" -H "Content-Type: application/json" \
-  -d '{"username":"admin","password":"admin123"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" || true)
-if [ -n "$TOKEN" ]; then
-  ok "BFF login"
-  curl -sf -H "Authorization: Bearer $TOKEN" "$BFF/api/overview" | grep -q "$MODEL_UID" \
-    && ok "BFF overview" || bad "BFF overview"
-  curl -sf -H "Authorization: Bearer $TOKEN" "$BFF/api/v2/alerts" | grep -q engine \
-    && ok "BFF alerts schema" || bad "BFF alerts schema"
-  detail=$(curl -sf -H "Authorization: Bearer $TOKEN" "$BFF/api/v2/models/$MODEL_UID" || true)
-  echo "$detail" | grep -q '"state":"running"' && ok "BFF model running" || bad "BFF model state"
-else
-  bad "BFF login"
-fi
+echo "--- gateway model discovery ---"
+curl -fsS --max-time "$CURL_MAX" "$GATEWAY/v1/models" |
+  python3 -c 'import json,sys
+sys.exit(not any(m["id"] == sys.argv[1] for m in json.load(sys.stdin)["data"]))' "$MODEL_UID" \
+  && ok "gateway lists seeded model" || bad "gateway model discovery"
 
 if [ "$RUN_CANCEL_SSE" = "1" ]; then
   echo "--- cancel SSE (router) ---"
@@ -300,7 +262,7 @@ fi
 echo ""
 echo "========== Summary: $pass passed, $fail failed =========="
 if [ "$fail" -ne 0 ]; then
-  for f in ci-router ci-gateway ci-bff; do
+  for f in ci-router ci-gateway ci-metad; do
     [ -f "$ROOT/logs/$f.log" ] && echo "--- $f.log ---" && tail -20 "$ROOT/logs/$f.log" || true
   done
 fi

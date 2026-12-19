@@ -5,7 +5,9 @@ services:
     build:
       context: .
       dockerfile: crates/meta/Dockerfile
-    command: ["--listen", "0.0.0.0:2380"]
+    command: ["--listen", "0.0.0.0:2380", "--data-dir", "/var/lib/nebula/meta"]
+    volumes:
+      - meta-data:/var/lib/nebula/meta
     ports:
       - "2380:2380"
     healthcheck:
@@ -74,3 +76,6 @@ services:
 
 # NOTE: nebula-node and vLLM are not included in compose because they require
 # GPU access and model files. Run them on GPU hosts directly.
+
+volumes:
+  meta-data:
