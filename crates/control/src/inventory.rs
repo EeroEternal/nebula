@@ -4,6 +4,7 @@ use common::{
 };
 use meta::MetaStore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::error::ServiceError;
 
@@ -25,10 +26,13 @@ pub struct ReplicaView {
     pub status_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Scheduled GPU indices for this replica, when a placement plan exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_indices: Option<Vec<u32>>,
 }
 
-impl From<EndpointInfo> for ReplicaView {
-    fn from(ep: EndpointInfo) -> Self {
+impl ReplicaView {
+    fn from_endpoint(ep: EndpointInfo, gpu_indices: Option<Vec<u32>>) -> Self {
         Self {
             model_uid: ep.model_uid,
             replica_id: ep.replica_id,
@@ -37,6 +41,7 @@ impl From<EndpointInfo> for ReplicaView {
             last_heartbeat_ms: ep.last_heartbeat_ms,
             status_detail: ep.status_detail,
             base_url: ep.base_url,
+            gpu_indices,
         }
     }
 }
@@ -72,11 +77,24 @@ pub async fn list_replicas(
     store: &dyn MetaStore,
     model_uid: &str,
 ) -> Result<Vec<ReplicaView>, ServiceError> {
+    let mut gpus_by_replica: HashMap<u32, Vec<u32>> = HashMap::new();
+    if let Some((bytes, _)) = store.get(&format!("/placements/{model_uid}")).await? {
+        if let Ok(plan) = serde_json::from_slice::<PlacementPlan>(&bytes) {
+            for a in plan.assignments {
+                if let Some(gpus) = a.effective_gpu_indices() {
+                    gpus_by_replica.insert(a.replica_id, gpus);
+                }
+            }
+        }
+    }
     let endpoints = list_endpoints(store).await?;
     let mut replicas: Vec<ReplicaView> = endpoints
         .into_iter()
         .filter(|ep| ep.model_uid == model_uid)
-        .map(ReplicaView::from)
+        .map(|ep| {
+            let gpus = gpus_by_replica.get(&ep.replica_id).cloned();
+            ReplicaView::from_endpoint(ep, gpus)
+        })
         .collect();
     replicas.sort_by_key(|r| r.replica_id);
     Ok(replicas)
@@ -205,4 +223,55 @@ pub async fn drain_node(
         node_id: node_id.to_string(),
         drained_replicas: drained,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{EndpointKind, EndpointStatus, ReplicaRole};
+    use meta::memory::MemoryMetaStore;
+
+    #[tokio::test]
+    async fn list_replicas_exposes_placement_gpu_indices() {
+        let store = MemoryMetaStore::new();
+        let ep = EndpointInfo {
+            model_uid: "m".into(),
+            replica_id: 0,
+            plan_version: 1,
+            node_id: "n1".into(),
+            endpoint_kind: EndpointKind::NativeHttp,
+            api_flavor: "openai".into(),
+            status: EndpointStatus::Ready,
+            last_heartbeat_ms: 0,
+            status_detail: None,
+            grpc_target: None,
+            base_url: Some("http://127.0.0.1:8000".into()),
+            engine_type: Some("xengine".into()),
+            role: ReplicaRole::Mixed,
+        };
+        store
+            .put("/endpoints/m/0", serde_json::to_vec(&ep).unwrap(), None)
+            .await
+            .unwrap();
+        let plan = serde_json::json!({
+            "model_uid": "m",
+            "model_name": "m",
+            "version": 1,
+            "assignments": [{
+                "replica_id": 0,
+                "node_id": "n1",
+                "engine_config_path": "/tmp/c.yaml",
+                "port": 8000,
+                "gpu_indices": [1, 2]
+            }]
+        });
+        store
+            .put("/placements/m", plan.to_string().into_bytes(), None)
+            .await
+            .unwrap();
+
+        let replicas = list_replicas(&store, "m").await.unwrap();
+        assert_eq!(replicas.len(), 1);
+        assert_eq!(replicas[0].gpu_indices, Some(vec![1, 2]));
+    }
 }

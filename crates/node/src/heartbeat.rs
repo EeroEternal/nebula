@@ -613,6 +613,7 @@ pub async fn heartbeat_loop(
                         engine_snapshots.push(EngineMetricSnapshot {
                             model_uid: target.model_uid.clone(),
                             replica_id: target.replica_id,
+                            gpu_indices: target.gpu_indices.clone().unwrap_or_default(),
                             pending_requests: stats.pending_requests,
                             kv_cache_usage: stats.kv_cache_usage,
                             prefix_cache_hit_rate: stats.prefix_cache_hit_rate,
