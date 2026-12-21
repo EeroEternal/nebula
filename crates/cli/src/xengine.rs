@@ -12,8 +12,58 @@ const TTL_MS: u64 = 15_000;
 
 pub struct Attachment {
     base: String,
-    model: String,
+    model_uid: String,
+    model_name: String,
     client: reqwest::Client,
+}
+
+fn derive_model_uid(model: &str) -> CliResult<String> {
+    let valid_served_name = !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid_served_name {
+        return Err(CliError::general(
+            "expected a non-trial served model name of 1-128 ASCII letters, digits, '.', '_' or '-', starting with a letter or digit",
+        ));
+    }
+
+    let model_uid = if control::is_valid_model_uid(model) {
+        model.to_string()
+    } else {
+        let mut uid = String::with_capacity(model.len().min(63));
+        let mut prev_hyphen = false;
+        for ch in model.chars() {
+            let mapped = if ch.is_ascii_alphanumeric() {
+                prev_hyphen = false;
+                ch.to_ascii_lowercase()
+            } else {
+                if prev_hyphen {
+                    continue;
+                }
+                prev_hyphen = true;
+                '-'
+            };
+            uid.push(mapped);
+        }
+        let uid = uid.trim_end_matches('-').to_string();
+        if !control::is_valid_model_uid(&uid) {
+            return Err(CliError::general(
+                "served model name cannot be normalized to a valid model UID (max 63 chars, [a-z0-9][a-z0-9-]*)",
+            ));
+        }
+        uid
+    };
+
+    if common::autotune::is_experiment_uid(model) || common::autotune::is_experiment_uid(&model_uid)
+    {
+        return Err(CliError::general(
+            "expected a non-trial model UID (cannot use autotune experiment prefix)",
+        ));
+    }
+    Ok(model_uid)
 }
 
 impl Attachment {
@@ -31,9 +81,7 @@ impl Attachment {
                 "expected XEngine HTTP origin without credentials or path",
             ));
         }
-        if !control::is_valid_model_uid(&model) || common::autotune::is_experiment_uid(&model) {
-            return Err(CliError::general("expected a non-trial model UID of up to 63 lowercase letters, digits or hyphens, starting with a letter or digit"));
-        }
+        let model_uid = derive_model_uid(&model)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2))
@@ -41,7 +89,8 @@ impl Attachment {
             .build()?;
         Ok(Self {
             base: url.origin().ascii_serialization(),
-            model,
+            model_uid,
+            model_name: model,
             client,
         })
     }
@@ -63,15 +112,15 @@ impl Attachment {
         anyhow::ensure!(
             catalog["data"].as_array().is_some_and(|models| models
                 .iter()
-                .any(|m| m["id"] == self.model && m["owned_by"] == "xengine")),
+                .any(|m| m["id"] == self.model_name && m["owned_by"] == "xengine")),
             "XEngine model identity mismatch"
         );
         Ok(())
     }
 
-    async fn refresh(&self, store: &dyn MetaStore) -> CliResult<bool> {
-        let key = format!("/endpoints/{}/0", self.model);
-        let stats_key = format!("/stats/{}/0", self.model);
+    pub(crate) async fn refresh(&self, store: &dyn MetaStore) -> CliResult<bool> {
+        let key = format!("/endpoints/{}/0", self.model_uid);
+        let stats_key = format!("/stats/{}/0", self.model_uid);
         let previous = store.get(&key).await?;
         if let Some((value, _)) = &previous {
             let ep: EndpointInfo = serde_json::from_slice(value)?;
@@ -93,7 +142,7 @@ impl Attachment {
         }
         let info = EndpointInfo {
             node_id: ATTACHED_XENGINE_NODE.into(),
-            model_uid: self.model.clone(),
+            model_uid: self.model_uid.clone(),
             replica_id: 0,
             plan_version: 0,
             endpoint_kind: EndpointKind::NativeHttp,
@@ -110,7 +159,7 @@ impl Attachment {
             .put(&key, serde_json::to_vec(&info)?, Some(TTL_MS))
             .await?;
         if previous.is_none() {
-            tracing::info!(model=%self.model,"registered XEngine endpoint");
+            tracing::info!(model_uid=%self.model_uid, model_name=%self.model_name, "registered XEngine endpoint");
         }
         if let Ok(resp) = self
             .client
@@ -123,7 +172,7 @@ impl Attachment {
                     let stats = common::parse_engine_metrics(
                         Some("xengine"),
                         &text,
-                        &self.model,
+                        &self.model_uid,
                         0,
                         now_ms(),
                     );
@@ -139,8 +188,8 @@ impl Attachment {
     pub async fn register_model(&self, store: &dyn MetaStore) -> CliResult {
         let now = now_ms();
         let spec = common::ModelSpec {
-            model_uid: self.model.clone(),
-            model_name: self.model.clone(),
+            model_uid: self.model_uid.clone(),
+            model_name: self.model_name.clone(),
             model_source: common::ModelSource::Local,
             model_path: None,
             engine_type: Some("xengine".into()),
@@ -157,7 +206,7 @@ impl Attachment {
             updated_at_ms: now,
             created_by: Some(ATTACHED_XENGINE_NODE.into()),
         };
-        control::put_model_spec(store, &self.model, &spec)
+        control::put_model_spec(store, &self.model_uid, &spec)
             .await
             .map_err(|e| CliError::general(format!("failed to register XEngine model: {e}")))
     }
@@ -229,6 +278,58 @@ mod tests {
         assert!(!engine.refresh(&store).await?);
         assert!(store.get("/endpoints/chat/0").await?.is_none());
         assert!(store.get("/stats/chat/0").await?.is_none());
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_case_dotted_served_model_normalizes_uid_and_preserves_name() -> CliResult {
+        let app = Router::new()
+            .route("/ready", get(|| async { axum::http::StatusCode::OK }))
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "data": [{"id": "Qwen3.8-Flash-Next-w8a8-mtp", "owned_by": "xengine"}]
+                    }))
+                }),
+            )
+            .route(
+                "/metrics",
+                get(|| async { "xengine:num_requests_waiting 1\n" }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        let store =
+            meta::LocalMetaStore::with_storage(Arc::new(meta::NullStorage), Default::default())?;
+
+        assert!(Attachment::new(&base, "foo/bar".into()).is_err());
+        assert!(Attachment::new(&base, "".into()).is_err());
+        assert!(Attachment::new(&base, "-bad".into()).is_err());
+        assert!(Attachment::new(&base, "bad space".into()).is_err());
+        assert!(Attachment::new(&base, "at-0123456789abcdef0123456789abcdef".into()).is_err());
+        assert!(Attachment::new(&base, "AT-0123456789abcdef0123456789abcdef".into()).is_err());
+
+        let engine = Attachment::new(&base, "Qwen3.8-Flash-Next-w8a8-mtp".into())?;
+        assert_eq!(engine.model_uid, "qwen3-8-flash-next-w8a8-mtp");
+        assert_eq!(engine.model_name, "Qwen3.8-Flash-Next-w8a8-mtp");
+
+        engine.register_model(&store).await?;
+        assert!(engine.refresh(&store).await?);
+
+        let (spec_bytes, _) = store
+            .get("/models/qwen3-8-flash-next-w8a8-mtp/spec")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing spec"))?;
+        let spec: common::ModelSpec = serde_json::from_slice(&spec_bytes)?;
+        assert_eq!(spec.model_uid, "qwen3-8-flash-next-w8a8-mtp");
+        assert_eq!(spec.model_name, "Qwen3.8-Flash-Next-w8a8-mtp");
+
+        assert!(store
+            .get("/endpoints/qwen3-8-flash-next-w8a8-mtp/0")
+            .await?
+            .is_some());
         task.abort();
         Ok(())
     }

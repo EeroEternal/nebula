@@ -982,7 +982,11 @@ pub async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
                 .ready_endpoints_snapshot()
                 .into_iter()
                 .filter(|ep| ep.node_id == common::endpoint::ATTACHED_XENGINE_NODE)
-                .map(|ep| ep.model_uid),
+                .map(|ep| {
+                    router
+                        .get_engine_model_name(&ep.model_uid)
+                        .unwrap_or(ep.model_uid)
+                }),
         );
     }
     models.sort();
