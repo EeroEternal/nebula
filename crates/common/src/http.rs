@@ -43,10 +43,11 @@ pub fn build_http_client(opts: HttpClientOptions) -> Result<Client, reqwest::Err
 /// [`stream_idle_timeout`], which bound a hung backend without capping a healthy
 /// long stream.
 pub fn proxy_http_client() -> Result<Client, reqwest::Error> {
-    build_http_client(HttpClientOptions {
-        connect_timeout: Duration::from_secs(3),
-        request_timeout: None,
-    })
+    Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .tcp_nodelay(true)
+        .no_proxy()
+        .build()
 }
 
 /// Default `NEBULA_PROXY_STREAM_IDLE_TIMEOUT_MS`: max silence between two chunks
