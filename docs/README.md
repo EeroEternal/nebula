@@ -1,6 +1,6 @@
 # Nebula 文档索引
 
-当前发布：**[v2.2.0](versions/v2.2.0.md)**。
+当前发布：**[v3.0.0](versions/v3.0.0.md)**。
 
 ## 产品与运维（`manual/`）
 
@@ -22,6 +22,7 @@
 
 | 文档 | 说明 |
 |------|------|
+| [`versions/v3.0.0.md`](versions/v3.0.0.md) | v3.0.0 XEngine 专属轻量 Wrapper：砍半代码与依赖、移除多引擎/KV/K8s/Raft/OTel/PD 分离、100% 保留 `/platform/v1/*` 与 OpenAI/Anthropic 网关 |
 | [`versions/v2.2.0.md`](versions/v2.2.0.md) | v2.2.0 Agent-Adaptive Serving Phase 1–3：双层 L1/L2 前缀路由、分支压缩回收、`predicted_ttft` 与运行时动态 P/D 自动闭环 |
 | [`versions/v2.1.0.md`](versions/v2.1.0.md) | v2.1.0 原生 Rust KV 缓存（`crates/kv` / `nebula serve kv`）、去 LMCache 与 `zstep`/`Evolith` 契约对齐 |
 | [`versions/v2.0.0.md`](versions/v2.0.0.md) | v2.0.0 无头单二进制、可插拔 MetaStore/Raft + 遥测双通道、去 PG/BFF、内置 MCP Server 与 GitOps `plan/apply` |

@@ -6,11 +6,34 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
-### Changed
-- Breaking change for engine operators. Replace `zstep` with `xengine` in new deployments, use `--xengine-*` node options, `XENGINE_*` worker settings and `xe-server serve`. Existing deployments are not migrated automatically.
+## [3.0.0] - 2026-12-22
+
+### Breaking Changes
+- **XEngine-Only Wrapper Positioning (`crates/common`, `crates/node`, `crates/control`, `crates/scheduler`).** Nebula v3 exclusively wraps and manages **XEngine (`xe-server serve`)**. `DEFAULT_ENGINE_TYPE` and `KNOWN_ENGINE_TYPES` now resolve strictly to `"xengine"`; passing `vllm`, `sglang`, `tokenspeed`, or `zstep` is rejected. Replace `--vllm-*` / `--sglang-*` / `--tokenspeed-*` node flags with `--xengine-*` (`--xengine-bin`, `--xengine-docker-image`, `--xengine-model-dir`, `--xengine-worker-root`).
+- **Workspace & Dependency Slimming (-52% Rust LOC, -50% `Cargo.lock` packages: 478 → 239).**
+  - Removed workspace crates `crates/kv` (`nebula serve kv`, `nebula kv`), `crates/k8s-controller`, and `crates/observe`.
+  - Removed Raft HA (`openraft`), Watch Fan-out Proxy (`CachedMetaStore`), and `PrefixRouterMetaStore` from `crates/meta` (`nebula serve meta` now focuses on single-node in-memory or CRC32 WAL persistence; `etcd` backend also purged in `#125`).
+  - Removed PD disaggregation (`pd_split`, `kv_sharing`, `SharedL2PoolSpec`, `PdRoleTable`, `OnlinePdPlanner`, `PdAutoRebalancer`), ZMQ KV events / Jinja tokenizer prefix engine (`zeromq`, `tokenizers`, `minijinja`, `rmpv`), Tool-Pause, `indexd`, and `inference_sim`.
+  - Removed OpenTelemetry (`opentelemetry*`, `tracing-opentelemetry`), `xtrace-client`, `openssl` (vendored), `xlite-transport`, and duplicate `unigateway 1.7.0`.
+  - Removed CLI subcommands `nebula serve mcp`, `nebula serve kv`, `nebula kv`, `nebula benchmark`, `nebula context`, `nebula top`, `nebula cache`, `nebula disk`, `nebula meta raft-status`, `nebula observe kv|latency|traces|shadow-shapes`.
 
 ### Added
-- `nebula up --xengine-url http://xengine:8000 --xengine-model MODEL` routes to an externally managed XEngine while its readiness and model identity checks pass.
+- **Single-Command External XEngine Attachment (`nebula up --xengine-url <URL> --xengine-model <NAME>`).** Continuously probes XEngine `/ready`, `/v1/models` (`owned_by=xengine`), and `/metrics` (`xengine:*`) to register/withdraw endpoints automatically with 15s TTL; automatically normalizes dotted/mixed-case served model names (e.g. `Qwen3.8-Flash-Next-w8a8-mtp`) into DNS-safe `model_uid` values while preserving the original served name on `/v1/models` and `/v1/chat/completions` (`#127`).
+- **Self-Contained In-Memory Audit Ring Buffer (`crates/gateway/src/audit.rs`).** `GET /platform/v1/audit-logs` now serves recent audit records directly from a bounded 2,048-entry in-memory ring buffer without requiring an external `xtrace` server.
+- **GPU-to-Model Assignment Metrics & Replica API (`#124`).** Exposed per-GPU model assignment labels on node `/metrics` and replica inventory views.
+- **Platform & Engine Container Integration Guide (`#128`).** Documented sidecar/Compose wrapping (`nebula:local` + XEngine image) and multi-node `nebula serve node` hosting in `README.md`.
+
+### Changed
+- **Preserved 100% `/platform/v1/*` Control API & Multi-Protocol Gateway (`crates/gateway`).** All 18 OpenAPI control contract paths (`docs/dev/openapi-control.yaml`), OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`), and Anthropic (`/v1/messages`) routes remain fully intact and backward-compatible.
+- **Lightweight XEngine Router (`crates/router`, 12.9k → 2.1k LOC).** Rebuilt around circuit breaker, pre-first-byte commitment retry, `least_pending` / `p2c` / `round_robin`, sticky session affinity with spillover protection, and zero-dependency FNV-1a prompt-prefix Rendezvous affinity to keep XEngine local APC hot.
+- **Pure `tracing_subscriber` Structured Logging (`crates/common/src/telemetry.rs`).** Replaced OTLP exporter plumbing with lightweight text/json `tracing` logging and Prometheus `/metrics`.
+- **XEngine-Only Compatibility Defaults (`crates/common/src/compat.rs`).** Default compatibility rules now target XEngine on NVIDIA CUDA (`>= 12.8`, driver `>= 550`), Huawei Ascend NPU, T-Head PPU SAIL, and Hygon DCU.
+
+### Fixed
+- **MetaStore Compose Persistence (`#126`).** Fixed WAL persistence and recovery verification in Docker Compose deployments.
+
+### Removed
+- Removed `crates/kv`, `crates/k8s-controller`, `crates/observe`, non-XEngine adapters (`vllm`, `sglang`, `tokenspeed`), `node` weight downloader / image pre-puller (`model_cache_manager`, `image_manager`), `common` legacy modules (`selection`, `autotune`, `model_template`, `shadow_shape`, `pd_roles`, `dual_write`, `upstream_xlite`), and `etcd` configuration (`#125`).
 
 ## [2.2.0] - 2026-12-12
 
