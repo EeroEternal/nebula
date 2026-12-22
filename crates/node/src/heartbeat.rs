@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
 use tokio::sync::Mutex;
 
 use common::{EndpointInfo, EndpointStatus, EngineAlertType, EngineProbeAlert, NodeStatus};
@@ -256,7 +255,6 @@ pub async fn heartbeat_loop(
     api_port: u16,
     endpoint: Arc<Mutex<HashMap<ReplicaKey, EndpointInfo>>>,
     running: Arc<Mutex<HashMap<ReplicaKey, RunningModel>>>,
-    xtrace: Option<xtrace_client::Client>,
     shared_metrics: SharedNodeMetrics,
     lease_id: Option<i64>,
 ) {
@@ -271,49 +269,9 @@ pub async fn heartbeat_loop(
 
     let key = format!("/nodes/{}/status", node_id);
     loop {
-        let mut metric_points: Vec<xtrace_client::MetricPoint> = Vec::new();
         let mut engine_snapshots: Vec<EngineMetricSnapshot> = Vec::new();
         let mut scrape_outcomes: Vec<ScrapeOutcomeRecord> = Vec::new();
         let gpus = read_gpu_statuses().await;
-
-        // Collect GPU metrics for xtrace
-        if xtrace.is_some() {
-            let ts = Utc::now();
-            for gpu in &gpus {
-                let labels = HashMap::from([
-                    ("node_id".to_string(), node_id.clone()),
-                    ("gpu_index".to_string(), gpu.index.to_string()),
-                ]);
-                metric_points.push(xtrace_client::MetricPoint {
-                    name: "gpu_memory_used_mb".to_string(),
-                    labels: labels.clone(),
-                    value: gpu.memory_used_mb as f64,
-                    timestamp: ts,
-                });
-                metric_points.push(xtrace_client::MetricPoint {
-                    name: "gpu_memory_total_mb".to_string(),
-                    labels: labels.clone(),
-                    value: gpu.memory_total_mb as f64,
-                    timestamp: ts,
-                });
-                if let Some(temp) = gpu.temperature_c {
-                    metric_points.push(xtrace_client::MetricPoint {
-                        name: "gpu_temperature".to_string(),
-                        labels: labels.clone(),
-                        value: temp as f64,
-                        timestamp: ts,
-                    });
-                }
-                if let Some(util) = gpu.utilization_gpu {
-                    metric_points.push(xtrace_client::MetricPoint {
-                        name: "gpu_utilization".to_string(),
-                        labels,
-                        value: util as f64,
-                        timestamp: ts,
-                    });
-                }
-            }
-        }
 
         let gpus_for_metrics = gpus.clone();
         let platform = std::env::var("NEBULA_NODE_PLATFORM")
@@ -579,36 +537,6 @@ pub async fn heartbeat_loop(
                             engine_type: target.engine.engine_type().to_string(),
                             result: "success".to_string(),
                         });
-                        if xtrace.is_some() {
-                            let ts = Utc::now();
-                            let labels = HashMap::from([
-                                ("node_id".to_string(), node_id.clone()),
-                                ("model_uid".to_string(), target.model_uid.clone()),
-                                ("replica_id".to_string(), target.replica_id.to_string()),
-                            ]);
-                            metric_points.push(xtrace_client::MetricPoint {
-                                name: "pending_requests".to_string(),
-                                labels: labels.clone(),
-                                value: stats.pending_requests as f64,
-                                timestamp: ts,
-                            });
-                            if let Some(usage) = stats.kv_cache_usage {
-                                metric_points.push(xtrace_client::MetricPoint {
-                                    name: "kv_cache_usage".to_string(),
-                                    labels: labels.clone(),
-                                    value: usage,
-                                    timestamp: ts,
-                                });
-                            }
-                            if let Some(rate) = stats.prefix_cache_hit_rate {
-                                metric_points.push(xtrace_client::MetricPoint {
-                                    name: "prefix_cache_hit_rate".to_string(),
-                                    labels,
-                                    value: rate,
-                                    timestamp: ts,
-                                });
-                            }
-                        }
 
                         engine_snapshots.push(EngineMetricSnapshot {
                             model_uid: target.model_uid.clone(),
@@ -771,19 +699,6 @@ pub async fn heartbeat_loop(
                 engines: engine_snapshots,
                 scrapes: scrape_outcomes,
             };
-        }
-
-        // Push metrics to xtrace (non-blocking, best-effort)
-        if let Some(ref client) = xtrace {
-            if !metric_points.is_empty() {
-                let client = client.clone();
-                let points = std::mem::take(&mut metric_points);
-                tokio::spawn(async move {
-                    if let Err(e) = client.push_metrics(&points).await {
-                        tracing::debug!(error=%e, "failed to push metrics to xtrace");
-                    }
-                });
-            }
         }
 
         tokio::time::sleep(Duration::from_millis(interval_ms)).await;

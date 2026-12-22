@@ -33,8 +33,6 @@ pub struct AppState {
     #[allow(dead_code)]
     pub log_path: String,
     pub audit: Option<Arc<AuditWriter>>,
-    pub xtrace_url: Option<String>,
-    pub xtrace_token: Option<String>,
     #[allow(dead_code)]
     pub bff_url: String,
     pub tenant_admission: TenantAdmission,

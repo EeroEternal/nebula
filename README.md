@@ -37,7 +37,7 @@ cargo build --bin node
 ./target/debug/nebula plan -f cluster.yaml
 ./target/debug/nebula apply -f cluster.yaml --wait
 ./target/debug/nebula observe doctor --json
-./target/debug/nebula top --once
+./target/debug/nebula observe overview --json
 ```
 
 ---
@@ -46,7 +46,7 @@ cargo build --bin node
 
 | Crate | Role |
 | --- | --- |
-| `crates/cli` (`nebula`) | Single-binary unified CLI (`nebula up`, `nebula serve meta\|scheduler\|router\|gateway\|node`, `plan`, `apply`, `model`, `node`, `endpoint`, `observe`, `top`, `capacity`) |
+| `crates/cli` (`nebula`) | Single-binary unified CLI (`nebula up`, `nebula serve meta\|scheduler\|router\|gateway\|node`, `plan`, `apply`, `model`, `node`, `endpoint`, `observe`, `capacity`) |
 | `crates/gateway` | OpenAI (`/v1/*`) & Anthropic (`/v1/messages`) data plane + `/platform/v1/*` control API + embedded router |
 | `crates/router` | Lightweight XEngine replica router (circuit breaker, pre-first-byte retry, least-pending / P2C / session & prefix affinity) |
 | `crates/node` | XEngine host execution agent (local process / Docker lifecycle, GPU telemetry, `/metrics` scraping, graceful drain) |

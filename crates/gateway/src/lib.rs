@@ -266,10 +266,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         None
     };
 
-    let audit = AuditWriter::spawn(
-        args.common.xtrace_url.as_deref(),
-        args.common.xtrace_token.as_deref(),
-    );
+    let audit = Some(AuditWriter::new());
 
     let meta_snapshot = sync::GatewayMetaSnapshot::new();
     let (s_tenants, snap_tenants) = (store.clone(), meta_snapshot.clone());
@@ -311,8 +308,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         max_request_body_bytes,
         log_path: args.log_path,
         audit,
-        xtrace_url: args.common.xtrace_url.clone(),
-        xtrace_token: args.common.xtrace_token.clone(),
         bff_url: args.bff_url,
         tenant_admission,
         meta_snapshot,

@@ -287,48 +287,9 @@ pub fn evaluate_compatibility(
     Ok(matched_allows)
 }
 
-/// Seed rules shipped with Nebula (also used when MetaStore matrix is empty).
+/// Seed rules shipped with Nebula v3 (XEngine-only).
 pub fn default_compatibility_rules(now_ms: u64) -> Vec<CompatibilityRule> {
     vec![
-        CompatibilityRule {
-            id: "vllm-nvidia-cuda".into(),
-            engine_type: "vllm".into(),
-            engine_version_min: Some("0.6.0".into()),
-            engine_version_max: None,
-            platforms: vec!["nvidia-cuda".into()],
-            min_driver_version: Some("525.0".into()),
-            min_cuda_version: Some("12.0".into()),
-            verdict: CompatVerdict::Allow,
-            known_issues: vec![],
-            notes: Some("Default NVIDIA path for vLLM".into()),
-            updated_at_ms: now_ms,
-        },
-        CompatibilityRule {
-            id: "sglang-nvidia-cuda".into(),
-            engine_type: "sglang".into(),
-            engine_version_min: Some("0.3.0".into()),
-            engine_version_max: None,
-            platforms: vec!["nvidia-cuda".into()],
-            min_driver_version: Some("525.0".into()),
-            min_cuda_version: Some("12.0".into()),
-            verdict: CompatVerdict::Allow,
-            known_issues: vec![],
-            notes: Some("Default NVIDIA path for SGLang".into()),
-            updated_at_ms: now_ms,
-        },
-        CompatibilityRule {
-            id: "tokenspeed-nvidia-cuda".into(),
-            engine_type: "tokenspeed".into(),
-            engine_version_min: Some("0.1.0".into()),
-            engine_version_max: None,
-            platforms: vec!["nvidia-cuda".into()],
-            min_driver_version: Some("525.0".into()),
-            min_cuda_version: Some("12.0".into()),
-            verdict: CompatVerdict::Allow,
-            known_issues: vec![],
-            notes: Some("Default NVIDIA path for TokenSpeed (SM90+/SM100+)".into()),
-            updated_at_ms: now_ms,
-        },
         CompatibilityRule {
             id: "xengine-nvidia-cuda".into(),
             engine_type: "xengine".into(),
@@ -478,29 +439,29 @@ mod tests {
     }
 
     #[test]
-    fn allow_nvidia_vllm() {
+    fn allow_nvidia_xengine() {
         let rules = default_compatibility_rules(0);
-        let n = node("nvidia-cuda", "550.0", "12.4");
+        let n = node("nvidia-cuda", "570.0", "12.8");
         let plats = vec!["nvidia-cuda".into()];
         let input = CompatCheckInput {
-            engine_type: "vllm",
-            engine_version: Some("0.8.0"),
+            engine_type: "xengine",
+            engine_version: Some("1.7.4"),
             platforms: &plats,
             node: Some(&n),
-            image_id: Some("vllm-cuda"),
+            image_id: Some("xengine-cuda"),
         };
         let ids = evaluate_compatibility(&rules, &input).unwrap();
-        assert!(ids.iter().any(|id| id == "vllm-nvidia-cuda"));
+        assert!(ids.iter().any(|id| id == "xengine-nvidia-cuda"));
     }
 
     #[test]
     fn rejects_old_driver() {
         let rules = default_compatibility_rules(0);
-        let n = node("nvidia-cuda", "470.0", "12.4");
+        let n = node("nvidia-cuda", "470.0", "12.8");
         let plats = vec!["nvidia-cuda".into()];
         let input = CompatCheckInput {
-            engine_type: "vllm",
-            engine_version: Some("0.8.0"),
+            engine_type: "xengine",
+            engine_version: Some("1.7.4"),
             platforms: &plats,
             node: Some(&n),
             image_id: None,

@@ -26,10 +26,10 @@ use crate::client::auth;
 use crate::config::build_config;
 use crate::error::{ensure_success, CliError, CliResult};
 use crate::node_cmd::{
-    run_cache_command, run_capacity_command, run_disk_command, run_endpoint_command,
-    run_model_get_direct, run_model_list_direct, run_node_command, wait_for_ready_replicas,
+    run_capacity_command, run_endpoint_command, run_model_get_direct, run_model_list_direct,
+    run_node_command, wait_for_ready_replicas,
 };
-use crate::observe::{probe_http, run_observe_command, run_top_command};
+use crate::observe::{probe_http, run_observe_command};
 use crate::output::print_cluster_status;
 
 fn platform_url(gateway_url: &str, path: &str) -> String {
@@ -178,19 +178,6 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
             )
             .await?;
         }
-        Command::Top { interval, once } => {
-            run_top_command(
-                &meta_endpoints,
-                &args.gateway_url,
-                &args.router_url,
-                &args.scheduler_url,
-                &client,
-                interval,
-                once,
-                output,
-            )
-            .await?;
-        }
         Command::Capacity => {
             run_capacity_command(&meta_endpoints, output).await?;
         }
@@ -201,7 +188,7 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
             run_endpoint_command(subcommand, &meta_endpoints, output).await?;
         }
         Command::Meta { subcommand } => {
-            meta_cmd::run_meta_command(subcommand, &meta_endpoints, &client, output).await?;
+            meta_cmd::run_meta_command(subcommand, &meta_endpoints, output).await?;
         }
         Command::Plan { file } => {
             gitops_cmd::run_plan_command(&file, &meta_endpoints, output).await?;
@@ -542,12 +529,6 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             }
         },
-        Command::Cache { subcommand } => {
-            run_cache_command(subcommand, &meta_endpoints, output).await?;
-        }
-        Command::Disk { subcommand } => {
-            run_disk_command(subcommand, &meta_endpoints, output).await?;
-        }
         Command::Whoami => {
             let url = platform_url(&args.gateway_url, "/whoami");
             let resp = ensure_success(auth(client.get(&url), token.as_ref()).send().await?).await?;

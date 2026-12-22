@@ -132,19 +132,10 @@ pub enum Command {
     Version,
     /// Probe reachable backends and report supported CLI capabilities (Agent self-discovery)
     Capabilities,
-    /// Rich cluster observability (overview, doctor, kv, latency, metrics, watch)
+    /// Cluster observability (overview, doctor, metrics, watch)
     Observe {
         #[command(subcommand)]
         subcommand: ObserveCommand,
-    },
-    /// Live refreshing terminal dashboard for GPUs, endpoints, KV cache, and latency
-    Top {
-        /// Refresh interval in seconds
-        #[arg(long, default_value_t = 2)]
-        interval: u64,
-        /// Run a single snapshot iteration and exit (ideal for `--json` or scripts)
-        #[arg(long, default_value_t = false)]
-        once: bool,
     },
     /// Compute GPU/VRAM capacity and allocatable headroom across nodes and pools
     Capacity,
@@ -218,16 +209,6 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: OperationCommand,
     },
-    /// Node model weight cache inspection (direct from MetaStore)
-    Cache {
-        #[command(subcommand)]
-        subcommand: CacheCommand,
-    },
-    /// Node disk usage & alerts inspection (direct from MetaStore)
-    Disk {
-        #[command(subcommand)]
-        subcommand: DiskCommand,
-    },
     /// Show current auth identity
     Whoami,
     /// Fetch raw Gateway Prometheus metrics
@@ -297,17 +278,9 @@ pub enum ObserveCommand {
     },
     /// Run automated health & consistency diagnostics (exits code 2 on FAIL)
     Doctor {
-        /// Only check MetaStore/Raft/Scheduler/Nodes/Endpoints (skip Gateway/Router HTTP probes)
+        /// Only check MetaStore/Scheduler/Nodes/Endpoints (skip Gateway/Router HTTP probes)
         #[arg(long, default_value_t = false)]
         meta_only: bool,
-    },
-    /// KV cache, prefix-affinity, pd_split, circuit-breaker & Tool-Pause telemetry summary
-    Kv,
-    /// Compute p50/p95/p99 TTFT, TPOT, and E2E latency quantiles from Router/Gateway histograms
-    Latency {
-        /// Source component: `router` or `gateway`
-        #[arg(long, default_value = "router")]
-        component: String,
     },
     /// Fetch and parse Prometheus metrics from Gateway, Router, Scheduler, and/or Nodes
     Metrics {
@@ -417,8 +390,6 @@ pub enum MetaCommand {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
-    /// Query Raft consensus status across all `nebula://` meta endpoints
-    RaftStatus,
 }
 
 #[derive(Debug, Subcommand)]
@@ -537,20 +508,4 @@ pub enum ModelCommand {
         #[arg(long, default_value_t = 120)]
         timeout: u64,
     },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum CacheCommand {
-    /// List cached model weights across nodes (direct from MetaStore `/model_cache/`)
-    List {
-        /// Filter by node ID
-        #[arg(long)]
-        node: Option<String>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub enum DiskCommand {
-    /// Show node disk usage and active disk alerts (direct from MetaStore)
-    Status,
 }

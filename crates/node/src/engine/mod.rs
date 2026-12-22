@@ -27,10 +27,7 @@ pub struct EngineStartContext {
     /// Allowlisted engine runtime environment overrides (e.g. Evolith `Sm120Policy` / `SailPolicy`).
     pub extra_env: Option<BTreeMap<String, String>>,
     pub ready_timeout: Duration,
-    /// pd_split replica role (Mixed = replicated/today's behavior).
     pub role: common::ReplicaRole,
-    /// pd_split shared-KV config (None for replicated).
-    pub kv_sharing: Option<common::KvSharingSpec>,
 }
 
 /// Handle to a running engine instance.

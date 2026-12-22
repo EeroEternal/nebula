@@ -25,21 +25,6 @@ use crate::reconcile::{
 /// Interval for periodic full reconcile (drain progression + watch gap fill).
 const PERIODIC_RECONCILE_INTERVAL: Duration = Duration::from_secs(3);
 
-fn init_xtrace_client(args: &Args) -> Option<xtrace_client::Client> {
-    let url = args.common.xtrace_url.as_deref()?;
-    let token = args.common.xtrace_token.as_deref().unwrap_or("");
-    match xtrace_client::Client::new(url, token) {
-        Ok(c) => {
-            tracing::info!(%url, "xtrace metrics reporting enabled");
-            Some(c)
-        }
-        Err(e) => {
-            tracing::warn!(error=%e, "failed to create xtrace client, metrics reporting disabled");
-            None
-        }
-    }
-}
-
 async fn periodic_full_reconcile_loop(
     store: MetaStoreHandle,
     args: Args,
@@ -160,8 +145,6 @@ async fn main() -> anyhow::Result<()> {
     let starting: Arc<Mutex<HashSet<ReplicaKey>>> = Arc::new(Mutex::new(HashSet::new()));
     let last_epochs: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    let xtrace = init_xtrace_client(&args);
-
     // Shared metrics state for Prometheus /metrics endpoint
     let shared_metrics: docker_api::SharedNodeMetrics =
         Arc::new(Mutex::new(docker_api::NodeMetricsSnapshot::default()));
@@ -174,7 +157,6 @@ async fn main() -> anyhow::Result<()> {
         args.api_port,
         endpoint_state.clone(),
         running.clone(),
-        xtrace,
         shared_metrics.clone(),
         lease_id,
     ));

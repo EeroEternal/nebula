@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::model_deployment::{KvSharingSpec, ReplicaRole};
+use crate::model_deployment::ReplicaRole;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +27,7 @@ pub struct PlacementAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_env: Option<BTreeMap<String, String>>,
 
-    /// Engine type: "vllm", "sglang", etc. Defaults to "vllm" if absent.
+    /// Engine type (`xengine`).
     #[serde(default)]
     pub engine_type: Option<String>,
 
@@ -40,16 +40,8 @@ pub struct PlacementAssignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_id: Option<String>,
 
-    /// Replica role for pd_split routing (pool.md §pd_split v1.1).
-    /// Projected from replica_spec by the Scheduler; consumed by the
-    /// execution plane for KV-connector injection and endpoint registration.
     #[serde(default)]
     pub role: ReplicaRole,
-
-    /// Shared-KV config for pd_split (remote_url, serde). Projected from
-    /// the deployment's kv_sharing; consumed by the execution plane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kv_sharing: Option<KvSharingSpec>,
 }
 
 impl PlacementAssignment {

@@ -5,7 +5,7 @@ use common::{
 use meta::MetaStore;
 use serde::Deserialize;
 
-use crate::compat::{resolve_replica_platform, validate_deploy_compat};
+use crate::compat::validate_deploy_compat;
 use crate::error::ServiceError;
 use crate::store::{
     get_model_deployment, get_model_spec, infer_model_source, is_valid_model_uid, now_ms,
@@ -28,12 +28,6 @@ pub struct StartDeploymentRequest {
     pub image_override_reason: Option<String>,
     #[serde(default)]
     pub callback_url: Option<String>,
-    /// pd_split topology (pool.md §pd_split); None = replicated.
-    #[serde(default)]
-    pub topology: Option<common::DeploymentTopology>,
-    /// Shared-KV orchestration for pd_split.
-    #[serde(default)]
-    pub kv_sharing: Option<common::KvSharingSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,24 +60,6 @@ pub fn validate_callback_url(url: Option<&str>) -> Result<(), ServiceError> {
         ));
     }
     Ok(())
-}
-
-/// True when shrinking/blessing `replicas` would break pd_split's role
-/// requirements (v1 forbids role-blind autoscaling).
-fn deps_pd_split_scale_invalid(dep: &ModelDeployment, replicas: u32) -> bool {
-    let Some(specs) = dep.replica_specs.as_ref() else {
-        return true; // pd_split without specs should never have been accepted
-    };
-    if specs.len() != replicas as usize {
-        return true; // resizing needs a matching, explicitly-roled spec list
-    }
-    let has_prefill = specs
-        .iter()
-        .any(|s| s.role == Some(common::ReplicaRole::Prefill));
-    let has_decode = specs
-        .iter()
-        .any(|s| s.role == Some(common::ReplicaRole::Decode));
-    !(has_prefill && has_decode)
 }
 
 fn effective_replicas(req: &StartDeploymentRequest) -> u32 {
@@ -193,8 +169,6 @@ pub async fn load_model(
 
     let callback_url = req.callback_url.clone();
     let start = StartDeploymentRequest {
-        topology: None,
-        kv_sharing: None,
         replicas: Some(req.replicas.max(1)),
         min_replicas: req.min_replicas,
         max_replicas: req.max_replicas,
@@ -244,25 +218,8 @@ pub async fn start_model(
             if req.gpu_indices.is_some() {
                 dep.gpu_affinity = req.gpu_indices;
             }
-            let switching_to_replicated =
-                req.topology == Some(common::DeploymentTopology::Replicated);
             if req.replica_specs.is_some() {
                 dep.replica_specs = req.replica_specs;
-            } else if switching_to_replicated {
-                if let Some(specs) = dep.replica_specs.as_mut() {
-                    for s in specs.iter_mut() {
-                        s.role = None;
-                    }
-                    if specs.iter().all(|s| {
-                        s.node_id.is_none()
-                            && s.gpu_indices.is_none()
-                            && s.config_overrides.is_none()
-                            && s.image_id.is_none()
-                            && s.role.is_none()
-                    }) {
-                        dep.replica_specs = None;
-                    }
-                }
             }
             if req.image_id.is_some() {
                 dep.image_id = req.image_id;
@@ -271,14 +228,6 @@ pub async fn start_model(
             }
             if req.image_override_reason.is_some() {
                 dep.image_override_reason = req.image_override_reason;
-            }
-            if req.topology.is_some() {
-                dep.topology = req.topology;
-            }
-            if req.kv_sharing.is_some() {
-                dep.kv_sharing = req.kv_sharing;
-            } else if switching_to_replicated {
-                dep.kv_sharing = None;
             }
             dep.compat_rule_ids = Vec::new();
             dep.version += 1;
@@ -299,42 +248,16 @@ pub async fn start_model(
             allowed_pools: None,
             image_override_reason: req.image_override_reason,
             compat_rule_ids: Vec::new(),
-            topology: req.topology,
-            kv_sharing: req.kv_sharing,
             version: 1,
             updated_at_ms: now,
         },
     };
 
     let replica_count = deployment.replicas.max(1) as usize;
-    let mut replica_platforms = Vec::with_capacity(replica_count);
     for idx in 0..replica_count {
         let rep_cfg = common::effective_replica_config(&deployment, spec.config.as_ref(), idx);
         ensure_engine_config(spec.engine_type.as_deref(), rep_cfg.as_ref())?;
-
-        let raw_image =
-            common::effective_replica_image(&deployment, spec.docker_image.as_deref(), idx);
-        let rep_node = deployment
-            .replica_specs
-            .as_ref()
-            .and_then(|s| s.get(idx))
-            .and_then(|r| r.node_id.as_deref())
-            .or(deployment.node_affinity.as_deref());
-        let plat = resolve_replica_platform(store, raw_image, rep_node).await?;
-        replica_platforms.push(plat);
     }
-
-    // Structural + KV-compat validation (shared control logic, pool.md §pd_split v1.1)
-    // runs BEFORE environment/compat checks: an invalid topology should be
-    // rejected with its own actionable reason regardless of what the cluster
-    // currently looks like. This also keeps the rejection deterministic.
-    common::validate_pd_split_with_context(
-        &deployment,
-        spec.engine_type.as_deref(),
-        spec.config.as_ref(),
-        &replica_platforms,
-    )
-    .map_err(ServiceError::BadRequest)?;
 
     let mut deployment = deployment;
     deployment.compat_rule_ids = validate_compat_for_replica_specs(
@@ -380,8 +303,6 @@ pub async fn stop_model(
             allowed_pools: None,
             image_override_reason: None,
             compat_rule_ids: vec![],
-            topology: None,
-            kv_sharing: None,
             version: 1,
             updated_at_ms: now,
         },
@@ -411,17 +332,6 @@ pub async fn scale_model(
     if let Some(specs) = dep.replica_specs.as_ref() {
         validate_replica_specs(replicas, specs).map_err(ServiceError::BadRequest)?;
     }
-    // pd_split v1: scaling must stay role-complete (see pool.md — a resize
-    // that drops the last prefill or decode replica is rejected).
-    if dep.topology == Some(common::DeploymentTopology::PdSplit)
-        && deps_pd_split_scale_invalid(&dep, replicas)
-    {
-        return Err(ServiceError::BadRequest(
-            "pd_split scale would leave an incomplete role set (need >=1 prefill and >=1 decode); \
-             supply a full replica_specs with explicit roles"
-                .to_string(),
-        ));
-    }
 
     dep.replicas = replicas;
     dep.desired_state = DesiredState::Running;
@@ -439,217 +349,4 @@ pub fn callback_url_from_start(req: &StartDeploymentRequest) -> Option<String> {
 
 pub fn callback_url_from_scale(req: &ScaleDeploymentRequest) -> Option<String> {
     req.callback_url.clone()
-}
-
-#[cfg(test)]
-mod pd_split_tests {
-    use super::*;
-    use common::{DeploymentTopology, KvSharingSpec, ReplicaRole};
-    use meta::memory::MemoryMetaStore;
-    use meta::MetaStore;
-
-    fn spec_for(uid: &str) -> common::ModelSpec {
-        serde_json::from_value(serde_json::json!({
-            "model_uid": uid,
-            "model_name": "Qwen2.5-7B-Instruct",
-            "model_source": "local",
-            "model_path": "/models/q",
-            "engine_type": "xengine",
-            "docker_image": "nebula/xengine:1.7.4",
-            "config": { "served_model_name": "m1" }
-        }))
-        .unwrap()
-    }
-
-    fn req(topology: Option<DeploymentTopology>, kv: bool, roles: bool) -> StartDeploymentRequest {
-        StartDeploymentRequest {
-            replicas: Some(2),
-            min_replicas: None,
-            max_replicas: None,
-            config_overrides: None,
-            node_id: None,
-            gpu_indices: None,
-            replica_specs: roles.then(|| {
-                vec![
-                    ReplicaPlacementSpec {
-                        role: Some(ReplicaRole::Prefill),
-                        ..Default::default()
-                    },
-                    ReplicaPlacementSpec {
-                        role: Some(ReplicaRole::Decode),
-                        ..Default::default()
-                    },
-                ]
-            }),
-            image_id: None,
-            image_override_reason: None,
-            callback_url: None,
-            topology,
-            kv_sharing: kv.then(|| KvSharingSpec {
-                remote_url: "http://store:9000".into(),
-                serde: "naive".into(),
-                ..Default::default()
-            }),
-        }
-    }
-
-    /// The deployment API must reject an invalid pd_split instead of
-    /// persisting it and letting the controller create unusable pods.
-    #[tokio::test]
-    async fn start_model_rejects_invalid_pd_split() {
-        let store = MemoryMetaStore::new();
-        for uid in ["m1", "m2"] {
-            store
-                .put(
-                    &format!("/models/{uid}/spec"),
-                    serde_json::to_vec(&spec_for(uid)).unwrap(),
-                    None,
-                )
-                .await
-                .unwrap();
-        }
-
-        // pd_split without kv_sharing → rejected.
-        let err = start_model(
-            &store,
-            "m1",
-            req(Some(DeploymentTopology::PdSplit), false, true),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ServiceError::BadRequest(_)), "{err:?}");
-
-        // pd_split without roles → rejected.
-        let err = start_model(
-            &store,
-            "m1",
-            req(Some(DeploymentTopology::PdSplit), true, false),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ServiceError::BadRequest(_)), "{err:?}");
-
-        // Valid pd_split passes STRUCTURAL validation. It may still be
-        // rejected by environment/compat rules (this test store has no node
-        // inventory), so assert the failure — if any — is not structural.
-        match start_model(
-            &store,
-            "m1",
-            req(Some(DeploymentTopology::PdSplit), true, true),
-        )
-        .await
-        {
-            Ok(dep) => {
-                assert_eq!(dep.topology, Some(DeploymentTopology::PdSplit));
-                assert_eq!(
-                    dep.kv_sharing.as_ref().unwrap().remote_url,
-                    "http://store:9000"
-                );
-            }
-            Err(ServiceError::BadRequest(m)) => {
-                assert!(
-                    !m.contains("pd_split") && !m.contains("kv_sharing") && !m.contains("role"),
-                    "valid pd_split was rejected structurally: {m}"
-                );
-            }
-            Err(e) => panic!("unexpected error: {e:?}"),
-        }
-
-        // Spec-level TP>1 is rejected for pd_split.
-        let mut spec_tp2 = spec_for("m3");
-        spec_tp2.config = Some(ModelConfig {
-            tensor_parallel_size: Some(2),
-            ..Default::default()
-        });
-        store
-            .put(
-                "/models/m3/spec",
-                serde_json::to_vec(&spec_tp2).unwrap(),
-                None,
-            )
-            .await
-            .unwrap();
-        let err = start_model(
-            &store,
-            "m3",
-            req(Some(DeploymentTopology::PdSplit), true, true),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(&err, ServiceError::BadRequest(m) if m.contains("tensor_parallel_size=1")),
-            "spec TP>1 was not rejected: {err:?}"
-        );
-
-        // Node status stored at canonical `/nodes/{id}/status` with default
-        // platform "nvidia-cuda" is accepted, whereas "huawei-ascend" is rejected.
-        let cuda_node = common::NodeStatus {
-            node_id: "node-cuda".into(),
-            last_heartbeat_ms: 1,
-            gpus: vec![],
-            api_addr: None,
-            platform: Some(common::DEFAULT_NODE_PLATFORM.into()),
-            ..Default::default()
-        };
-        store
-            .put(
-                "/nodes/node-cuda/status",
-                serde_json::to_vec(&cuda_node).unwrap(),
-                None,
-            )
-            .await
-            .unwrap();
-        let mut r_cuda = req(Some(DeploymentTopology::PdSplit), true, true);
-        r_cuda.node_id = Some("node-cuda".into());
-        start_model(&store, "m1", r_cuda)
-            .await
-            .expect("pd_split on /nodes/node-cuda/status with nvidia-cuda must succeed");
-
-        let ascend_node = common::NodeStatus {
-            node_id: "node-ascend".into(),
-            platform: Some("huawei-ascend".into()),
-            ..cuda_node
-        };
-        store
-            .put(
-                "/nodes/node-ascend/status",
-                serde_json::to_vec(&ascend_node).unwrap(),
-                None,
-            )
-            .await
-            .unwrap();
-        let mut r_ascend = req(Some(DeploymentTopology::PdSplit), true, true);
-        r_ascend.node_id = Some("node-ascend".into());
-        let err = start_model(&store, "m1", r_ascend).await.unwrap_err();
-        assert!(
-            matches!(&err, ServiceError::BadRequest(m) if m.contains("CUDA")),
-            "expected non-CUDA node under /nodes/{{id}}/status to be rejected, got: {err:?}"
-        );
-
-        // Switching an existing pd_split deployment (m1) back to replicated
-        // clears stale kv_sharing and replica roles so validation passes.
-        let dep = start_model(
-            &store,
-            "m1",
-            req(Some(DeploymentTopology::Replicated), false, false),
-        )
-        .await
-        .expect("switching back to replicated should clear pd_split fields and succeed");
-        assert_eq!(dep.topology, Some(DeploymentTopology::Replicated));
-        assert!(dep.kv_sharing.is_none());
-        assert!(dep.replica_specs.is_none());
-
-        // A fresh model started without topology is replicated and never hits
-        // pd_split rules.
-        match start_model(&store, "m2", req(None, false, false)).await {
-            Ok(dep) => assert_eq!(dep.topology, None),
-            Err(ServiceError::BadRequest(m)) => {
-                assert!(
-                    !m.contains("pd_split"),
-                    "replicated hit pd_split rules: {m}"
-                )
-            }
-            Err(e) => panic!("unexpected error: {e:?}"),
-        }
-    }
 }

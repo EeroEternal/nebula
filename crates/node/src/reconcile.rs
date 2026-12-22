@@ -77,7 +77,7 @@ pub fn replica_key(model_uid: &str, replica_id: u32) -> ReplicaKey {
 fn assignment_signature(assignment: &PlacementAssignment) -> String {
     serde_json::to_string(assignment).unwrap_or_else(|_| {
         format!(
-            "replica:{}:node:{}:port:{}:gpu:{:?}:extra:{:?}:engine:{:?}:image:{:?}:role:{:?}:kv:{:?}",
+            "replica:{}:node:{}:port:{}:gpu:{:?}:extra:{:?}:engine:{:?}:image:{:?}:role:{:?}",
             assignment.replica_id,
             assignment.node_id,
             assignment.port,
@@ -85,8 +85,7 @@ fn assignment_signature(assignment: &PlacementAssignment) -> String {
             assignment.extra_args,
             assignment.engine_type,
             assignment.docker_image,
-            assignment.role,
-            assignment.kv_sharing
+            assignment.role
         )
     })
 }
@@ -437,7 +436,6 @@ async fn launch_replica_engine(
         extra_env: assignment.extra_env.clone(),
         ready_timeout: Duration::from_secs(args.ready_timeout_secs),
         role: assignment.role,
-        kv_sharing: assignment.kv_sharing.clone(),
     };
 
     let handle = if let Some(h) = engine.try_reuse(&ctx).await {
@@ -780,7 +778,6 @@ mod tests {
             docker_image: None,
             pool_id: None,
             role: Default::default(),
-            kv_sharing: None,
         }
     }
 

@@ -222,52 +222,6 @@ impl Engine for XEngine {
             cfg_gpu_util,
         );
 
-        let kv_hash_seed = std::env::var("NEBULA_KV_EVENTS_ENDPOINT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|_| std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string()))
-            .or_else(|| {
-                ctx.kv_sharing.as_ref().map(|_| {
-                    std::env::var("NEBULA_KV_HASH_SEED").unwrap_or_else(|_| "42".to_string())
-                })
-            });
-
-        // Shared KV prefix cache & deduplication via Nebula's Rust KV Cache Manager (`crates/kv`).
-        // Enables replicated (`Mixed`) and `pd_split` xengine replicas to share warm prompt prefixes.
-        let mut kv_envs: Vec<(&'static str, String)> = Vec::new();
-        if let Some(kv) = ctx.kv_sharing.as_ref() {
-            if !kv.remote_url.trim().is_empty() {
-                let wait_ms: u64 = std::env::var("NEBULA_KV_MANAGER_WAIT_MS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(60_000);
-                common::wait_for_kv_manager(
-                    Some(kv.remote_url.as_str()),
-                    std::time::Duration::from_millis(wait_ms),
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-                kv_envs = common::kv_sharing_env(ctx.role, kv);
-                kv_envs.extend(common::nebula_kv_instance_env(
-                    &ctx.model_uid,
-                    ctx.replica_id,
-                ));
-            }
-            if let Some(shared_l2) = kv.shared_l2.as_ref() {
-                let mut l2_envs = common::xengine_shared_l2_env(shared_l2);
-                let is_nebula_kv = l2_envs
-                    .iter()
-                    .any(|(k, v)| *k == "XENGINE_SHARED_L2_BACKEND" && v == "nebula_kv");
-                let has_master = l2_envs
-                    .iter()
-                    .any(|(k, _)| *k == "XENGINE_SHARED_L2_MASTER");
-                if is_nebula_kv && !has_master && !kv.remote_url.trim().is_empty() {
-                    l2_envs.push(("XENGINE_SHARED_L2_MASTER", kv.remote_url.trim().to_string()));
-                }
-                kv_envs.extend(l2_envs);
-            }
-        }
-
         let policy_envs = filter_xengine_extra_env(ctx.extra_env.as_ref());
         let use_cuda = is_cuda_xengine_backend(ctx.extra_env.as_ref());
 
@@ -322,12 +276,6 @@ impl Engine for XEngine {
                 .arg("TORCHINDUCTOR_CACHE_DIR=/model/.cache/torchinductor");
             cmd.arg("-e")
                 .arg("FLASHINFER_WORKSPACE_BASE=/model/.cache/flashinfer");
-            if let Some(ref seed) = kv_hash_seed {
-                cmd.arg("-e").arg(format!("NEBULA_KV_HASH_SEED={seed}"));
-            }
-            for (k, v) in &kv_envs {
-                cmd.arg("-e").arg(format!("{k}={v}"));
-            }
             for (k, v) in &policy_envs {
                 cmd.arg("-e").arg(format!("{k}={v}"));
             }
@@ -367,12 +315,6 @@ impl Engine for XEngine {
                     let devs: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
                     cmd.env("CUDA_VISIBLE_DEVICES", devs.join(","));
                 }
-            }
-            if let Some(ref seed) = kv_hash_seed {
-                cmd.env("NEBULA_KV_HASH_SEED", seed);
-            }
-            for (k, v) in &kv_envs {
-                cmd.env(k, v);
             }
             for (k, v) in &policy_envs {
                 cmd.env(k, v);
@@ -672,7 +614,6 @@ mod tests {
             extra_env: None,
             ready_timeout: Duration::from_secs(60),
             role: common::ReplicaRole::Mixed,
-            kv_sharing: None,
         };
         let args = build_launch_args(&cfg, &ctx, None, None);
         assert!(args
@@ -713,7 +654,6 @@ mod tests {
             extra_env: None,
             ready_timeout: Duration::from_secs(60),
             role: common::ReplicaRole::Mixed,
-            kv_sharing: None,
         };
         let args =
             build_launch_args_with_kv_events(&cfg, &ctx, None, None, Some("tcp://127.0.0.1:5557"));

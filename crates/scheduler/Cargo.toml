@@ -16,9 +16,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-
 chrono.workspace = true
-xtrace-client.workspace = true
 
 common = { path = "../common" }
 meta = { path = "../meta" }

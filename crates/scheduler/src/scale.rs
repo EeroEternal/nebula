@@ -78,7 +78,6 @@ mod tests {
             docker_image: None,
             pool_id: None,
             role: Default::default(),
-            kv_sharing: None,
         }
     }
 

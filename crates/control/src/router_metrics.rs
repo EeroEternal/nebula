@@ -209,63 +209,10 @@ pub fn evaluate_slo_from_router_metrics_with_pools(
 /// Load `PdPoolTelemetry` (`is_pd_split`, `prefill_pending_max`, `decode_avg_kv_usage`)
 /// from MetaStore `/deployments/`, `/endpoints/`, and `/stats/` for a model.
 pub async fn load_pd_pool_telemetry(
-    store: &dyn meta::MetaStore,
-    model_uid: &str,
+    _store: &dyn meta::MetaStore,
+    _model_uid: &str,
 ) -> common::PdPoolTelemetry {
-    use common::{DeploymentTopology, EndpointInfo, EndpointStats, ModelDeployment, ReplicaRole};
-
-    let dep_is_pd = match store.get(&format!("/deployments/{model_uid}")).await {
-        Ok(Some((bytes, _))) => serde_json::from_slice::<ModelDeployment>(&bytes)
-            .ok()
-            .and_then(|d| d.topology)
-            .map(|t| matches!(t, DeploymentTopology::PdSplit))
-            .unwrap_or(false),
-        _ => false,
-    };
-
-    let eps: Vec<EndpointInfo> = store
-        .list_prefix("/endpoints/")
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(_, v, _)| serde_json::from_slice::<EndpointInfo>(&v).ok())
-        .filter(|e| e.model_uid == model_uid)
-        .collect();
-
-    let stats: Vec<EndpointStats> = store
-        .list_prefix("/stats/")
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(_, v, _)| serde_json::from_slice::<EndpointStats>(&v).ok())
-        .filter(|s| s.model_uid == model_uid)
-        .collect();
-
-    let is_pd_split = dep_is_pd || eps.iter().any(|e| e.role != ReplicaRole::Mixed);
-    let prefill_pending_max = eps
-        .iter()
-        .filter(|e| e.role == ReplicaRole::Prefill)
-        .filter_map(|e| stats.iter().find(|s| s.replica_id == e.replica_id))
-        .map(|s| s.pending_requests)
-        .max();
-    let decode_kvs: Vec<f64> = eps
-        .iter()
-        .filter(|e| e.role == ReplicaRole::Decode)
-        .filter_map(|e| stats.iter().find(|s| s.replica_id == e.replica_id))
-        .filter_map(|s| s.kv_cache_usage)
-        .collect();
-    let decode_avg_kv_usage = if decode_kvs.is_empty() {
-        None
-    } else {
-        Some(decode_kvs.iter().sum::<f64>() / decode_kvs.len() as f64)
-    };
-
-    common::PdPoolTelemetry {
-        is_pd_split,
-        tpot_p95_ms: None,
-        prefill_pending_max,
-        decode_avg_kv_usage,
-    }
+    common::PdPoolTelemetry::default()
 }
 
 #[cfg(test)]

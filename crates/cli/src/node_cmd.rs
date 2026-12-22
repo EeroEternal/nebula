@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{
-    DiskAlert, EndpointInfo, EndpointStats, EndpointStatus, HardwarePool, ModelCacheEntry,
-    ModelDeployment, ModelSpec, NodeDiskStatus, NodeStatus, PlacementPlan,
+    EndpointInfo, EndpointStats, EndpointStatus, HardwarePool, ModelDeployment, ModelSpec,
+    NodeStatus, PlacementPlan,
 };
 use meta::{MetaStore, MetaStoreHandle};
 use serde::Serialize;
 
-use crate::args::{CacheCommand, DiskCommand, EndpointCommand, NodeCommand, OutputFormat};
+use crate::args::{EndpointCommand, NodeCommand, OutputFormat};
 use crate::error::{CliError, CliResult};
 
 fn now_ms() -> u64 {
@@ -179,17 +179,12 @@ pub async fn run_node_command(
                 ));
             };
             let node: NodeStatus = serde_json::from_slice(&bytes)?;
-            let disk: Option<NodeDiskStatus> = store
-                .get(&format!("/node_disk/{node_id}"))
-                .await?
-                .and_then(|(b, _)| serde_json::from_slice(&b).ok());
 
             if output == OutputFormat::Json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "node": node,
-                        "disk": disk,
                     }))?
                 );
                 return Ok(());
@@ -205,14 +200,6 @@ pub async fn run_node_command(
                 (node.host_memory_total_mb, node.host_memory_available_mb)
             {
                 println!("Host DRAM: {} MB available / {} MB total", avail, total);
-            }
-            if let Some(d) = &disk {
-                println!(
-                    "Disk:      {:.1} GB used / {:.1} GB total ({:.1}%)",
-                    d.used_bytes as f64 / 1e9,
-                    d.total_bytes as f64 / 1e9,
-                    d.usage_pct
-                );
             }
             println!("\n[GPUs ({})]", node.gpus.len());
             println!(
@@ -451,107 +438,6 @@ pub async fn run_model_get_direct(
         }
         println!();
     }
-    Ok(())
-}
-
-/// Zero-BFF cache inspection directly from MetaStore `/model_cache/`.
-pub async fn run_cache_command(
-    subcommand: CacheCommand,
-    endpoints: &[String],
-    output: OutputFormat,
-) -> CliResult {
-    let store = MetaStoreHandle::connect(endpoints).await?;
-    let CacheCommand::List { node } = subcommand;
-    let prefix = match &node {
-        Some(n) => format!("/model_cache/{n}/"),
-        None => "/model_cache/".to_string(),
-    };
-    let raw = store.list_prefix(&prefix).await?;
-    let mut entries = Vec::new();
-    for (_k, v, _) in raw {
-        if let Ok(e) = serde_json::from_slice::<ModelCacheEntry>(&v) {
-            entries.push(e);
-        }
-    }
-    if output == OutputFormat::Json {
-        println!("{}", serde_json::to_string_pretty(&entries)?);
-        return Ok(());
-    }
-    println!("\n=== Cached Models ({}) ===\n", entries.len());
-    if entries.is_empty() {
-        println!("No cached models found.");
-        return Ok(());
-    }
-    println!(
-        "{:<18} {:<36} {:<12} {:<12}",
-        "Node", "Model", "Size GB", "Complete"
-    );
-    println!("{:-<82}", "");
-    for e in &entries {
-        println!(
-            "{:<18} {:<36} {:<12.2} {}",
-            e.node_id,
-            e.model_name,
-            e.size_bytes as f64 / 1e9,
-            e.complete
-        );
-    }
-    println!();
-    Ok(())
-}
-
-/// Zero-BFF disk & alert inspection directly from MetaStore (`/node_disk/`, `/alerts/`).
-pub async fn run_disk_command(
-    subcommand: DiskCommand,
-    endpoints: &[String],
-    output: OutputFormat,
-) -> CliResult {
-    let DiskCommand::Status = subcommand;
-    let store = MetaStoreHandle::connect(endpoints).await?;
-    let disks: Vec<NodeDiskStatus> = store
-        .list_prefix("/node_disk/")
-        .await?
-        .into_iter()
-        .filter_map(|(_, v, _)| serde_json::from_slice(&v).ok())
-        .collect();
-    let alerts: Vec<DiskAlert> = store
-        .list_prefix("/alerts/")
-        .await?
-        .into_iter()
-        .filter_map(|(_, v, _)| serde_json::from_slice(&v).ok())
-        .collect();
-
-    if output == OutputFormat::Json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "disks": disks,
-                "alerts": alerts,
-            }))?
-        );
-        return Ok(());
-    }
-    println!(
-        "\n=== Node Disk Status ({} nodes, {} alerts) ===\n",
-        disks.len(),
-        alerts.len()
-    );
-    for d in &disks {
-        println!(
-            "  {:<20} {:.1}/{:.1} GB ({:.1}%)",
-            d.node_id,
-            d.used_bytes as f64 / 1e9,
-            d.total_bytes as f64 / 1e9,
-            d.usage_pct
-        );
-    }
-    for a in &alerts {
-        println!(
-            "  [ALERT] node={} {:?}: {}",
-            a.node_id, a.alert_type, a.message
-        );
-    }
-    println!();
     Ok(())
 }
 

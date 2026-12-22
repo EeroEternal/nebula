@@ -152,28 +152,17 @@ async fn reconcile_once(
 
     // 5. For each placement, reconcile
     for plan in &plans {
-        let has_roled_assignments = plan
-            .assignments
-            .iter()
-            .any(|a| a.role != common::ReplicaRole::Mixed);
-        let (base_replicas, min_replicas, max_replicas) = if let Some(dep) =
-            deployments.get(&plan.model_uid)
-        {
-            let base = dep.replicas.max(1);
-            if dep.topology == Some(common::DeploymentTopology::PdSplit) || has_roled_assignments {
-                // pd_split v1 forbids role-blind autoscaling (pool.md §pd_split v1.1).
-                (base, base, base)
-            } else {
+        let (base_replicas, min_replicas, max_replicas) =
+            if let Some(dep) = deployments.get(&plan.model_uid) {
+                let base = dep.replicas.max(1);
                 let min = dep.min_replicas.unwrap_or(1).max(1);
-                // Ensure max >= min so clamp never panics on empty/misconfigured bounds.
                 let max = dep.max_replicas.unwrap_or(base).max(min);
                 (base, min, max)
-            }
-        } else {
-            // Orphan placement (deployment gone / stopped): hold current count, allow 0.
-            let n = plan.assignments.len() as u32;
-            (n, 0, n)
-        };
+            } else {
+                // Orphan placement (deployment gone / stopped): hold current count, allow 0.
+                let n = plan.assignments.len() as u32;
+                (n, 0, n)
+            };
 
         // Compute desired replicas: start from base, adjust by load signals
         let current_replicas = plan.assignments.len() as u32;
@@ -371,51 +360,6 @@ async fn reconcile_once(
     Ok(())
 }
 
-/// Resolve role and kv_sharing for a replacement replica from the existing plan or deployment.
-fn replacement_role_and_kv(
-    plan: &PlacementPlan,
-    dep: Option<&ModelDeployment>,
-    replica_id: u32,
-    active_assignments: &[common::PlacementAssignment],
-) -> (common::ReplicaRole, Option<common::KvSharingSpec>) {
-    if let Some(existing) = plan.assignments.iter().find(|a| a.replica_id == replica_id) {
-        if existing.role != common::ReplicaRole::Mixed || existing.kv_sharing.is_some() {
-            return (existing.role, existing.kv_sharing.clone());
-        }
-    }
-    let mut role = dep
-        .and_then(|d| d.replica_specs.as_ref())
-        .and_then(|specs| specs.get(replica_id as usize))
-        .and_then(|s| s.role)
-        .unwrap_or(common::ReplicaRole::Mixed);
-    let is_pd_split = dep
-        .map(|d| d.topology == Some(common::DeploymentTopology::PdSplit))
-        .unwrap_or(false)
-        || plan
-            .assignments
-            .iter()
-            .any(|a| a.role != common::ReplicaRole::Mixed);
-    if is_pd_split && role == common::ReplicaRole::Mixed {
-        let prefill_count = active_assignments
-            .iter()
-            .filter(|a| a.role == common::ReplicaRole::Prefill)
-            .count();
-        let decode_count = active_assignments
-            .iter()
-            .filter(|a| a.role == common::ReplicaRole::Decode)
-            .count();
-        role = if prefill_count <= decode_count {
-            common::ReplicaRole::Prefill
-        } else {
-            common::ReplicaRole::Decode
-        };
-    }
-    let kv_sharing = dep
-        .and_then(|d| d.kv_sharing.clone())
-        .or_else(|| plan.assignments.first().and_then(|a| a.kv_sharing.clone()));
-    (role, kv_sharing)
-}
-
 /// Allocate the lowest unused `replica_id` starting from `0` so replacement
 /// replicas fill missing `0..replicas` slots and align with `replica_specs[id]`.
 fn next_unused_replica_id(
@@ -498,13 +442,7 @@ async fn add_replacement_replicas_from_plan(
             next_unused_replica_id(&mut used_replica_ids, &mut next_new_id)
         };
 
-        let (role, kv_sharing) =
-            replacement_role_and_kv(plan, dep, new_replica_id, new_assignments);
-        let is_pd_split = dep
-            .map(|d| d.topology == Some(common::DeploymentTopology::PdSplit))
-            .unwrap_or(false)
-            || role != common::ReplicaRole::Mixed
-            || kv_sharing.is_some();
+        let role = common::ReplicaRole::Mixed;
 
         let fallback_image = stale
             .and_then(|s| s.docker_image.as_deref())
@@ -534,7 +472,7 @@ async fn add_replacement_replicas_from_plan(
         // Reuse the stale replica's node/GPU only when that node still has a fresh heartbeat
         // (and satisfies CUDA requirement for pd_split); otherwise re-select a healthy node.
         if let Some(s) = stale {
-            if crate::planner::is_node_healthy_for_placement(store, &s.node_id, is_pd_split).await {
+            if crate::planner::is_node_healthy_for_placement(store, &s.node_id, false).await {
                 let port = if used_ports.contains(&s.port) {
                     allocate_port(default_port, &used_ports)
                 } else {
@@ -562,7 +500,6 @@ async fn add_replacement_replicas_from_plan(
                     docker_image: rep_image,
                     pool_id: s.pool_id.clone(),
                     role,
-                    kv_sharing,
                 });
 
                 info!(
@@ -595,7 +532,7 @@ async fn add_replacement_replicas_from_plan(
                 &used_gpus,
                 raw_image_ref,
                 d.allowed_pools.as_deref(),
-                is_pd_split,
+                false,
             )
             .await
         } else {
@@ -644,7 +581,6 @@ async fn add_replacement_replicas_from_plan(
                     docker_image: rep_image,
                     pool_id: stale.and_then(|s| s.pool_id.clone()),
                     role,
-                    kv_sharing,
                 });
 
                 info!(
@@ -777,10 +713,7 @@ fn compute_desired_replicas(
 #[cfg(test)]
 mod assignment_tests {
     use super::*;
-    use common::{
-        DeploymentTopology, EndpointInfo, EndpointKind, KvSharingSpec, PlacementAssignment,
-        ReplicaPlacementSpec, ReplicaRole,
-    };
+    use common::{EndpointInfo, EndpointKind};
 
     fn sample_ep(status: EndpointStatus, last_heartbeat_ms: u64) -> EndpointInfo {
         EndpointInfo {
@@ -797,28 +730,6 @@ mod assignment_tests {
             base_url: Some("http://127.0.0.1:10824".into()),
             engine_type: None,
             role: Default::default(),
-        }
-    }
-
-    fn pd_assignment(replica_id: u32, role: ReplicaRole) -> PlacementAssignment {
-        PlacementAssignment {
-            replica_id,
-            node_id: "n1".into(),
-            engine_config_path: "/tmp/m.yaml".into(),
-            port: 8000 + replica_id as u16,
-            gpu_index: Some(replica_id),
-            gpu_indices: Some(vec![replica_id]),
-            extra_args: None,
-            extra_env: None,
-            engine_type: Some("vllm".into()),
-            docker_image: Some("nebula/vllm:0.23.0".into()),
-            pool_id: None,
-            role,
-            kv_sharing: Some(KvSharingSpec {
-                remote_url: "http://store:9000".into(),
-                serde: "naive".into(),
-                ..Default::default()
-            }),
         }
     }
 
@@ -848,157 +759,5 @@ mod assignment_tests {
             assignment_disposition(None, 1_000_000),
             AssignmentDisposition::Keep
         );
-    }
-
-    #[test]
-    fn pd_split_never_autoscales_down_or_up() {
-        let plan = PlacementPlan {
-            request_id: None,
-            model_uid: "m".into(),
-            model_name: "Qwen".into(),
-            version: 1,
-            updated_at_ms: 1_000,
-            leader_epoch: 1,
-            assignments: vec![
-                pd_assignment(0, ReplicaRole::Prefill),
-                pd_assignment(1, ReplicaRole::Decode),
-            ],
-        };
-        let idle_stats = vec![
-            EndpointStats {
-                model_uid: "m".into(),
-                replica_id: 0,
-                last_updated_ms: 900_000,
-                pending_requests: 0,
-                kv_cache_usage: Some(0.01),
-                ..Default::default()
-            },
-            EndpointStats {
-                model_uid: "m".into(),
-                replica_id: 1,
-                last_updated_ms: 900_000,
-                pending_requests: 0,
-                kv_cache_usage: Some(0.01),
-                ..Default::default()
-            },
-        ];
-        // Even if caller passes loose min=1/max=4 and cooldown has long elapsed,
-        // role-bearing placements stay at base_replicas=2.
-        assert_eq!(
-            compute_desired_replicas(2, 1, 4, &plan, Some(&idle_stats), 1_000_000),
-            2
-        );
-
-        let overloaded_stats = vec![EndpointStats {
-            pending_requests: 100,
-            kv_cache_usage: Some(0.99),
-            ..idle_stats[0].clone()
-        }];
-        assert_eq!(
-            compute_desired_replicas(2, 1, 4, &plan, Some(&overloaded_stats), 1_000_000),
-            2
-        );
-    }
-
-    #[test]
-    fn replacement_role_and_kv_preserves_pd_split_metadata_and_fills_lowest_slot() {
-        let kv = KvSharingSpec {
-            remote_url: "http://store:9000".into(),
-            serde: "naive".into(),
-            ..Default::default()
-        };
-        let dep = ModelDeployment {
-            model_uid: "m".into(),
-            desired_state: DesiredState::Running,
-            replicas: 2,
-            min_replicas: None,
-            max_replicas: None,
-            node_affinity: None,
-            gpu_affinity: None,
-            replica_specs: Some(vec![
-                ReplicaPlacementSpec {
-                    role: Some(ReplicaRole::Prefill),
-                    ..Default::default()
-                },
-                ReplicaPlacementSpec {
-                    role: Some(ReplicaRole::Decode),
-                    ..Default::default()
-                },
-            ]),
-            config_overrides: None,
-            image_id: None,
-            allowed_pools: None,
-            image_override_reason: None,
-            compat_rule_ids: vec![],
-            topology: Some(DeploymentTopology::PdSplit),
-            kv_sharing: Some(kv.clone()),
-            version: 1,
-            updated_at_ms: 0,
-        };
-        let empty_plan = PlacementPlan {
-            request_id: None,
-            model_uid: "m".into(),
-            model_name: "Qwen".into(),
-            version: 1,
-            updated_at_ms: 0,
-            leader_epoch: 1,
-            assignments: vec![pd_assignment(1, ReplicaRole::Decode)],
-        };
-
-        // Suppose replica 0 (Prefill) was lost while replica 1 (Decode) survived.
-        // Slot allocation must pick 0 first (not max_existing_id + 1 = 2).
-        let surviving = vec![pd_assignment(1, ReplicaRole::Decode)];
-        let mut used_ids: std::collections::HashSet<u32> =
-            surviving.iter().map(|a| a.replica_id).collect();
-        let mut cursor = 0_u32;
-        let repl_id = next_unused_replica_id(&mut used_ids, &mut cursor);
-        assert_eq!(repl_id, 0);
-
-        let (role0, kv0) = replacement_role_and_kv(&empty_plan, Some(&dep), repl_id, &surviving);
-        assert_eq!(role0, ReplicaRole::Prefill);
-        assert_eq!(kv0, Some(kv.clone()));
-
-        // Even if replica_id exceeds replica_specs.len(), pd_split replacement
-        // recovers the missing role instead of falling back to Mixed.
-        let (role_oob, kv_oob) = replacement_role_and_kv(&empty_plan, Some(&dep), 5, &surviving);
-        assert_eq!(role_oob, ReplicaRole::Prefill);
-        assert_eq!(kv_oob, Some(kv));
-    }
-
-    #[test]
-    fn pd_split_stale_template_rejects_dead_or_non_cuda_node() {
-        use crate::planner::node_eligible_for_placement;
-        use common::{GpuStatus, NodeStatus};
-
-        let now = 1_000_000_u64;
-        let base_node = NodeStatus {
-            node_id: "n0".into(),
-            last_heartbeat_ms: now,
-            gpus: vec![GpuStatus {
-                index: 0,
-                name: Some("RTX 5090".into()),
-                memory_total_mb: 24_000,
-                memory_used_mb: 1_000,
-                temperature_c: None,
-                utilization_gpu: None,
-                driver_version: None,
-                cuda_version: None,
-            }],
-            platform: Some("cuda_x86".into()),
-            api_addr: None,
-            ..Default::default()
-        };
-
-        assert!(node_eligible_for_placement(&base_node, now, true));
-
-        let mut stale_node = base_node.clone();
-        stale_node.last_heartbeat_ms = now.saturating_sub(120_000);
-        assert!(!node_eligible_for_placement(&stale_node, now, false));
-        assert!(!node_eligible_for_placement(&stale_node, now, true));
-
-        let mut ascend_node = base_node;
-        ascend_node.platform = Some("ascend_910b".into());
-        assert!(node_eligible_for_placement(&ascend_node, now, false));
-        assert!(!node_eligible_for_placement(&ascend_node, now, true));
     }
 }

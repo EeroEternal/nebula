@@ -23,12 +23,7 @@ pub mod slo;
 pub mod tenant;
 
 pub use admission::{rate_limit_key, TenantAdmission};
-pub use benchmark::{
-    build_profile_from_runs, builtin_workloads, canary_should_rollback, recommend_from_profiles,
-    BenchmarkEvidence, BenchmarkRun, BenchmarkRunStatus, BenchmarkWorkload, CanaryRelease,
-    CanaryState, PerformanceProfile, ProfileKey, RecommendCandidate, RecommendConfidence,
-    RecommendRequest, RecommendResponse, WorkloadClass,
-};
+pub use benchmark::{CanaryRelease, CanaryState};
 pub use capability::{
     is_allowed_engine_env_entry, parse_version_tuple, resolve_engine_type, score_api_for_engine,
     static_capability, static_capability_xengine, static_version_support, tool_calling_for_engine,
@@ -65,13 +60,9 @@ pub use model_cache::{
     ModelCacheEntry, NodeDiskStatus,
 };
 pub use model_deployment::{
-    controller_addr, effective_replica_config, effective_replica_image,
-    hardware_family_of_platform, kv_instance_id, kv_sharing_env, max_matched_tokens,
-    max_matched_tokens_for_model, merge_model_config, nebula_kv_instance_env,
-    validate_kv_sharing_spec, validate_pd_split_with_context, validate_replica_specs,
-    wait_for_kv_manager, xengine_shared_l2_env, DeploymentTopology, DesiredState, KvSharingSpec,
-    ModelDeployment, ReplicaPlacementSpec, ReplicaRole, SharedL2PoolSpec, DEFAULT_KV_TIER,
-    DEFAULT_PIN_TIMEOUT_SEC, KV_CHUNK_TOKENS, PIN_TIMEOUT_SEC_RANGE,
+    effective_replica_config, effective_replica_image, hardware_family_of_platform,
+    merge_model_config, validate_replica_specs, DesiredState, ModelDeployment,
+    ReplicaPlacementSpec, ReplicaRole,
 };
 
 pub use model_request::*;

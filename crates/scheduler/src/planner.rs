@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use common::{
     build_engine_extra_args_lenient, image_platforms_match, resolve_node_platform, EngineImage,
-    HardwarePool, KvSharingSpec, ModelConfig, ModelDeployment, ModelRequest, ModelSpec, NodeStatus,
+    HardwarePool, ModelConfig, ModelDeployment, ModelRequest, ModelSpec, NodeStatus,
     PlacementAssignment, PlacementPlan, ReplicaRole,
 };
 use meta::{MetaStore, MetaStoreHandle};
@@ -272,7 +272,6 @@ fn make_assignment(
     engine_type: Option<String>,
     docker_image: Option<String>,
     role: ReplicaRole,
-    kv_sharing: Option<KvSharingSpec>,
 ) -> PlacementAssignment {
     let gpu_index = if gpu_indices.len() == 1 {
         Some(gpu_indices[0])
@@ -297,7 +296,6 @@ fn make_assignment(
         docker_image,
         pool_id: None,
         role,
-        kv_sharing,
     }
 }
 
@@ -343,7 +341,6 @@ pub async fn build_plan_multi(
             req.request.engine_type.clone(),
             req.request.docker_image.clone(),
             ReplicaRole::Mixed,
-            None,
         ));
     }
 
@@ -397,7 +394,6 @@ pub async fn build_plan_from_deployment(
             replica_id as usize,
         );
         let concrete_image = resolve_concrete_image(store, image_ref).await?;
-        let is_pd_split = deployment.topology == Some(common::DeploymentTopology::PdSplit);
 
         let (node_id, gpu_indices) = select_node_and_gpus_for_deployment(
             store,
@@ -407,7 +403,7 @@ pub async fn build_plan_from_deployment(
             &used_gpus,
             image_ref,
             deployment.allowed_pools.as_deref(),
-            is_pd_split,
+            false,
         )
         .await?;
 
@@ -422,12 +418,9 @@ pub async fn build_plan_from_deployment(
             }
         }
 
-        // Project pd_split role and kv_sharing from the deployment into
-        // the assignment (pool.md §pd_split lifecycle).
         let role = replica_spec
             .and_then(|s| s.role)
             .unwrap_or(ReplicaRole::Mixed);
-        let kv_sharing = deployment.kv_sharing.clone();
 
         assignments.push(make_assignment(
             replica_id,
@@ -440,7 +433,6 @@ pub async fn build_plan_from_deployment(
             spec.engine_type.clone(),
             concrete_image,
             role,
-            kv_sharing,
         ));
     }
 
