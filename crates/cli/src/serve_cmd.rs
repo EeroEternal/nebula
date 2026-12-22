@@ -340,6 +340,7 @@ pub async fn run_up_command(
     let listener = tokio::net::TcpListener::bind(meta_addr).await?;
     if let Some(engine) = &attached {
         engine.register_model(store.as_ref()).await?;
+        let _ = engine.refresh(store.as_ref()).await?;
     }
     let attached_store = store.clone();
     let meta_task = tokio::spawn(async move {
