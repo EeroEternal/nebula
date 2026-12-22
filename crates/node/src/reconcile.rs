@@ -420,30 +420,8 @@ async fn launch_replica_engine(
     let spec_key = format!("/models/{}/spec", model_uid);
     if let Ok(Some((spec_bytes, _))) = store.get(&spec_key).await {
         if let Ok(spec) = serde_json::from_slice::<ModelSpec>(&spec_bytes) {
-            tracing::info!(%model_uid, replica_id, source=?spec.model_source, "ensuring model files are available");
-            match crate::model_cache_manager::download_model_if_needed(
-                store,
-                &args.node_id,
-                model_uid,
-                &spec.model_name,
-                &spec.model_source,
-                spec.model_path.as_deref(),
-                &args.vllm_model_dir,
-                replica_id,
-                args.vllm_hf_endpoint.as_deref(),
-                args.vllm_use_modelscope,
-            )
-            .await
-            {
-                Ok(path) => engine_model_path = path,
-                Err(e) => {
-                    let reason = format!("model download failed: {}", e);
-                    tracing::error!(%model_uid, replica_id, error=%e, "model download failed");
-                    if let Some(request_id) = plan.request_id.as_deref() {
-                        mark_request_failed(store, request_id, reason).await;
-                    }
-                    return Ok(None);
-                }
+            if let Some(path) = spec.model_path.filter(|p| !p.trim().is_empty()) {
+                engine_model_path = path;
             }
         }
     }
@@ -907,7 +885,7 @@ mod tests {
             &prefill,
             "node_a",
             "http://127.0.0.1:8000".into(),
-            "vllm",
+            "xengine",
             100,
         );
         let ep1 = build_ready_endpoint_info(
@@ -915,7 +893,7 @@ mod tests {
             &decode,
             "node_a",
             "http://127.0.0.1:8001".into(),
-            "vllm",
+            "xengine",
             100,
         );
 

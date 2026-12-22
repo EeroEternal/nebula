@@ -25,7 +25,6 @@ pub struct PreparedUpstream {
     pub headers: reqwest::header::HeaderMap,
     /// Execution context built from auth + headers; used by embedded routing.
     pub ctx: common::ExecutionContext,
-    agent_branch: Option<(String, bool)>,
     pub root_session_id: Option<String>,
     /// Held for the request lifetime when multi-tenant admission is active.
     pub _conc_guard: Option<common::admission::ConcurrencyGuard>,
@@ -196,11 +195,8 @@ pub async fn prepare_upstream(
     let req_headers = to_reqwest_headers(&outbound);
 
     let root_session_id = ctx.session_id.clone();
-    let agent_branch = scope_agent_branch(st.router.as_ref(), model.as_deref(), headers, &mut ctx)
-        .map_err(IntoResponse::into_response)?;
     Ok(PreparedUpstream {
         root_session_id,
-        agent_branch,
         model,
         request_id: ctx.request_id.clone(),
         headers: req_headers,
@@ -208,52 +204,6 @@ pub async fn prepare_upstream(
         _conc_guard,
         routed_endpoint: std::sync::Arc::new(std::sync::Mutex::new(None)),
     })
-}
-
-fn scope_agent_branch(
-    router: Option<&std::sync::Arc<router::Router>>,
-    model: Option<&str>,
-    headers: &HeaderMap,
-    ctx: &mut common::ExecutionContext,
-) -> Result<Option<(String, bool)>, (StatusCode, &'static str)> {
-    let mut agent_branch = None;
-    if let (Some(router), Some(model), Some(sid)) = (router, model, ctx.session_id.as_deref()) {
-        if headers.contains_key(common::HEADER_AGENT_SESSION_ID)
-            || headers.contains_key(common::HEADER_AGENT_BRANCH_ID)
-            || headers.contains_key(common::HEADER_AGENT_BRANCH_FINISH)
-        {
-            let branch = headers
-                .get(common::HEADER_AGENT_BRANCH_ID)
-                .map(|v| v.to_str().unwrap_or_default().trim())
-                .unwrap_or("main");
-            if branch.is_empty() || branch.len() > 256 || branch.chars().any(char::is_control) {
-                return Err((StatusCode::BAD_REQUEST, "invalid agent branch"));
-            }
-            // A control byte cannot occur in an inbound session header. Scope only
-            // the embedded router key, after constructing the wire headers.
-            let scoped = format!("\0{}:{model}{}:{sid}{branch}", model.len(), sid.len());
-            let finished = headers
-                .get(common::HEADER_AGENT_BRANCH_FINISH)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| {
-                    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-                });
-            use sha2::{Digest, Sha256};
-            let tenant = ctx.tenant_id.as_deref().unwrap_or_default();
-            let id = format!(
-                "{:x}",
-                Sha256::digest(format!("{}:{tenant}{scoped}", tenant.len()))
-            );
-            agent_branch = Some((id, finished));
-            if finished {
-                router.finish_agent_session(ctx.tenant_id.as_deref(), &scoped);
-                ctx.session_id = None;
-            } else {
-                ctx.session_id = Some(scoped);
-            }
-        }
-    }
-    Ok(agent_branch)
 }
 
 pub async fn prepare_upstream_from_json(
@@ -443,30 +393,17 @@ pub async fn forward_upstream_response(
             common::ChunkDeadline::new(common::first_byte_timeout(), stream_idle);
         let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
         let metrics = st.metrics.clone();
-        let router_for_stream = st.router.clone();
-        let tool_pause_for_stream = st.tool_pause.clone();
-        let tenant_for_stream = tenant_id.map(|s| s.to_string());
-        let session_for_stream = session_id.map(|s| s.to_string());
         let routed_for_stream = routed_endpoint.clone();
         let stage_timing = st.stage_timing;
         let t_upstream = std::time::Instant::now();
         let request_id_owned = request_id.map(|s| s.to_string());
-        let shadow_shapes = st.shadow_shapes.clone();
-        let stream_concurrency = st
-            .metrics
-            .requests_inflight
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1);
         tokio::spawn(async move {
             // Engine queue permit is held for the whole streamed response.
             let _permit = permit;
             let _conc_guard = conc_guard;
             let mut first = !first_already_seen;
             let mut aborted = false;
-            let mut tool_pause_marked = false;
-            let mut tool_scanner = router::ToolCallScanner::default();
             let mut decode_tracker = router::SseDecodeTracker::default();
-            let mut last_usage: Option<(u64, u64, u64)> = None;
             loop {
                 tokio::select! {
                     biased;
@@ -499,38 +436,6 @@ pub async fn forward_upstream_response(
                                     }
                                 }
                                 decode_tracker.feed(&b);
-                                if shadow_shapes.is_enabled() {
-                                    if let Ok(text) = std::str::from_utf8(&b) {
-                                        if text.contains("\"usage\"") {
-                                            for line in text.lines() {
-                                                let trimmed = line.trim();
-                                                if let Some(data) = trimmed.strip_prefix("data:") {
-                                                    let data = data.trim();
-                                                    if data != "[DONE]" {
-                                                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                                                            if let Some(u) = common::extract_usage_tokens_from_json(&val) {
-                                                                last_usage = Some(u);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if !tool_pause_marked
-                                    && session_for_stream.is_some()
-                                    && tool_scanner.feed(&b)
-                                {
-                                    crate::tool_pause::record_tool_pause(
-                                        router_for_stream.as_ref(),
-                                        &tool_pause_for_stream,
-                                        tenant_for_stream.as_deref(),
-                                        session_for_stream.as_deref(),
-                                        routed_for_stream.as_ref(),
-                                    );
-                                    tool_pause_marked = true;
-                                }
                                 if tx.send(Ok(b)).await.is_err() {
                                     aborted = true;
                                     metrics
@@ -581,13 +486,6 @@ pub async fn forward_upstream_response(
                 }
             }
             if !aborted {
-                if let Some((p, c, o)) = last_usage {
-                    if let Some(sample) =
-                        common::ShadowShapeSample::from_usage(p, c, o, stream_concurrency)
-                    {
-                        shadow_shapes.record(sample);
-                    }
-                }
                 if let Some((ref m, _)) = routed_for_stream {
                     if let Some(req_t0) = req_start {
                         metrics.observe_e2e_latency(m, req_t0.elapsed().as_secs_f64());
@@ -629,29 +527,7 @@ pub async fn forward_upstream_response(
                 .observe_e2e_latency(m, req_t0.elapsed().as_secs_f64());
         }
     }
-    if session_id.is_some() && router::response_has_tool_calls(&bytes) {
-        crate::tool_pause::record_tool_pause(
-            st.router.as_ref(),
-            &st.tool_pause,
-            tenant_id,
-            session_id,
-            routed_endpoint.as_ref(),
-        );
-    }
-    if status.is_success() && st.shadow_shapes.is_enabled() {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some((p, c, o)) = common::extract_usage_tokens_from_json(&val) {
-                let conc = st
-                    .metrics
-                    .requests_inflight
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .max(1);
-                if let Some(sample) = common::ShadowShapeSample::from_usage(p, c, o, conc) {
-                    st.shadow_shapes.record(sample);
-                }
-            }
-        }
-    }
+    let _ = (tenant_id, session_id);
     if let Some(normalized) = maybe_normalize_router_error(status, &bytes) {
         return normalized;
     }
@@ -723,23 +599,11 @@ pub async fn forward_embedded(
         .unwrap_or_else(|| Bytes::copy_from_slice(body_bytes));
     let plan_version = router.plan_version_for(&model_uid).filter(|&v| v > 0);
 
-    // P1c: prompt prefix hashes for the prefix_affinity strategy (embedded
-    // router mode shares the same implementation as the standalone router).
-    let (prefix_hashes, pd_warm) = router
-        .body_route_hints(
-            &model_uid,
-            body_bytes,
-            prepared.ctx.tenant_id.as_deref(),
-            prepared.ctx.session_id.as_deref(),
-        )
-        .await;
-    let prefix_hashes = prefix_hashes.as_deref();
+    let prefix_seed = router.extract_prefix_seed(body_bytes, prepared.ctx.tenant_id.as_deref());
 
     let max_attempts = st.retry_max.saturating_add(1).max(1);
     let mut attempt: u32 = 0;
     let mut excluded: Option<(String, u32)> = None;
-    // Pre-first-byte commitment (issue #42): never let the client see a status before
-    // the first chunk, so a replica that accepts and then stalls is retryable.
     let first_byte_budget = common::first_byte_timeout();
     let commit_deadline = std::time::Instant::now() + common::first_byte_total_budget();
     let mut retried_before_first_byte = 0u32;
@@ -751,24 +615,15 @@ pub async fn forward_embedded(
                 &model_uid,
                 pv,
                 (m.as_str(), *r),
-                prefix_hashes,
-                pd_warm,
+                prefix_seed,
             ),
-            (Some(pv), None) => router.route_with_plan_version(
-                &prepared.ctx,
-                &model_uid,
-                pv,
-                prefix_hashes,
-                pd_warm,
-            ),
-            (None, Some((m, r))) => router.route_excluding(
-                &prepared.ctx,
-                &model_uid,
-                (m.as_str(), *r),
-                prefix_hashes,
-                pd_warm,
-            ),
-            (None, None) => router.route(&prepared.ctx, &model_uid, prefix_hashes, pd_warm),
+            (Some(pv), None) => {
+                router.route_with_plan_version(&prepared.ctx, &model_uid, pv, prefix_seed)
+            }
+            (None, Some((m, r))) => {
+                router.route_excluding(&prepared.ctx, &model_uid, (m.as_str(), *r), prefix_seed)
+            }
+            (None, None) => router.route(&prepared.ctx, &model_uid, prefix_seed),
         };
         let ep = match routed {
             Ok(ep) => ep,
@@ -909,49 +764,6 @@ pub async fn forward_embedded(
                 }
 
                 router.record_endpoint_success(&ep.model_uid, ep.replica_id);
-                if resp.status().is_success()
-                    && ep.node_id == common::endpoint::ATTACHED_XENGINE_NODE
-                    && router.agent_retention_sync_enabled()
-                {
-                    if let Some((id, finished)) = &prepared.agent_branch {
-                        if *finished {
-                            router.observe_agent_branch_turn(None, id, None, true, base, &[], None);
-                        } else if router
-                            .prefix_index()
-                            .observed_block_size(&model_uid)
-                            .is_some()
-                        {
-                            // KV events can establish the engine block size during the first prefill.
-                            let (hashes, _) = router
-                                .body_route_hints_with_agent(
-                                    &model_uid,
-                                    body_bytes,
-                                    prepared.ctx.tenant_id.as_deref(),
-                                    prepared.ctx.session_id.as_deref(),
-                                    true,
-                                )
-                                .await;
-                            if let Some(hashes) = hashes {
-                                let matched = router.prefix_index().lookup_matches_in(
-                                    &model_uid,
-                                    &hashes,
-                                    Some(&[ep.replica_id]),
-                                );
-                                if let Some(&depth) = matched.get(&ep.replica_id) {
-                                    router.observe_agent_branch_turn(
-                                        None,
-                                        id,
-                                        None,
-                                        false,
-                                        base,
-                                        &hashes[..depth],
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
                 if attempt > 0 && prefetched.is_none() {
                     st.metrics
                         .retry_success_total
@@ -1095,57 +907,5 @@ mod tests {
             Some("5")
         );
         assert!(outbound.get(common::HEADER_INTERNAL_AUTH).is_none());
-    }
-}
-
-#[cfg(test)]
-mod agent_session_tests {
-    use super::*;
-    #[test]
-    fn previous_response_uses_raw_root_for_branch_switch_and_finish() {
-        let store = crate::responses::ResponseStateStore::default();
-        let router = router::Router::new();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            common::HEADER_AGENT_BRANCH_ID,
-            HeaderValue::from_static("a"),
-        );
-        let mut ctx = build_execution_context(&headers, Some("tenant"), None);
-        ctx.session_id = Some("root".into());
-        let root = ctx.session_id.clone();
-        assert!(scope_agent_branch(Some(&router), Some("model"), &headers, &mut ctx).is_ok());
-        let first = ctx.session_id.clone().expect("scoped id");
-        store.save_response(
-            Some("tenant"),
-            "prev",
-            root.as_deref(),
-            vec![serde_json::json!({"role":"user","content":"test"})],
-        );
-        router.mark_tool_pause_for_tenant(Some("tenant"), &first, "model", 0);
-        for (branch, finish) in [("b", false), ("a", true)] {
-            let (_, sid) = store
-                .rehydrate_chat_messages(Some("tenant"), "prev", &[])
-                .expect("previous response");
-            ctx.session_id = Some(sid);
-            headers.insert(
-                common::HEADER_AGENT_BRANCH_ID,
-                HeaderValue::from_static(branch),
-            );
-            if finish {
-                headers.insert(
-                    common::HEADER_AGENT_BRANCH_FINISH,
-                    HeaderValue::from_static("true"),
-                );
-            }
-            assert!(scope_agent_branch(Some(&router), Some("model"), &headers, &mut ctx).is_ok());
-            assert_ne!(ctx.session_id.as_ref(), Some(&first));
-            assert_eq!(ctx.session_id.is_none(), finish);
-            if finish {
-                assert!(!router.is_tool_continuation_for_tenant(Some("tenant"), Some(&first)));
-            } else {
-                assert!(!router
-                    .is_tool_continuation_for_tenant(Some("tenant"), ctx.session_id.as_deref()));
-            }
-        }
     }
 }

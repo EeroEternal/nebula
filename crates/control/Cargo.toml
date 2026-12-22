@@ -20,7 +20,6 @@ sha2 = "0.10"
 hex = "0.4"
 
 common = { path = "../common" }
-kv = { path = "../kv" }
 meta = { path = "../meta" }
 
 [dev-dependencies]

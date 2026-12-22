@@ -1,8 +1,5 @@
 pub mod container;
 pub mod discover;
-pub mod sglang;
-pub mod tokenspeed;
-pub mod vllm;
 pub mod xengine;
 
 use std::collections::BTreeMap;
@@ -10,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{static_capability, validate_engine_type, EndpointStats, EngineCapability};
+use common::{static_capability, EndpointStats, EngineCapability};
 use tokio::fs;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
@@ -78,7 +75,7 @@ pub type ScrapeResult = Result<EndpointStats, ScrapeError>;
 
 #[async_trait]
 pub trait Engine: Send + Sync {
-    /// Engine type identifier, e.g. "vllm", "sglang".
+    /// Engine type identifier (`xengine`).
     fn engine_type(&self) -> &str;
 
     /// Declared capabilities (static table by default; runtime discovery later).
@@ -321,54 +318,26 @@ pub(crate) async fn stop_docker_container_by_name(name: &str) {
         .await;
 }
 
-/// Create the appropriate Engine implementation based on engine_type string.
-///
-/// `None` / empty defaults to `vllm` (compatible). Unknown types return `Err`
-/// and must not silently fall back to vLLM.
+/// Create the XEngine implementation (`None` / empty / `"xengine"`).
+/// Unknown engine types return `Err`.
 /// If `docker_image_override` is Some, it takes precedence over the node-level CLI arg.
 pub fn create_engine(
     args: &Args,
     engine_type: Option<&str>,
     docker_image_override: Option<&str>,
 ) -> anyhow::Result<Box<dyn Engine>> {
-    let resolved = validate_engine_type(engine_type).map_err(anyhow::Error::msg)?;
-    match resolved.as_str() {
-        "vllm" => {
-            let mut engine = vllm::VllmEngine::new(args);
-            if let Some(img) = docker_image_override {
-                engine.config.docker_image = Some(img.to_string());
-            }
-            Ok(Box::new(engine))
+    let resolved = match engine_type.map(str::trim) {
+        None | Some("") | Some("xengine") => "xengine",
+        Some(other) => {
+            anyhow::bail!("unknown engine_type '{other}'; supported: xengine")
         }
-        "sglang" => {
-            let mut engine = sglang::SglangEngine::new(args);
-            if let Some(img) = docker_image_override {
-                engine.config.docker_image = Some(img.to_string());
-            }
-            Ok(Box::new(engine))
-        }
-        "tokenspeed" => {
-            let mut engine = tokenspeed::TokenspeedEngine::new(args);
-            if let Some(img) = docker_image_override {
-                engine.config.docker_image = Some(img.to_string());
-            }
-            Ok(Box::new(engine))
-        }
-        "xengine" => {
-            let mut engine = xengine::XEngine::new(args);
-            if let Some(img) = docker_image_override {
-                engine.config.docker_image = Some(img.to_string());
-            }
-            Ok(Box::new(engine))
-        }
-        other => {
-            // validate_engine_type should have rejected this; keep a hard error.
-            anyhow::bail!(
-                "unknown engine_type '{other}'; supported: {}",
-                common::KNOWN_ENGINE_TYPES.join(", ")
-            )
-        }
+    };
+    debug_assert_eq!(resolved, "xengine");
+    let mut engine = xengine::XEngine::new(args);
+    if let Some(img) = docker_image_override {
+        engine.config.docker_image = Some(img.to_string());
     }
+    Ok(Box::new(engine))
 }
 
 #[cfg(test)]
@@ -382,35 +351,24 @@ mod create_engine_tests {
 
     #[test]
     fn unknown_engine_type_errors() {
-        match create_engine(&test_args(), Some("tensorrt"), None) {
-            Ok(_) => panic!("expected unknown engine_type error"),
-            Err(err) => {
-                let msg = format!("{err:#}");
-                assert!(msg.contains("unknown engine_type"), "{msg}");
-                assert!(!msg.to_lowercase().contains("falling back"));
+        for bad in ["tensorrt", "vllm", "sglang", "tokenspeed"] {
+            match create_engine(&test_args(), Some(bad), None) {
+                Ok(_) => panic!("expected unknown engine_type error for {bad}"),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    assert!(msg.contains("unknown engine_type"), "{msg}");
+                }
             }
         }
     }
 
     #[test]
-    fn default_and_known_engines_ok() {
+    fn default_and_xengine_ok() {
         assert_eq!(
             create_engine(&test_args(), None, None)
                 .unwrap()
                 .engine_type(),
-            "vllm"
-        );
-        assert_eq!(
-            create_engine(&test_args(), Some("sglang"), None)
-                .unwrap()
-                .engine_type(),
-            "sglang"
-        );
-        assert_eq!(
-            create_engine(&test_args(), Some("tokenspeed"), None)
-                .unwrap()
-                .engine_type(),
-            "tokenspeed"
+            "xengine"
         );
         assert_eq!(
             create_engine(&test_args(), Some("xengine"), None)

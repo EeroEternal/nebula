@@ -57,12 +57,6 @@ fn derive_model_uid(model: &str) -> CliResult<String> {
         uid
     };
 
-    if common::autotune::is_experiment_uid(model) || common::autotune::is_experiment_uid(&model_uid)
-    {
-        return Err(CliError::general(
-            "expected a non-trial model UID (cannot use autotune experiment prefix)",
-        ));
-    }
     Ok(model_uid)
 }
 
@@ -308,8 +302,6 @@ mod tests {
         assert!(Attachment::new(&base, "".into()).is_err());
         assert!(Attachment::new(&base, "-bad".into()).is_err());
         assert!(Attachment::new(&base, "bad space".into()).is_err());
-        assert!(Attachment::new(&base, "at-0123456789abcdef0123456789abcdef".into()).is_err());
-        assert!(Attachment::new(&base, "AT-0123456789abcdef0123456789abcdef".into()).is_err());
 
         let engine = Attachment::new(&base, "Qwen3.8-Flash-Next-w8a8-mtp".into())?;
         assert_eq!(engine.model_uid, "qwen3-8-flash-next-w8a8-mtp");

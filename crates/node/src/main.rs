@@ -3,8 +3,6 @@ mod docker_api;
 mod engine;
 mod gpu;
 mod heartbeat;
-mod image_manager;
-mod model_cache_manager;
 mod reconcile;
 mod util;
 
@@ -189,23 +187,6 @@ async fn main() -> anyhow::Result<()> {
         starting.clone(),
         endpoint_state.clone(),
         last_epochs.clone(),
-    ));
-
-    // Start image manager: watches /images/ registry, pre-pulls and GC
-    tokio::spawn(image_manager::image_manager_loop(
-        store.clone(),
-        args.node_id.clone(),
-        args.heartbeat_ttl_ms,
-        lease_id,
-    ));
-
-    // Start model cache scanner: periodically scans model_dir and reports to MetaStore
-    tokio::spawn(model_cache_manager::model_cache_scan_loop(
-        store.clone(),
-        args.node_id.clone(),
-        args.vllm_model_dir.clone(),
-        args.heartbeat_ttl_ms,
-        lease_id,
     ));
 
     // Start Node HTTP API server

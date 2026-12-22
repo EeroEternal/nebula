@@ -137,16 +137,7 @@ pub async fn run(args: Args) -> Result<()> {
         .await;
     });
 
-    let store_for_pd = store.clone();
-    let metrics_for_pd = Arc::clone(&shared_metrics);
-    let leader_for_pd = leader.clone();
-    tokio::spawn(async move {
-        crate::pd_rebalance_loop::pd_rebalance_loop(store_for_pd, metrics_for_pd, leader_for_pd)
-            .await;
-    });
-
-    // Declarative single path: only watch /deployments/ (B5).
-    // Legacy /model_requests/ watch removed; migrate with `nebula admin migrate`.
+    // Declarative single path: only watch /deployments/.
     info!("scheduler control plane: deployments-only watch");
     deployment_watch_loop(store, args.default_port, leader).await;
     Ok(())

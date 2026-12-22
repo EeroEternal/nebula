@@ -666,7 +666,7 @@ mod tests {
             "samples_sha256": "sample-hash", "cache_counter_delta": null,
             "abba_position": 1, "variant": "B", "round": 2
         });
-        let mut capability = crate::capability::static_capability_vllm();
+        let mut capability = crate::capability::static_capability_xengine();
         capability.engine_version =
             serde_json::from_value(value["profile_key"]["engine_version"].clone()).unwrap();
         capability.quantization = Some(crate::capability::QuantFormat::W4A4);

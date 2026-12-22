@@ -339,7 +339,7 @@ pub async fn start_model(
     let mut deployment = deployment;
     deployment.compat_rule_ids = validate_compat_for_replica_specs(
         store,
-        spec.engine_type.as_deref().unwrap_or("vllm"),
+        spec.engine_type.as_deref().unwrap_or("xengine"),
         deployment.image_id.as_deref(),
         spec.docker_image.as_deref(),
         deployment.image_override_reason.as_deref(),
@@ -454,8 +454,8 @@ mod pd_split_tests {
             "model_name": "Qwen2.5-7B-Instruct",
             "model_source": "local",
             "model_path": "/models/q",
-            "engine_type": "vllm",
-            "docker_image": "nebula/vllm:0.23.0",
+            "engine_type": "xengine",
+            "docker_image": "nebula/xengine:1.7.4",
             "config": { "served_model_name": "m1" }
         }))
         .unwrap()

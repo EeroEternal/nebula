@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -6,16 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Subcommand;
-use meta::{
-    CacheConfig, CachedMetaStore, LocalMetaConfig, LocalMetaStore, MetaStore, MetaStoreHandle,
-    PrefixRouterMetaStore, RaftMetaConfig, RaftMetaStore,
-};
+use meta::{LocalMetaConfig, LocalMetaStore, MetaStore};
 
 use crate::error::{CliError, CliResult};
 
 #[derive(Debug, Subcommand)]
 pub enum ServeCommand {
-    /// Run the pluggable MetaStore server (single-node WAL, 3-node Raft HA, or Watch Fan-out Proxy)
+    /// Run the lightweight MetaStore server (in-memory or WAL persistence)
     Meta {
         /// Listen address for the HTTP/SSE MetaStore API
         #[arg(long, env = "NEBULA_METAD_LISTEN", default_value = "0.0.0.0:2380")]
@@ -30,28 +26,6 @@ pub enum ServeCommand {
             default_value = "/stats/,/download_progress/"
         )]
         ephemeral_prefixes: String,
-        /// Run as a stateless Watch Fan-out Proxy in front of an upstream MetaStore URI
-        #[arg(long, env = "NEBULA_METAD_PROXY_UPSTREAM")]
-        proxy_upstream: Option<String>,
-        /// Comma-separated prefixes mirrored locally when `--proxy-upstream` is set
-        #[arg(
-            long,
-            env = "NEBULA_METAD_CACHE_PREFIXES",
-            default_value = "/endpoints/,/placements/,/models/,/deployments/,/tenants/"
-        )]
-        cache_prefixes: String,
-        /// Optional separate shard endpoints (`prefix=uri`, repeatable)
-        #[arg(long = "route")]
-        routes: Vec<String>,
-        /// Raft node ID (enables multi-node Raft consensus mode when paired with `--peers`)
-        #[arg(long, env = "NEBULA_METAD_NODE_ID")]
-        node_id: Option<u64>,
-        /// Comma-separated Raft peers (`id=http://host:port,...`)
-        #[arg(long, env = "NEBULA_METAD_PEERS")]
-        peers: Option<String>,
-        /// Explicitly bootstrap the Raft cluster membership from this node
-        #[arg(long, default_value_t = false)]
-        bootstrap: bool,
     },
     /// Run the placement reconciler (`scheduler` role, embedded in-process)
     Scheduler {
@@ -71,37 +45,11 @@ pub enum ServeCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
     },
-    /// Run the GPU host worker agent (`node` role)
+    /// Run the XEngine host worker agent (`node` role)
     Node {
         /// Arguments forwarded directly to the `node` binary
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         extra_args: Vec<String>,
-    },
-    /// Run the built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio
-    Mcp,
-    /// Run the native Rust Nebula KV Cache Manager (L1 DRAM + L2 NVMe storage, prefix dedup, lookup/pin/unpin/clear)
-    Kv {
-        /// Listen address for the HTTP/binary KV Cache API
-        #[arg(long, env = "NEBULA_KV_LISTEN", default_value = "0.0.0.0:9000")]
-        listen: SocketAddr,
-        /// L1 Host DRAM capacity in MiB (0 disables L1)
-        #[arg(long, env = "NEBULA_KV_L1_MAX_MB", default_value_t = 5120)]
-        l1_max_mb: u64,
-        /// Optional L2 local NVMe/disk directory
-        #[arg(long, env = "NEBULA_KV_L2_DISK_DIR")]
-        l2_disk_dir: Option<PathBuf>,
-        /// L2 disk capacity in MiB (used when --l2-disk-dir is set)
-        #[arg(long, env = "NEBULA_KV_L2_MAX_MB", default_value_t = 0)]
-        l2_max_mb: u64,
-        /// Default pin lease TTL in seconds
-        #[arg(long, env = "NEBULA_KV_PIN_TIMEOUT_SEC", default_value_t = 300)]
-        pin_timeout_sec: u64,
-        /// Optional per-tenant KV byte quota in MiB
-        #[arg(long, env = "NEBULA_KV_TENANT_MAX_MB")]
-        tenant_max_mb: Option<u64>,
-        /// Optional ZMQ SUB endpoint for engine KV events (vLLM / SGLang / xengine)
-        #[arg(long, env = "NEBULA_KV_EVENTS_BIND")]
-        zmq_bind: Option<String>,
     },
 }
 
@@ -153,47 +101,10 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
             .await
             .map_err(|e| CliError::general(format!("gateway exited with error: {e}"))),
         ServeCommand::Node { extra_args } => run_role_binary("node", extra_args).await,
-        ServeCommand::Mcp => Err(CliError::general(
-            "MCP server must be dispatched via main CLI context",
-        )),
-        ServeCommand::Kv {
-            listen,
-            l1_max_mb,
-            l2_disk_dir,
-            l2_max_mb,
-            pin_timeout_sec,
-            tenant_max_mb,
-            zmq_bind,
-        } => {
-            tracing_subscriber::fmt()
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .try_init()
-                .ok();
-            let config = kv::KvStoreConfig {
-                l1_max_bytes: l1_max_mb.saturating_mul(1024 * 1024),
-                l2_disk_dir,
-                l2_max_bytes: l2_max_mb.saturating_mul(1024 * 1024),
-                default_pin_timeout_sec: pin_timeout_sec,
-                per_tenant_max_bytes: tenant_max_mb.map(|m| m.saturating_mul(1024 * 1024)),
-                chunk_tokens: common::KV_CHUNK_TOKENS,
-            };
-            kv::serve(listen, config, zmq_bind)
-                .await
-                .map_err(|e| CliError::general(format!("kv manager exited with error: {e}")))
-        }
         ServeCommand::Meta {
             listen,
             data_dir,
             ephemeral_prefixes,
-            proxy_upstream,
-            cache_prefixes,
-            routes,
-            node_id,
-            peers,
-            bootstrap,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -202,61 +113,6 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
                 )
                 .try_init()
                 .ok();
-
-            if let (Some(node_id), Some(peers_raw)) = (node_id, peers.as_deref()) {
-                let mut peer_map = BTreeMap::new();
-                for item in peers_raw
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let (id_str, addr) = item.split_once('=').ok_or_else(|| {
-                        CliError::general(format!(
-                            "invalid --peers entry '{item}': expected 'id=http://host:port'"
-                        ))
-                    })?;
-                    let id: u64 = id_str
-                        .parse()
-                        .map_err(|e| CliError::general(format!("invalid peer id: {e}")))?;
-                    peer_map.insert(id, addr.trim().to_string());
-                }
-                if !peer_map.contains_key(&node_id) {
-                    return Err(CliError::general(format!(
-                        "--peers must contain self node_id={node_id}"
-                    )));
-                }
-                let min_id = *peer_map.keys().next().unwrap();
-                let should_bootstrap = bootstrap || node_id == min_id;
-
-                let eph: Vec<String> = ephemeral_prefixes
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let raft_store = RaftMetaStore::start(
-                    RaftMetaConfig::new(node_id, peer_map, data_dir).with_ephemeral_prefixes(eph),
-                )
-                .await?;
-                let raft_router = raft_store.raft_router();
-                let root = wrap_routes(Arc::new(raft_store.clone()), &routes).await?;
-                let app = meta::server::build_router(root).merge(raft_router);
-                let listener = tokio::net::TcpListener::bind(listen).await?;
-
-                if should_bootstrap {
-                    let bs = raft_store.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        if let Err(e) = bs.initialize_cluster().await {
-                            tracing::warn!(error = %e, "raft cluster bootstrap returned error");
-                        }
-                    });
-                }
-
-                tracing::info!(addr = %listen, node_id, "nebula serve meta (raft) listening");
-                axum::serve(listener, app).await?;
-                return Ok(());
-            }
 
             let eph: Vec<String> = ephemeral_prefixes
                 .split(',')
@@ -269,25 +125,7 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
                 ..LocalMetaConfig::default()
             };
 
-            let primary: Arc<dyn MetaStore> = if let Some(upstream_raw) = proxy_upstream {
-                let endpoints = common::parse_meta_endpoints(&upstream_raw);
-                let upstream = MetaStoreHandle::connect(&endpoints).await?;
-                let cached: Vec<String> = cache_prefixes
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                let cache = CachedMetaStore::start(
-                    upstream.as_arc(),
-                    CacheConfig {
-                        cached_prefixes: cached,
-                        ..CacheConfig::default()
-                    },
-                );
-                let _ = cache.wait_initial_sync(Duration::from_secs(5)).await;
-                Arc::new(cache)
-            } else if let Some(dir) = data_dir {
+            let store: Arc<dyn MetaStore> = if let Some(dir) = data_dir {
                 Arc::new(LocalMetaStore::open_wal(dir, cfg)?)
             } else {
                 Arc::new(LocalMetaStore::with_storage(
@@ -296,14 +134,13 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
                 )?)
             };
 
-            let root = wrap_routes(primary, &routes).await?;
-            meta::server::serve(listen, root).await?;
+            meta::server::serve(listen, store).await?;
             Ok(())
         }
     }
 }
 
-/// One-command zero-dependency local/single-host stack (`nebula up`):
+/// One-command local/single-host stack (`nebula up`):
 /// in-process WAL/memory MetaStore + `scheduler` + `gateway` (with embedded router).
 pub async fn run_up_command(
     data_dir: Option<PathBuf>,
@@ -365,7 +202,6 @@ pub async fn run_up_command(
     ];
     let mut gw_task = tokio::spawn(async move { gateway::run_from_args(gw_args).await });
 
-    // Wait for health checks
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
@@ -391,7 +227,7 @@ pub async fn run_up_command(
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
-    println!("\n=== Nebula Single-Binary Local Stack Ready (in-process MetaStore + Scheduler + Gateway + Router) ===");
+    println!("\n=== Nebula v3 XEngine Stack Ready (MetaStore + Scheduler + Gateway + Embedded Router) ===");
     println!(
         "  MetaStore:  {meta_uri} ({})",
         data_dir
@@ -438,23 +274,4 @@ pub async fn run_up_command(
     gw_task.abort();
     meta_task.abort();
     Ok(())
-}
-
-async fn wrap_routes(
-    primary: Arc<dyn MetaStore>,
-    routes: &[String],
-) -> CliResult<Arc<dyn MetaStore>> {
-    if routes.is_empty() {
-        return Ok(primary);
-    }
-    let mut router = PrefixRouterMetaStore::new(primary);
-    for spec in routes {
-        let (prefix, uri) = spec.split_once('=').ok_or_else(|| {
-            CliError::general(format!("invalid --route '{spec}': expected 'prefix=uri'"))
-        })?;
-        let endpoints = common::parse_meta_endpoints(uri);
-        let backend = MetaStoreHandle::connect(&endpoints).await?;
-        router = router.with_route(prefix.to_string(), backend.as_arc());
-    }
-    Ok(Arc::new(router))
 }

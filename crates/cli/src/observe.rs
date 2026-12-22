@@ -182,7 +182,6 @@ pub async fn run_observe_command(
     gateway_url: &str,
     router_url: &str,
     scheduler_url: &str,
-    observe_url: &str,
     client: &Client,
     output: OutputFormat,
 ) -> CliResult {
@@ -231,105 +230,7 @@ pub async fn run_observe_command(
         ObserveCommand::Watch { prefix, limit } => {
             run_watch(meta_endpoints, &prefix, limit, output).await
         }
-        ObserveCommand::Traces {
-            trace_id,
-            model,
-            limit,
-        } => {
-            run_traces_observe(
-                observe_url,
-                client,
-                trace_id.as_deref(),
-                model.as_deref(),
-                limit,
-                output,
-            )
-            .await
-        }
-        ObserveCommand::ShadowShapes { file } => run_shadow_shapes_observe(&file, output),
     }
-}
-
-fn run_shadow_shapes_observe(file: &std::path::Path, output: OutputFormat) -> CliResult {
-    let raw = std::fs::read_to_string(file)?;
-    let mut samples = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let sample: common::ShadowShapeSample = serde_json::from_str(trimmed).map_err(|e| {
-            crate::error::CliError::general(format!(
-                "invalid shadow shape JSON on line {}: {e}",
-                idx + 1
-            ))
-        })?;
-        samples.push(sample);
-    }
-    let summary = common::summarize_shadow_shapes(&samples);
-    if output == OutputFormat::Json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        println!(
-            "Shadow Shape Summary ({}): {} sample(s)",
-            file.display(),
-            summary.sample_count
-        );
-        println!(
-            "  Input tokens:  p50={}  p90={}  p95={}",
-            summary.input_len_p50, summary.input_len_p90, summary.input_len_p95
-        );
-        println!(
-            "  Output tokens: p50={}  p95={}",
-            summary.output_len_p50, summary.output_len_p95
-        );
-        println!(
-            "  Concurrency:   p50={}  p95={}",
-            summary.concurrency_p50, summary.concurrency_p95
-        );
-        println!(
-            "  Prefix hit p50: {:.1}%",
-            summary.cache_hit_ratio_p50 * 100.0
-        );
-    }
-    Ok(())
-}
-
-async fn run_traces_observe(
-    observe_url: &str,
-    client: &Client,
-    trace_id: Option<&str>,
-    model: Option<&str>,
-    limit: usize,
-    output: OutputFormat,
-) -> CliResult {
-    let base = observe_url.trim_end_matches('/');
-    let url = match trace_id {
-        Some(tid) => format!("{base}/api/public/traces/{tid}"),
-        None => format!("{base}/api/public/traces"),
-    };
-    let mut req = client.get(&url).timeout(Duration::from_secs(5));
-    if trace_id.is_none() {
-        let mut q: Vec<(&str, String)> = vec![("limit", limit.to_string())];
-        if let Some(m) = model {
-            q.push(("name", m.to_string()));
-        }
-        req = req.query(&q);
-    }
-    if let Ok(tok) = std::env::var("OBSERVE_TOKEN") {
-        if !tok.trim().is_empty() {
-            req = req.bearer_auth(tok);
-        }
-    }
-    let resp = crate::error::ensure_success(req.send().await?).await?;
-    let val: serde_json::Value = resp.json().await?;
-    if output == OutputFormat::Json {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    } else {
-        println!("\n=== Nebula Traces ({base}) ===\n");
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

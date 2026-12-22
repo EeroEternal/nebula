@@ -1,5 +1,4 @@
 pub mod admission;
-pub mod autotune;
 pub mod benchmark;
 pub mod capability;
 pub mod capacity;
@@ -15,15 +14,11 @@ pub mod model_cache;
 pub mod model_deployment;
 pub mod model_request;
 pub mod model_spec;
-pub mod model_template;
 pub mod node_status;
-pub mod pd_roles;
 pub mod placement;
 pub mod pool;
 pub mod queue;
 pub mod quota_shard;
-pub mod selection;
-pub mod shadow_shape;
 pub mod slo;
 pub mod tenant;
 
@@ -36,12 +31,11 @@ pub use benchmark::{
 };
 pub use capability::{
     is_allowed_engine_env_entry, parse_version_tuple, resolve_engine_type, score_api_for_engine,
-    static_capability, static_capability_sglang, static_capability_tokenspeed,
-    static_capability_vllm, static_capability_xengine, static_version_support,
-    tool_calling_for_engine, validate_engine_and_config, validate_engine_extra_env,
-    validate_engine_type, validate_engine_version, validate_model_config, CapabilitySource,
-    EngineCapability, EngineVersionSupport, ObservabilityCapability, QuantFormat,
-    ReplicaCapability, ServingTopologyKind, SupportLevel, DEFAULT_ENGINE_TYPE, KNOWN_ENGINE_TYPES,
+    static_capability, static_capability_xengine, static_version_support, tool_calling_for_engine,
+    validate_engine_and_config, validate_engine_extra_env, validate_engine_type,
+    validate_engine_version, validate_model_config, CapabilitySource, EngineCapability,
+    EngineVersionSupport, ObservabilityCapability, QuantFormat, ReplicaCapability,
+    ServingTopologyKind, SupportLevel, DEFAULT_ENGINE_TYPE, KNOWN_ENGINE_TYPES,
 };
 pub use capacity::{build_capacity_snapshot, CapacitySnapshot, ModelCapacityRow};
 pub use cluster::ClusterStatus;
@@ -80,37 +74,13 @@ pub use model_deployment::{
     DEFAULT_PIN_TIMEOUT_SEC, KV_CHUNK_TOKENS, PIN_TIMEOUT_SEC_RANGE,
 };
 
-/// Optional client/gateway headers for Agent-Adaptive KV branch lifecycle tracking (Phase 2).
-pub const HEADER_AGENT_SESSION_ID: &str = "x-agent-session-id";
-pub const HEADER_AGENT_BRANCH_ID: &str = "x-agent-branch-id";
-pub const HEADER_AGENT_BRANCH_FINISH: &str = "x-agent-branch-finish";
-/// Router-injected hint carrying the estimated L2 prefix tokens available for async pull.
-pub const HEADER_NEBULA_KV_PULL_HINT: &str = "x-nebula-kv-pull-hint";
-/// Router-injected late-binding Decode target (`replica_id=<id>;url=<base_url>`) for Prefill legs.
-pub const HEADER_NEBULA_DECODE_TARGET: &str = "x-nebula-decode-target";
 pub use model_request::*;
 pub use model_spec::{ModelSource, ModelSpec};
-pub use model_template::{ModelTemplate, TemplateCategory, TemplateSource};
 pub use node_status::{
     image_platforms_match, resolve_node_platform, GpuStatus, NodeStatus, DEFAULT_NODE_PLATFORM,
 };
-pub use pd_roles::{
-    pd_roles_meta_key, PdRoleCasError, PdRoleTable, PdRoleTransition, WorkerPdWeight,
-    DEFAULT_PD_DRAIN_TIMEOUT_SECS,
-};
 pub use placement::{next_placement_version, PlacementAssignment, PlacementPlan};
 pub use pool::{HardwarePool, PoolRole};
-pub use selection::{
-    draft_from_candidate, estimate_kv_cache_vram_mb, select_backends, switching_cost,
-    BackendCandidate, CurrentBackend, DeploymentDraft, DraftRequest, ModelArchitecture,
-    ModelProfile, SelectionConstraints, SelectionPreference, SelectionRequest, SelectionResponse,
-    WorkloadHint, ROOFLINE_COMPUTE_BOUND_FP8_REASON, ROOFLINE_MEMORY_BOUND_4BIT_REASON,
-    ROOFLINE_NATIVE_W4A4_REASON,
-};
-pub use shadow_shape::{
-    extract_usage_tokens_from_json, summarize_shadow_shapes, ShadowShapeRecorder,
-    ShadowShapeSample, ShadowShapeSummary,
-};
 pub use slo::{
     evaluate_slo, evaluate_slo_with_pools, DiagnosticEvent, ModelSlo, PdPoolTelemetry,
     SloComplianceStatus, SloEvaluation, SloMetricSample, SloSuggestion,
@@ -123,14 +93,10 @@ pub use tenant::{
 
 pub mod args;
 pub mod auth;
-pub mod dual_write;
 pub mod http;
 pub mod telemetry;
 pub mod upstream;
-#[cfg(feature = "xlite")]
-pub mod upstream_xlite;
 pub use args::{parse_meta_endpoints, CommonArgs};
-pub use dual_write::DualWriteEmitter;
 pub use http::{
     audit_http_client, build_http_client, control_plane_http_client, first_byte_timeout,
     first_byte_total_budget, health_http_client, proxy_http_client, stream_idle_timeout,
@@ -141,5 +107,3 @@ pub use upstream::{
     reqwest_error_kind, upstream_transport_from_env, ReqwestTransport, UpstreamBody, UpstreamError,
     UpstreamRequest, UpstreamResponse, UpstreamStats, UpstreamTransport,
 };
-#[cfg(feature = "xlite")]
-pub use upstream_xlite::XliteTransport;

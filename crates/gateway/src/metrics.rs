@@ -482,17 +482,6 @@ pub fn render_metrics(metrics: &Metrics) -> String {
 pub fn render_router_metrics(router: &router::Router) -> String {
     use std::fmt::Write as _;
     let mut body = String::new();
-    let (ok, failed) = router.agent_retention_sync_stats();
-    let _ = writeln!(body, "nebula_router_agent_retention_sync_ok_total {ok}");
-    let _ = writeln!(
-        body,
-        "nebula_router_agent_retention_sync_failed_total {failed}"
-    );
-    let _ = writeln!(
-        body,
-        "nebula_router_prefix_index_entries {}",
-        router.prefix_index_entries()
-    );
     let _ = writeln!(
         body,
         "# HELP nebula_router_route_stale_stats_dropped_total stale routing stats dropped at route-time freshness gate.\n\
@@ -529,109 +518,6 @@ pub fn render_router_metrics(router: &router::Router) -> String {
          # TYPE nebula_router_session_affinity_spillover_total counter\n\
          nebula_router_session_affinity_spillover_total {}",
         router.session_affinity_spillover_total()
-    );
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_hint_total Hint lifecycle counters by stage.\n\
-         # TYPE nebula_router_hint_total counter\n\
-         nebula_router_hint_total{{stage=\"received\"}} {}\n\
-         nebula_router_hint_total{{stage=\"adopted\"}} {}\n\
-         nebula_router_hint_total{{stage=\"conflict_rejected\"}} {}\n\
-         nebula_router_hint_total{{stage=\"expired\"}} {}\n\
-         nebula_router_hint_total{{stage=\"stale_degraded\"}} {}",
-        router.hint_received_total(),
-        router.hint_adopted_total(),
-        router.hint_conflict_rejected_total(),
-        router.hint_expired_total(),
-        router.hint_stale_degraded_total()
-    );
-    let pre_fb = router.stage_fallback_total("prefill");
-    let dec_fb = router.stage_fallback_total("decode");
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_stage_fallback_total pd_split stage pool empty fallbacks by stage.\n\
-         # TYPE nebula_router_stage_fallback_total counter\n\
-         nebula_router_stage_fallback_total{{stage=\"prefill\"}} {pre_fb}\n\
-         nebula_router_stage_fallback_total{{stage=\"decode\"}} {dec_fb}"
-    );
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_stage_prefill_spillover_total pd_split cold requests spilled over from a saturated Prefill pool to an idle Decode pool.\n\
-         # TYPE nebula_router_stage_prefill_spillover_total counter\n\
-         nebula_router_stage_prefill_spillover_total {}",
-        router.stage_prefill_spillover_total()
-    );
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_saved_prefill_tokens_total Prefill tokens the served replica already held (cache-hit savings).\n\
-         # TYPE nebula_router_saved_prefill_tokens_total counter"
-    );
-    for (model, tokens) in router.saved_prefill_tokens_by_model() {
-        let _ = writeln!(
-            body,
-            "nebula_router_saved_prefill_tokens_total{{model_uid=\"{model}\"}} {tokens}"
-        );
-    }
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_routed_prompt_tokens_total Tokenized prompt tokens evaluated on the routing path.\n\
-         # TYPE nebula_router_routed_prompt_tokens_total counter"
-    );
-    for (model, tokens) in router.routed_prompt_tokens_by_model() {
-        let _ = writeln!(
-            body,
-            "nebula_router_routed_prompt_tokens_total{{model_uid=\"{model}\"}} {tokens}"
-        );
-    }
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_pd_short_bypass_total pd_split short prompts (< NEBULA_PD_BYPASS_TOKENS) bypassed directly to Decode pool.\n\
-         # TYPE nebula_router_pd_short_bypass_total counter\n\
-         nebula_router_pd_short_bypass_total {}",
-        router.pd_short_bypass_total()
-    );
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_pd_decode_local_hit_total pd_split warm requests served by a Decode replica that already holds the prefix in local GPU VRAM.\n\
-         # TYPE nebula_router_pd_decode_local_hit_total counter\n\
-         nebula_router_pd_decode_local_hit_total {}",
-        router.pd_decode_local_hit_total()
-    );
-    let (pd_lookups, pd_warm) = router.pd_lookup_stats();
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_pd_lookup_total Nebula KV manager /v1/kv/lookup queries for pd_split warm detection.\n\
-         # TYPE nebula_router_pd_lookup_total counter\n\
-         nebula_router_pd_lookup_total {pd_lookups}\n\
-         # HELP nebula_router_pd_lookup_warm_total Nebula KV manager /v1/kv/lookup hits that routed to decode.\n\
-         # TYPE nebula_router_pd_lookup_warm_total counter\n\
-         nebula_router_pd_lookup_warm_total {pd_warm}"
-    );
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_tool_pause_marked_total Sessions marked in tool-pause after tool_calls.\n\
-         # TYPE nebula_router_tool_pause_marked_total counter\n\
-         nebula_router_tool_pause_marked_total {}",
-        router.tool_pause_marked_total()
-    );
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_tool_continuation_hit_total Tool-continuation turns matched against active tool-pause leases.\n\
-         # TYPE nebula_router_tool_continuation_hit_total counter\n\
-         nebula_router_tool_continuation_hit_total {}",
-        router.tool_continuation_hit_total()
-    );
-    let (pin_ok, pin_failed, pin_skipped, pin_tokens) = router.tool_pause_pin_stats();
-    let _ = writeln!(
-        body,
-        "# HELP nebula_router_tool_pause_pin_total Tool-Pause L1 pins issued to Nebula KV manager /v1/kv/pin (result=ok|failed|skipped).\n\
-         # TYPE nebula_router_tool_pause_pin_total counter\n\
-         nebula_router_tool_pause_pin_total{{result=\"ok\"}} {pin_ok}\n\
-         nebula_router_tool_pause_pin_total{{result=\"failed\"}} {pin_failed}\n\
-         nebula_router_tool_pause_pin_total{{result=\"skipped\"}} {pin_skipped}\n\
-         # HELP nebula_router_tool_pause_pinned_tokens_total L1 tokens actually pinned by Tool-Pause leases.\n\
-         # TYPE nebula_router_tool_pause_pinned_tokens_total counter\n\
-         nebula_router_tool_pause_pinned_tokens_total {pin_tokens}"
     );
     body
 }
@@ -729,7 +615,7 @@ pub async fn track_requests(
     req: Request<Body>,
     next: Next,
 ) -> Result<Response, std::convert::Infallible> {
-    let start = std::time::Instant::now();
+    let _start = std::time::Instant::now();
     st.metrics.requests_inflight.fetch_add(1, Ordering::Relaxed);
     let resp = next.run(req).await;
     st.metrics.requests_inflight.fetch_sub(1, Ordering::Relaxed);
@@ -743,16 +629,6 @@ pub async fn track_requests(
     } else if status >= 200 {
         st.metrics.status_2xx.fetch_add(1, Ordering::Relaxed);
     }
-
-    // Dual-write to xtrace (Prometheus already updated above). Abort counting is
-    // separate in handlers; here we mirror aggregate gateway traffic.
-    st.dual_write.emit_request_outcome(
-        "gateway",
-        None,
-        status,
-        Some(start.elapsed().as_secs_f64()),
-        false,
-    );
 
     Ok(resp)
 }

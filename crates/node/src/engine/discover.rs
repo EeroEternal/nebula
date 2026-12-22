@@ -129,109 +129,30 @@ pub async fn discover_runtime_capability(
         Ok(resp) if resp.status().is_success() => {
             hints.metrics_reachable = Some(true);
             if let Ok(text) = resp.text().await {
-                match engine_type {
-                    "vllm" => {
-                        hints.pending_requests = Some(
-                            if text.contains("num_requests_waiting")
-                                || text.contains("num_requests_running")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.kv_cache_usage = Some(
-                            if text.contains("kv_cache_usage_perc")
-                                || text.contains("gpu_cache_usage_perc")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.prefix_cache_hit_rate = Some(
-                            if text.contains("prefix_cache") || text.contains("gpu_prefix_cache") {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                    }
-                    "sglang" => {
-                        hints.pending_requests = Some(
-                            if text.contains("num_requests_waiting")
-                                || text.contains("num_requests_running")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.kv_cache_usage = Some(
-                            if text.contains("token_usage") || text.contains("cache_usage") {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.prefix_cache_hit_rate = Some(SupportLevel::Unsupported);
-                    }
-                    "tokenspeed" => {
-                        hints.pending_requests = Some(
-                            if text.contains("tokenspeed:num_requests_waiting")
-                                || text.contains("tokenspeed:num_requests_running")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.kv_cache_usage = Some(
-                            if text.contains("tokenspeed:kv_cache_usage")
-                                || text.contains("tokenspeed:token_usage")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.prefix_cache_hit_rate = Some(
-                            if text.contains("tokenspeed:cache_hit_rate")
-                                || text.contains("tokenspeed:prefix_cache")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                    }
-                    "xengine" => {
-                        hints.pending_requests = Some(
-                            if text.contains("xengine:num_requests_waiting")
-                                || text.contains("xengine:num_requests_running")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                        hints.kv_cache_usage =
-                            Some(if text.contains("xengine:kv_cache_usage_perc") {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            });
-                        hints.prefix_cache_hit_rate = Some(
-                            if text.contains("xengine:prefix_cache_queries_total")
-                                || text.contains("xengine:prefix_cache_hit_rate")
-                            {
-                                SupportLevel::Supported
-                            } else {
-                                SupportLevel::Unsupported
-                            },
-                        );
-                    }
-                    _ => {}
+                if engine_type == "xengine" {
+                    hints.pending_requests = Some(
+                        if text.contains("xengine:num_requests_waiting")
+                            || text.contains("xengine:num_requests_running")
+                        {
+                            SupportLevel::Supported
+                        } else {
+                            SupportLevel::Unsupported
+                        },
+                    );
+                    hints.kv_cache_usage = Some(if text.contains("xengine:kv_cache_usage_perc") {
+                        SupportLevel::Supported
+                    } else {
+                        SupportLevel::Unsupported
+                    });
+                    hints.prefix_cache_hit_rate = Some(
+                        if text.contains("xengine:prefix_cache_queries_total")
+                            || text.contains("xengine:prefix_cache_hit_rate")
+                        {
+                            SupportLevel::Supported
+                        } else {
+                            SupportLevel::Unsupported
+                        },
+                    );
                 }
             }
         }
@@ -249,29 +170,29 @@ mod tests {
 
     #[test]
     fn merge_without_hints_keeps_static_source() {
-        let cap = merge_runtime_capability("vllm", RuntimeCapabilityHints::default());
+        let cap = merge_runtime_capability("xengine", RuntimeCapabilityHints::default());
         assert_eq!(cap.source, CapabilitySource::StaticTable);
-        assert_eq!(cap.engine_type, "vllm");
+        assert_eq!(cap.engine_type, "xengine");
     }
 
     #[test]
     fn merge_with_version_marks_runtime_discovery() {
         let cap = merge_runtime_capability(
-            "sglang",
+            "xengine",
             RuntimeCapabilityHints {
-                engine_version: Some("0.4.1".into()),
+                engine_version: Some("1.7.4".into()),
                 metrics_reachable: Some(true),
                 ..Default::default()
             },
         );
         assert_eq!(cap.source, CapabilitySource::RuntimeDiscovery);
-        assert_eq!(cap.engine_version.as_deref(), Some("0.4.1"));
+        assert_eq!(cap.engine_version.as_deref(), Some("1.7.4"));
     }
 
     #[test]
     fn metrics_down_marks_obs_unknown() {
         let cap = merge_runtime_capability(
-            "vllm",
+            "xengine",
             RuntimeCapabilityHints {
                 metrics_reachable: Some(false),
                 ..Default::default()

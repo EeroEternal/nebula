@@ -165,18 +165,7 @@ fn reqwest_transport(timeout: Option<Duration>) -> ReqwestTransport {
 /// all of them. With `--features xlite` the contract suite covers the xlite data plane
 /// too, which is the whole point of the seam: identical behaviour, swappable transport.
 fn transports(timeout: Option<Duration>) -> Vec<(&'static str, Arc<dyn UpstreamTransport>)> {
-    #[cfg_attr(not(feature = "xlite"), allow(unused_mut))]
-    let mut all: Vec<(&'static str, Arc<dyn UpstreamTransport>)> =
-        vec![("reqwest", Arc::new(reqwest_transport(timeout)))];
-    #[cfg(feature = "xlite")]
-    all.push((
-        "xlite",
-        Arc::new(common::XliteTransport::with_timeouts(
-            Duration::from_secs(3),
-            timeout,
-        )),
-    ));
-    all
+    vec![("reqwest", Arc::new(reqwest_transport(timeout)))]
 }
 
 fn post(url: &str) -> UpstreamRequest {
@@ -397,53 +386,14 @@ async fn unmeasured_pool_fields_are_none_not_zero() {
 }
 
 /// The xlite transport *does* measure the pool, so the fields that reqwest leaves `None`
-/// must be real numbers here — that is what the A/B will read.
-#[cfg(feature = "xlite")]
 #[tokio::test]
-async fn xlite_reports_measured_pool_counters() {
-    let mock = mock(Behaviour::Ok).await;
-    let transport = common::XliteTransport::with_timeouts(Duration::from_secs(3), None);
-    transport
-        .execute(post(&format!("{}/v1/chat/completions", mock.base_url)))
-        .await
-        .expect("attempt succeeds");
-
-    let stats = transport.stats();
-    assert_eq!(stats.transport, "xlite");
-    assert!(stats.dials.is_some(), "xlite counts dials");
-    assert!(stats.connections.is_some(), "xlite reports pool size");
-    assert!(stats.failed_dial.is_some(), "xlite counts failed dials");
-    assert_eq!(
-        stats.redials,
-        Some(0),
-        "a healthy keep-alive connection must not redial"
-    );
-    let mut rendered = String::new();
-    stats.render_prometheus(&mut rendered);
-    assert!(
-        rendered.contains("nebula_upstream_stale_redial_total"),
-        "{rendered}"
-    );
-}
-
-#[tokio::test]
-async fn transport_selection_matches_what_this_build_contains() {
-    // The A/B must not silently run the same transport twice: asking for `xlite` in a
-    // build without it is an error, not a quiet fallback to reqwest.
-    std::env::set_var("NEBULA_UPSTREAM_TRANSPORT", "xlite");
+async fn transport_selection_rejects_unknown_transport() {
+    std::env::set_var("NEBULA_UPSTREAM_TRANSPORT", "unknown-transport");
     let result = common::upstream_transport_from_env();
     std::env::remove_var("NEBULA_UPSTREAM_TRANSPORT");
 
-    #[cfg(feature = "xlite")]
-    {
-        let transport = result.expect("the xlite transport is compiled in");
-        assert_eq!(transport.name(), "xlite");
-    }
-    #[cfg(not(feature = "xlite"))]
-    {
-        let Err(error) = result else {
-            panic!("xlite is not built into this crate, so selection must fail");
-        };
-        assert!(error.contains("xlite"), "{error}");
-    }
+    let Err(error) = result else {
+        panic!("unknown transport selection must fail");
+    };
+    assert!(error.contains("unknown-transport"), "{error}");
 }

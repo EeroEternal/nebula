@@ -229,27 +229,13 @@ async fn acquire_queue_permit(
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                 }
             }
-            let is_continuation = match st.router.as_ref() {
-                Some(r) => r.is_tool_continuation_for_tenant(
-                    prepared.ctx.tenant_id.as_deref(),
-                    prepared.ctx.session_id.as_deref(),
-                ),
-                None => st.tool_pause.claim_continuation(
-                    prepared.ctx.tenant_id.as_deref(),
-                    prepared.ctx.session_id.as_deref(),
-                ),
-            };
             let turn_number = queues.record_session_turn(
                 prepared.ctx.tenant_id.as_deref(),
                 prepared.ctx.session_id.as_deref(),
             );
             match queues
                 .for_model(&model)
-                .acquire_with_turn(
-                    prepared.ctx.tenant_id.as_deref(),
-                    is_continuation,
-                    turn_number,
-                )
+                .acquire_with_turn(prepared.ctx.tenant_id.as_deref(), false, turn_number)
                 .await
             {
                 Ok(p) => Some(p),
@@ -316,8 +302,6 @@ async fn proxy_chat_as_responses(
         };
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(256);
         let metrics = st.metrics.clone();
-        let router_for_stream = st.router.clone();
-        let tool_pause_for_stream = st.tool_pause.clone();
         let model_for_metrics = routed_endpoint
             .as_ref()
             .map(|(m, _)| m.clone())
@@ -337,7 +321,6 @@ async fn proxy_chat_as_responses(
         tokio::spawn(async move {
             let _permit = queue_permit;
             let _conc_guard = conc_guard;
-            let mut tool_pause_marked = false;
             let mut first_chunk = true;
             let mut decode_tracker = router::SseDecodeTracker::default();
             if tx
@@ -435,18 +418,6 @@ async fn proxy_chat_as_responses(
                                                 name,
                                                 arguments,
                                             } => {
-                                                if !tool_pause_marked
-                                                    && session_id.as_deref().is_some()
-                                                {
-                                                    crate::tool_pause::record_tool_pause(
-                                                        router_for_stream.as_ref(),
-                                                        &tool_pause_for_stream,
-                                                        tenant_id.as_deref(),
-                                                        session_id.as_deref(),
-                                                        routed_endpoint.as_ref(),
-                                                    );
-                                                    tool_pause_marked = true;
-                                                }
                                                 for ev in builder.push_tool_call_delta(
                                                     index, id, name, arguments,
                                                 ) {
@@ -458,22 +429,7 @@ async fn proxy_chat_as_responses(
                                                     }
                                                 }
                                             }
-                                            OpenAiStreamChunk::FinishReason(reason) => {
-                                                if !tool_pause_marked
-                                                    && reason == "tool_calls"
-                                                    && session_id.as_deref().is_some()
-                                                {
-                                                    crate::tool_pause::record_tool_pause(
-                                                        router_for_stream.as_ref(),
-                                                        &tool_pause_for_stream,
-                                                        tenant_id.as_deref(),
-                                                        session_id.as_deref(),
-                                                        routed_endpoint.as_ref(),
-                                                    );
-                                                    tool_pause_marked = true;
-                                                }
-                                            }
-                                            OpenAiStreamChunk::Ignored => {}
+                                            OpenAiStreamChunk::FinishReason(_) | OpenAiStreamChunk::Ignored => {}
                                         }
                                     }
                                 }
@@ -512,15 +468,7 @@ async fn proxy_chat_as_responses(
         .or(builder_seed.model.as_deref())
         .unwrap_or("unknown");
     st.metrics.observe_e2e_latency(model_for_metrics, elapsed);
-    if session_id.as_deref().is_some() && router::response_has_tool_calls(&bytes) {
-        crate::tool_pause::record_tool_pause(
-            st.router.as_ref(),
-            &st.tool_pause,
-            tenant_id.as_deref(),
-            session_id.as_deref(),
-            routed_endpoint.as_ref(),
-        );
-    }
+    let _ = session_id;
     let openai: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
     let text = openai
         .pointer("/choices/0/message/content")
@@ -627,8 +575,6 @@ async fn proxy_chat_as_anthropic(
         };
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(256);
         let metrics = st.metrics.clone();
-        let router_for_stream = st.router.clone();
-        let tool_pause_for_stream = st.tool_pause.clone();
         let model = requested_model.clone();
         let model_for_metrics = routed_endpoint
             .as_ref()
@@ -639,7 +585,6 @@ async fn proxy_chat_as_anthropic(
         tokio::spawn(async move {
             let _permit = queue_permit;
             let _conc_guard = conc_guard;
-            let mut tool_pause_marked = false;
             let mut first_chunk = true;
             let mut decode_tracker = router::SseDecodeTracker::default();
             let msg_id = format!("msg_{}", Uuid::new_v4());
@@ -716,31 +661,6 @@ async fn proxy_chat_as_anthropic(
                                     }
                                     let data = line.trim_start_matches("data:").trim();
                                     for parsed in parse_openai_sse_chunk(data) {
-                                        if !tool_pause_marked
-                                            && matches!(
-                                                &parsed,
-                                                OpenAiStreamChunk::ToolCallDelta { .. }
-                                                    | OpenAiStreamChunk::FinishReason(_)
-                                            )
-                                        {
-                                            let is_tool = match &parsed {
-                                                OpenAiStreamChunk::ToolCallDelta { .. } => true,
-                                                OpenAiStreamChunk::FinishReason(r) => {
-                                                    r == "tool_calls"
-                                                }
-                                                _ => false,
-                                            };
-                                            if is_tool && session_id.as_deref().is_some() {
-                                                crate::tool_pause::record_tool_pause(
-                                                    router_for_stream.as_ref(),
-                                                    &tool_pause_for_stream,
-                                                    tenant_id.as_deref(),
-                                                    session_id.as_deref(),
-                                                    routed_endpoint.as_ref(),
-                                                );
-                                                tool_pause_marked = true;
-                                            }
-                                        }
                                         let is_done =
                                             matches!(parsed, OpenAiStreamChunk::Done);
                                         let events = mapper.push(parsed);
@@ -807,15 +727,7 @@ async fn proxy_chat_as_anthropic(
         .map(|(m, _)| m.as_str())
         .unwrap_or(&requested_model);
     st.metrics.observe_e2e_latency(model_for_metrics, elapsed);
-    if session_id.as_deref().is_some() && router::response_has_tool_calls(&bytes) {
-        crate::tool_pause::record_tool_pause(
-            st.router.as_ref(),
-            &st.tool_pause,
-            tenant_id.as_deref(),
-            session_id.as_deref(),
-            routed_endpoint.as_ref(),
-        );
-    }
+    let _ = (tenant_id, session_id);
     let openai: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
     let anth = openai_chat_json_to_anthropic(&openai, &requested_model);
     (StatusCode::OK, Json(anth)).into_response()
@@ -991,20 +903,6 @@ pub async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
     }
     models.sort();
     models.dedup();
-
-    // Catalog reads are off the routing hot path. Never advertise trial UIDs.
-    let specs = match st.store.list_prefix("/models/").await {
-        Ok(specs) => specs,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    let experiments: std::collections::HashSet<_> = specs
-        .into_iter()
-        .filter(|(key, _, _)| key.ends_with("/spec"))
-        .filter_map(|(_, value, _)| serde_json::from_slice::<common::ModelSpec>(&value).ok())
-        .filter(|spec| spec.labels.contains_key(common::autotune::EXPERIMENT_LABEL))
-        .map(|spec| spec.model_uid)
-        .collect();
-    models.retain(|uid| !common::autotune::is_experiment_uid(uid) && !experiments.contains(uid));
 
     let data: Vec<serde_json::Value> = models
         .into_iter()

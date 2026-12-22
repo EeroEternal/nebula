@@ -15,7 +15,6 @@ mod quota_members;
 mod responses;
 mod state;
 mod sync;
-mod tool_pause;
 mod util;
 
 use std::sync::Arc;
@@ -131,10 +130,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
                 tracing::error!(error=%e, "stats sync loop exited");
             }
         });
-        // Same KV-event runtime as the standalone router (ingest / sink / TTL),
-        // so prefix affinity is functionally equivalent in embedded mode
-        // (assessment P0-2: this used to be missing — index stayed empty).
-        router::kv_events::start_kv_runtime(router.prefix_index().clone());
         tracing::info!(strategy = %strategy_name, "gateway running with embedded router (no router hop)");
         Some(router)
     } else {
@@ -144,11 +139,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     let auth = build_gateway_auth(Arc::new(store.clone()));
 
     let metrics = Arc::new(metrics::Metrics::default());
-    let dual_write = common::DualWriteEmitter::from_env(
-        "nebula-gateway",
-        args.common.xtrace_url.as_deref(),
-        args.common.xtrace_token.as_deref(),
-    );
     let max_request_body_bytes = std::env::var("NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -318,7 +308,6 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         store,
         auth,
         metrics,
-        dual_write,
         max_request_body_bytes,
         log_path: args.log_path,
         audit,
@@ -327,11 +316,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         bff_url: args.bff_url,
         tenant_admission,
         meta_snapshot,
-        tool_pause: tool_pause::ToolPauseTracker::default(),
         response_state: Arc::new(responses::ResponseStateStore::default()),
         member_registry,
         session_extract: common::SessionExtractConfig::from_env(),
-        shadow_shapes: common::ShadowShapeRecorder::from_env(),
     };
 
     // Engine queue capacity is a cluster budget too: keep it divided by the live

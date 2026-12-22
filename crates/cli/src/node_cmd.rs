@@ -346,7 +346,7 @@ pub async fn run_model_list_direct(endpoints: &[String], output: OutputFormat) -
         rows.push(serde_json::json!({
             "model_uid": uid,
             "model_name": spec.map(|s| s.model_name.as_str()).unwrap_or("-"),
-            "engine_type": spec.and_then(|s| s.engine_type.as_deref()).unwrap_or("vllm"),
+            "engine_type": spec.and_then(|s| s.engine_type.as_deref()).unwrap_or("xengine"),
             "desired_state": state,
             "replicas": { "ready": ready, "total": total, "desired": desired },
         }));
@@ -428,7 +428,10 @@ pub async fn run_model_get_direct(
         println!("\n=== Model: {model_uid} ===");
         if let Some(s) = &spec {
             println!("Name:       {}", s.model_name);
-            println!("Engine:     {}", s.engine_type.as_deref().unwrap_or("vllm"));
+            println!(
+                "Engine:     {}",
+                s.engine_type.as_deref().unwrap_or("xengine")
+            );
         }
         if let Some(d) = &dep {
             println!(

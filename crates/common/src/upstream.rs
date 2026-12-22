@@ -450,18 +450,8 @@ pub fn upstream_transport_from_env() -> Result<Arc<dyn UpstreamTransport>, Strin
                 .map_err(|e| format!("failed to build the reqwest upstream client: {e}"))?;
             Ok(Arc::new(ReqwestTransport::new(client)))
         }
-        #[cfg(feature = "xlite")]
-        "xlite" => Ok(std::sync::Arc::new(
-            crate::upstream_xlite::XliteTransport::from_env(),
-        )),
-        #[cfg(not(feature = "xlite"))]
-        "xlite" => Err(
-            "NEBULA_UPSTREAM_TRANSPORT=xlite: this build has no xlite transport compiled in \
-             (`cargo build --features xlite`); refusing to silently fall back to reqwest"
-                .to_string(),
-        ),
         other => Err(format!(
-            "NEBULA_UPSTREAM_TRANSPORT={other:?} is not a transport (expected reqwest|xlite; \
+            "NEBULA_UPSTREAM_TRANSPORT={other:?} is not a transport (expected reqwest; \
              unset defaults to reqwest)"
         )),
     }

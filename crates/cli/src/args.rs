@@ -39,23 +39,6 @@ pub struct Args {
     )]
     pub scheduler_url: String,
 
-    /// Observe (xtrace) URL for trace queries
-    #[arg(
-        long,
-        env = "NEBULA_OBSERVE_URL",
-        default_value = "http://127.0.0.1:8742"
-    )]
-    pub observe_url: String,
-
-    /// Nebula KV Cache Manager URL (`nebula serve kv`)
-    #[arg(
-        long,
-        env = "NEBULA_KV_MANAGER_URL",
-        default_value = "http://127.0.0.1:9000",
-        global = true
-    )]
-    pub kv_url: String,
-
     /// MetaStore endpoint(s): `nebula://host:2380`, `local:///path`, `memory://`
     #[arg(
         long = "meta-endpoint",
@@ -116,11 +99,6 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: crate::serve_cmd::ServeCommand,
     },
-    /// Manage the native Rust Nebula KV Cache Manager (`stats`, `lookup`, `pin`, `unpin`, `clear`)
-    Kv {
-        #[command(subcommand)]
-        subcommand: crate::kv_cmd::KvCommand,
-    },
     /// Start a zero-dependency local Nebula stack (embedded MetaStore + Scheduler + Gateway w/ embedded Router)
     Up {
         /// WAL persistence directory (omit for pure in-memory ephemeral stack)
@@ -145,36 +123,10 @@ pub enum Command {
         #[arg(long, requires = "xengine_url")]
         xengine_model: Option<String>,
     },
-    /// Run a lightweight streaming latency & throughput benchmark against Gateway
-    Benchmark {
-        /// Model name/UID to benchmark
-        #[arg(long, short = 'm')]
-        model: String,
-        /// Prompt text to send
-        #[arg(
-            long,
-            default_value = "Explain KV cache prefix sharing in 2 sentences."
-        )]
-        prompt: String,
-        /// Total requests to send
-        #[arg(long, default_value_t = 8)]
-        requests: usize,
-        /// Concurrent requests
-        #[arg(long, short = 'c', default_value_t = 2)]
-        concurrency: usize,
-        /// Max output tokens per request
-        #[arg(long, default_value_t = 64)]
-        max_tokens: u32,
-    },
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
         /// Target shell
         shell: clap_complete::Shell,
-    },
-    /// Manage named multi-cluster CLI contexts (`~/.config/nebula/contexts.json`)
-    Context {
-        #[command(subcommand)]
-        subcommand: crate::context_cmd::ContextCommand,
     },
     /// Show CLI version and build metadata
     Version,
@@ -374,24 +326,6 @@ pub enum ObserveCommand {
         /// Optional maximum number of events to print before exiting
         #[arg(long)]
         limit: Option<usize>,
-    },
-    /// Query distributed traces directly from `observe` (xtrace)
-    Traces {
-        /// Optional exact trace_id filter
-        #[arg(long)]
-        trace_id: Option<String>,
-        /// Optional model filter
-        #[arg(long)]
-        model: Option<String>,
-        /// Max traces to return
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-    },
-    /// Summarize sanitized zero-PII shadow request shape JSONL (for Evolith calibration)
-    ShadowShapes {
-        /// Path to JSONL recorded via `NEBULA_SHADOW_SHAPE_LOG_PATH`
-        #[arg(long, short = 'f', env = "NEBULA_SHADOW_SHAPE_LOG_PATH")]
-        file: PathBuf,
     },
 }
 

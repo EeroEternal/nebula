@@ -23,7 +23,6 @@ serde_json = { workspace = true }
 serde_yaml = "0.9"
 common = { path = "../common" }
 control = { path = "../control" }
-kv = { path = "../kv" }
 meta = { path = "../meta" }
 scheduler = { path = "../scheduler" }
 router = { path = "../router" }

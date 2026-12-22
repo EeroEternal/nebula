@@ -3,19 +3,16 @@ resolver = "2"
 members = [
   "crates/common",
   "crates/control",
-  "crates/kv",
   "crates/meta",
   "crates/router",
   "crates/scheduler",
   "crates/gateway",
   "crates/node",
   "crates/cli",
-  "crates/observe",
-  "crates/k8s-controller",
 ]
 
 [workspace.package]
-version = "2.2.0"
+version = "3.0.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -38,7 +35,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 xtrace-client = "0.0.15"
-xtrace = "0.0.7"
 opentelemetry = "0.27"
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.27", default-features = false, features = ["http-proto", "internal-logs", "logs", "metrics", "reqwest-client", "reqwest-rustls", "trace"] }
