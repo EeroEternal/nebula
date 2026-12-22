@@ -70,6 +70,108 @@ All 10 crates live under `crates/` with zero PostgreSQL and zero Web UI dependen
 
 ---
 
+## Integrating Nebula + Engine Images into Serving Platforms & Apps
+
+External serving platforms, API gateways, and applications interact with Nebula **exclusively through Gateway (`:8081`)** — do not expose Router (`:18081`) or MetaStore (`:2380`) directly.
+
+```text
+App / SDK / Serving Platform
+  ├─ Inference (Data Plane):  POST http://<nebula>:8081/v1/chat/completions  (OpenAI)
+  │                           POST http://<nebula>:8081/v1/messages          (Anthropic)
+  ├─ Lifecycle (Control Plane): /platform/v1/*  (load/scale/stop/status)
+  └─ Probes & Metrics:        GET  /healthz, GET /metrics
+        │
+        ▼
+  Nebula Container (`nebula:local`, Gateway + Router + MetaStore)
+        │  KV-prefix routing / session affinity / optional `nebula serve kv`
+        ▼
+  Engine Container Image (XEngine `xe-server` / vLLM / SGLang / TokenSpeed)
+```
+
+### 1. Build the Nebula Container Image
+
+```bash
+# Produces a minimal single-binary image (deploy/Dockerfile, exposes :8081)
+./scripts/build_cli_image.sh nebula:local
+```
+
+### 2. Wrap an Engine Container Image (Sidecar / Compose Pattern)
+
+Use this pattern when your platform (Docker Compose, Podman, Kubernetes Pod, Nomad, etc.) already launches an inference engine container image and you want Nebula to wrap it with OpenAI/Anthropic gateway auth, health/metrics scraping, and KV-aware routing:
+
+```yaml
+services:
+  xengine:
+    image: <your-xengine-image>:<tag>
+    command:
+      - xe-server
+      - serve
+      - --model-dir
+      - /models/my-model
+      - --served-model-name
+      - Qwen3.8-Flash-Next-w8a8-mtp
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    volumes:
+      - /data/models:/models:ro
+
+  nebula:
+    image: nebula:local
+    environment:
+      NEBULA_AUTH_TOKENS: "${NEBULA_TOKEN}:operator"
+    command:
+      - up
+      - --xengine-url
+      - http://xengine:8000
+      - --xengine-model
+      - Qwen3.8-Flash-Next-w8a8-mtp
+    ports:
+      - "8081:8081"
+    depends_on:
+      - xengine
+```
+
+- Served model names containing dots or mixed case (e.g. `Qwen3.8-Flash-Next-w8a8-mtp`) are automatically normalized to a DNS-safe `model_uid` internally while preserving the original model name on `/v1/models` and `/v1/chat/completions`.
+- For private local testing only, `--auth-disabled` can replace `NEBULA_AUTH_TOKENS`. Never disable auth on shared networks.
+
+### 3. Let Nebula Manage Engine Images Across GPU/NPU Hosts (Node Pattern)
+
+When Nebula manages multi-replica engine containers (multi-GPU/NPU DP, KV-prefix routing, or `pd_split`), run `nebula serve node` on each accelerator host and point it at your engine image and model directory:
+
+```bash
+nebula serve node \
+  --node-id gpu-node-01 \
+  --meta-endpoint nebula://<metad-host>:2380 \
+  --xengine-docker-image <your-xengine-image>:<tag> \
+  --xengine-bin "xe-server serve" \
+  --xengine-model-dir /data/models
+```
+
+- For multi-replica shared L1 DRAM / L2 NVMe KV cache and `pd_split`, run `nebula serve kv` alongside the control plane (see [`docs/dev/nebula-kv-connector.md`](docs/dev/nebula-kv-connector.md) and [`docs/dev/engines.md`](docs/dev/engines.md)).
+- Converge deployments declaratively via `nebula apply -f cluster.yaml --wait`, or programmatically via Gateway Control Plane APIs (`POST /platform/v1/models/load`, OpenAPI spec in [`docs/dev/openapi-control.yaml`](docs/dev/openapi-control.yaml)).
+
+### 4. Connect Applications & Upstream Platforms
+
+- **OpenAI-compatible apps / SDKs / gateways** (LiteLLM, OpenWebUI, LangChain, Dify, custom services):
+  ```bash
+  curl http://<nebula-host>:8081/v1/chat/completions \
+    -H "Authorization: Bearer ${NEBULA_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d '{"model":"Qwen3.8-Flash-Next-w8a8-mtp","messages":[{"role":"user","content":"Hello"}]}'
+  ```
+- **Anthropic-compatible clients**: point base URL to `http://<nebula-host>:8081` (`/v1/messages`).
+- **Platform control plane & observability**:
+  - Auth roles via `NEBULA_AUTH_TOKENS="<token>:<viewer|operator|admin>[:<tenant_id>]"` (verify with `GET /platform/v1/whoami`).
+  - Liveness probe: `GET /healthz`; Prometheus metrics: `GET /metrics`.
+- **Detailed integration guides**:
+  - Upper-layer platform contract: [`docs/dev/integration.md`](docs/dev/integration.md)
+  - XEngine attachment & cluster hosting: [`docs/dev/xengine.md`](docs/dev/xengine.md)
+  - Multi-engine (vLLM / SGLang) & PD disaggregation: [`docs/dev/engines.md`](docs/dev/engines.md)
+
+---
+
 ## Documentation & Agent Skills
 
 - **Features Overview (v2.1)**: [`docs/manual/features.md`](docs/manual/features.md)
