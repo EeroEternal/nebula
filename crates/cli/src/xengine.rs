@@ -123,18 +123,26 @@ impl Attachment {
         })
     }
 
+    async fn probe_get(&self, path: &str) -> reqwest::Result<reqwest::Response> {
+        let url = format!("{}{path}", self.base);
+        match self.client.get(&url).send().await {
+            Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => {
+                tracing::warn!(
+                    path,
+                    timeout = error.is_timeout(),
+                    "retrying XEngine transport failure"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.client.get(url).send().await
+            }
+            result => result,
+        }
+    }
+
     async fn probe(&self) -> anyhow::Result<()> {
-        let ready = self
-            .client
-            .get(format!("{}/ready", self.base))
-            .send()
-            .await?;
+        let ready = self.probe_get("/ready").await?;
         anyhow::ensure!(ready.status() == 200, "XEngine is not ready");
-        let response = self
-            .client
-            .get(format!("{}/v1/models", self.base))
-            .send()
-            .await?;
+        let response = self.probe_get("/v1/models").await?;
         anyhow::ensure!(response.status() == 200, "XEngine catalog unavailable");
         let catalog: serde_json::Value = response.json().await?;
         anyhow::ensure!(
@@ -252,6 +260,46 @@ mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn readiness_retries_one_dropped_connection_but_not_an_http_failure() -> CliResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            for status in [
+                None,
+                Some("200 OK"),
+                Some("503 Service Unavailable"),
+                Some("200 OK"),
+            ] {
+                let (mut conn, _) = listener.accept().await?;
+                let mut buf = [0; 1024];
+                let mut used = 0;
+                while !buf[..used].ends_with(b"\r\n\r\n") {
+                    let n = conn.read(&mut buf[used..]).await?;
+                    assert!(n > 0);
+                    used += n;
+                }
+                assert_eq!(&buf[..10], b"GET /ready");
+                if let Some(status) = status {
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    conn.write_all(reply.as_bytes()).await?;
+                    conn.shutdown().await?;
+                }
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let engine = Attachment::new(&base, "chat".into())?;
+        assert_eq!(engine.probe_get("/ready").await?.status(), 200);
+        assert_eq!(engine.probe_get("/ready").await?.status(), 503);
+        assert_eq!(engine.probe_get("/ready").await?.status(), 200);
+        server.await.expect("probe server")?;
+        assert!(engine.probe_get("/ready").await.is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_matching_ready_xengine_is_routable() -> CliResult {

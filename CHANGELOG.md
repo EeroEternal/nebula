@@ -8,6 +8,9 @@ The format is based on Keep a Changelog.
 ### Added
 - `nebula up --launch-xengine` starts and supervises a loopback XEngine process. The combined ZW810E image uses this mode with an authenticated gateway and a locally mounted licensed SAIL runtime.
 
+### Fixed
+- Attached XEngine endpoints retry a single failed HTTP transport probe before withdrawal. An explicit non-ready status or mismatched model still withdraws the endpoint immediately.
+
 ## [3.0.0] - 2026-12-22
 
 ### Breaking Changes
