@@ -13,7 +13,7 @@ COPY --from=xe /opt/xengine /opt/xengine
 COPY --from=xe /etc/xengine /etc/xengine
 COPY LICENSE /opt/nebula/LICENSE
 COPY deploy/zw810e/start deploy/zw810e/health.py /opt/nebula/
-ENV PATH="/opt/nebula/bin:/opt/xengine/bin:${PATH}" \
+ENV LD_LIBRARY_PATH=/usr/local/lib PATH="/opt/nebula/bin:/opt/xengine/bin:${PATH}" \
     XENGINE_BACKEND=sail XENGINE_WORKER_ROOT=/opt/xengine/worker \
     WORLD_SIZE=8 MODEL_UID=qwen4-35b-a3b \
     PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
