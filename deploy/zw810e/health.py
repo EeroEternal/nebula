@@ -1,10 +1,11 @@
 import json
 import os
+from pathlib import Path
 from urllib.request import ProxyHandler, Request, build_opener
 
 client = build_opener(ProxyHandler({}))
 request = Request("http://127.0.0.1:8081/v1/models",
-                  headers={"Authorization": "Bearer " + os.environ["NEBULA_TOKEN"]})
+                  headers={"Authorization": "Bearer " + Path("/run/nebula-health-token").read_text()})
 try:
     with client.open("http://127.0.0.1:8000/ready", timeout=2):
         pass

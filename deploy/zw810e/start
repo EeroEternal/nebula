@@ -20,8 +20,11 @@ source "$PPU_SDK/envsetup.sh"
 source "$PCCL_PATH/envsetup.sh"
 export PATH=/opt/nebula/bin:/opt/xengine/bin:$PATH
 export PYTHONPATH="$XENGINE_WORKER_ROOT:$XENGINE_WORKER_ROOT/third_party/evokernels-0.2.9-py3-none-any.whl"
-unset NEBULA_AUTH_DISABLED
-export NEBULA_AUTH_TOKENS="$NEBULA_TOKEN:viewer" NEBULA_REQUEST_TIMEOUT_SECS=600
+unset NEBULA_AUTH_DISABLED NEBULA_DEV_AUTH_DISABLED
+# Gateway quotas are per principal. Probes must not consume the client's quota.
+health_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+(umask 077; printf '%s' "$health_token" >/run/nebula-health-token)
+export NEBULA_AUTH_TOKENS="$NEBULA_TOKEN:viewer,$health_token:viewer" NEBULA_REQUEST_TIMEOUT_SECS=600
 unset NEBULA_TOKEN
 exec nebula up --gateway-port 8081 --xengine-model "$MODEL_UID" --launch-xengine \
     --model-dir /weights --world-size "$WORLD_SIZE" --python /usr/local/bin/python3 \
