@@ -13,6 +13,7 @@ const TTL_MS: u64 = 15_000;
 pub async fn run_local(
     model: &str,
     args: &[String],
+    startup_limit: Option<std::num::NonZeroU32>,
     stack: impl std::future::Future<Output = CliResult>,
 ) -> CliResult {
     derive_model_uid(model)?;
@@ -35,6 +36,28 @@ pub async fn run_local(
         }
     }
     let mut child = engine.spawn()?;
+    if let Some(limit) = startup_limit {
+        let probe = Attachment::new("http://127.0.0.1:8000", model.to_owned())?;
+        for attempt in 1..=2 {
+            let samples = tokio::select! {
+                status = child.wait() => return Err(CliError::general(format!("XEngine exited during qualification: {}", status?))),
+                result = probe.startup_samples() => result?,
+            };
+            let median = startup_median(samples);
+            eprintln!("XEngine startup attempt={attempt} samples_us_per_token={samples:?} median={median} limit={limit}");
+            if median <= u128::from(limit.get()) {
+                break;
+            }
+            stop_slow_engine(&mut child).await?;
+            if attempt == 2 {
+                return Err(CliError::general(
+                    "XEngine missed startup latency limit twice",
+                ));
+            }
+            eprintln!("Restarting slow local XEngine before gateway startup");
+            child = engine.spawn()?;
+        }
+    }
     tokio::select! {
         status = child.wait() => Err(CliError::general(format!("local XEngine exited with {}", status?))),
         result = stack => {
@@ -42,6 +65,29 @@ pub async fn run_local(
             result
         }
     }
+}
+
+fn startup_median(mut samples: [u128; 3]) -> u128 {
+    samples.sort_unstable();
+    samples[1]
+}
+
+async fn stop_slow_engine(child: &mut tokio::process::Child) -> CliResult {
+    let pid = child
+        .id()
+        .ok_or_else(|| CliError::general("local engine already exited"))?;
+    // SIGTERM allows XEngine to drain its worker group before reacquiring PPU memory.
+    let status = tokio::process::Command::new("/usr/bin/kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await?;
+    if !status.success() {
+        return Err(CliError::general("failed to stop slow local engine"));
+    }
+    tokio::time::timeout(Duration::from_secs(45), child.wait())
+        .await
+        .map_err(|_| CliError::general("slow local engine did not stop"))??;
+    Ok(())
 }
 
 pub struct Attachment {
@@ -121,6 +167,42 @@ impl Attachment {
             model_name: model,
             client,
         })
+    }
+
+    async fn startup_samples(&self) -> CliResult<[u128; 3]> {
+        tokio::time::timeout(Duration::from_secs(1800), async {
+            while self.probe().await.is_err() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .map_err(|_| CliError::general("startup qualification readiness timed out"))?;
+        const TOKENS: u64 = 384;
+        let body = serde_json::json!({
+            "model": self.model_name,
+            "messages": [{"role":"user","content":"Explain how a database recovers from a power failure. Include a detailed example of transaction logging and recovery."}],
+            "temperature":0, "max_tokens":TOKENS, "ignore_eos":true,
+            "chat_template_kwargs":{"enable_thinking":false}
+        });
+        let mut samples = [0; 3];
+        for sample in &mut samples {
+            let start = std::time::Instant::now();
+            let response: serde_json::Value = self
+                .client
+                .post(format!("{}/v1/chat/completions", self.base))
+                .timeout(Duration::from_secs(15))
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if response["usage"]["completion_tokens"].as_u64() != Some(TOKENS) {
+                return Err(CliError::general("incomplete startup sample"));
+            }
+            *sample = start.elapsed().as_micros().div_ceil(u128::from(TOKENS));
+        }
+        Ok(samples)
     }
 
     async fn probe_get(&self, path: &str) -> reqwest::Result<reqwest::Response> {
@@ -260,6 +342,45 @@ mod tests {
     use super::*;
     use axum::{routing::get, Json, Router};
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn startup_requires_three_full_generations_and_uses_median() -> CliResult {
+        use std::sync::atomic::AtomicUsize;
+        assert_eq!(startup_median([3900, 7200, 4050]), 4050);
+        assert_eq!(startup_median([7250, 3980, 6900]), 6900);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let app = Router::new()
+            .route("/ready", get(|| async { "ok" }))
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(serde_json::json!({"data":[{"id":"chat","owned_by":"xengine"}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(move |Json(body): Json<serde_json::Value>| {
+                    let count = counter.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(body["model"], "chat");
+                        assert_eq!(body["ignore_eos"], true);
+                        assert_eq!(body["max_tokens"], 384);
+                        let tokens = if count < 3 { 384 } else { 383 };
+                        Json(serde_json::json!({"usage":{"completion_tokens":tokens}}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let engine = Attachment::new(&format!("http://{}", listener.local_addr()?), "chat".into())?;
+        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        engine.startup_samples().await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(engine.startup_samples().await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        task.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn readiness_retries_one_dropped_connection_but_not_an_http_failure() -> CliResult {

@@ -71,6 +71,7 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
             auth_disabled,
             xengine_url,
             launch_xengine,
+            startup_max_us_per_token,
             xengine_model,
         } => {
             let source = xengine_url.or_else(|| {
@@ -89,7 +90,8 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
             } else {
                 let model =
                     xengine_model.ok_or_else(|| CliError::general("missing --xengine-model"))?;
-                xengine::run_local(&model, &launch_xengine, stack).await?;
+                xengine::run_local(&model, &launch_xengine, startup_max_us_per_token, stack)
+                    .await?;
             }
         }
         Command::Completions { shell } => {

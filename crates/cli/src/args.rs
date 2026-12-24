@@ -124,6 +124,9 @@ pub enum Command {
             conflicts_with = "data_dir"
         )]
         xengine_url: Option<String>,
+        /// Limit median startup generation time (microseconds per token) before routing.
+        #[arg(long, requires = "launch_xengine")]
+        startup_max_us_per_token: Option<std::num::NonZeroU32>,
         /// Start xe-server on loopback port 8000. Put its serve arguments last.
         #[arg(long, group = "engine_source", requires = "xengine_model", conflicts_with = "data_dir", num_args = 1.., allow_hyphen_values = true)]
         launch_xengine: Vec<String>,

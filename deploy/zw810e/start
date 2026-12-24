@@ -26,7 +26,7 @@ health_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 (umask 077; printf '%s' "$health_token" >/run/nebula-health-token)
 export NEBULA_AUTH_TOKENS="$NEBULA_TOKEN:viewer,$health_token:viewer" NEBULA_REQUEST_TIMEOUT_SECS=600
 unset NEBULA_TOKEN
-exec nebula up --gateway-port 8081 --xengine-model "$MODEL_UID" --launch-xengine \
+exec nebula up --gateway-port 8081 --xengine-model "$MODEL_UID" --startup-max-us-per-token 5000 --launch-xengine \
     --model-dir /weights --world-size "$WORLD_SIZE" --python /usr/local/bin/python3 \
     --worker-root "$XENGINE_WORKER_ROOT" --max-model-len "${MAX_MODEL_LEN:-131072}" \
     --max-seqs "${MAX_SEQS:-64}" --max-step-tokens 16384 --max-prefill-chunk 16384 \
