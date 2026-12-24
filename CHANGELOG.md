@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on Keep a Changelog.
 
 ## [Unreleased]
+### Added
+- ZW810E checks three local 384-token generations before opening the gateway. A median over 5 ms per output token triggers one clean XEngine restart. A second breach stops startup.
+- `nebula up --launch-xengine` starts and supervises a loopback XEngine process. The combined ZW810E image uses this mode with an authenticated gateway and a locally mounted licensed SAIL runtime.
+
+### Fixed
+- Attached XEngine endpoints retry a single failed HTTP transport probe before withdrawal. An explicit non-ready status or mismatched model still withdraws the endpoint immediately.
 
 ## [3.0.0] - 2026-12-22
 

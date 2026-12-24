@@ -1,0 +1,34 @@
+#!/bin/bash
+set -eo pipefail
+if [[ "$#" != 1 || "$1" != serve ]]; then
+    exec nebula "$@"
+fi
+if [[ ! ${NEBULA_TOKEN:-} =~ ^[a-fA-F0-9]{32,128}$ ]]; then
+    echo "Set NEBULA_TOKEN to 32-128 hex characters" >&2
+    exit 2
+fi
+if [[ ! -f /usr/local/PPU_SDK/envsetup.sh || ! -f /usr/local/pccl/envsetup.sh ]]; then
+    echo "Mount the licensed SAIL runtime volume read-only at /usr" >&2
+    exit 2
+fi
+export PPU_SDK=/usr/local/PPU_SDK PCCL_PATH=/usr/local/pccl PPU_VERSION=2.2.1
+export PPU_HOME=$PPU_SDK CUDA_HOME=$PPU_SDK/CUDA_SDK
+export CUDA_PATH=$CUDA_HOME CUDA_TOOLKIT_ROOT=$CUDA_HOME CUDA_SDK=$CUDA_HOME CUDACXX=$CUDA_HOME/bin/nvcc
+export UMD_PLATFORM_TYPE=1 HGGC_DRIVER_CANDIDATE=UMD NCCL_PATH=$PCCL_PATH/nccl_wrapper
+export LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/z3/lib:/usr/local/lib/python3.12/site-packages/torch/lib:/usr/local/lib/python3.12/site-packages/torchcodec:/usr/local/lib
+source "$PPU_SDK/envsetup.sh"
+source "$PCCL_PATH/envsetup.sh"
+export PATH=/opt/nebula/bin:/opt/xengine/bin:$PATH
+export PYTHONPATH="$XENGINE_WORKER_ROOT:$XENGINE_WORKER_ROOT/third_party/evokernels-0.2.9-py3-none-any.whl"
+unset NEBULA_AUTH_DISABLED NEBULA_DEV_AUTH_DISABLED
+# Gateway quotas are per principal. Probes must not consume the client's quota.
+health_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+(umask 077; printf '%s' "$health_token" >/run/nebula-health-token)
+export NEBULA_AUTH_TOKENS="$NEBULA_TOKEN:viewer,$health_token:viewer" NEBULA_REQUEST_TIMEOUT_SECS=600
+unset NEBULA_TOKEN
+exec nebula up --gateway-port 8081 --xengine-model "$MODEL_UID" --startup-max-us-per-token 5000 --launch-xengine \
+    --model-dir /weights --world-size "$WORLD_SIZE" --python /usr/local/bin/python3 \
+    --worker-root "$XENGINE_WORKER_ROOT" --max-model-len "${MAX_MODEL_LEN:-131072}" \
+    --max-seqs "${MAX_SEQS:-64}" --max-step-tokens 16384 --max-prefill-chunk 16384 \
+    --num-kv-pages "${NUM_KV_PAGES:-20480}" --gpu-memory-utilization 0.90 \
+    --enable-prefix-caching --speculative-method mtp --num-speculative-tokens "${DRAFT_DEPTH:-3}" --ready-timeout-secs 1800
