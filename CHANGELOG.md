@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file.
 The format is based on Keep a Changelog.
 
 ## [Unreleased]
+### Added
+- `nebula up --launch-xengine` starts and supervises a loopback XEngine process. The combined ZW810E image uses this mode with an authenticated gateway and a locally mounted licensed SAIL runtime.
 
 ## [3.0.0] - 2026-12-22
 

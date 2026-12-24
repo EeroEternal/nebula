@@ -70,17 +70,27 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
             gateway_port,
             auth_disabled,
             xengine_url,
+            launch_xengine,
             xengine_model,
         } => {
-            serve_cmd::run_up_command(
+            let source = xengine_url.or_else(|| {
+                (!launch_xengine.is_empty()).then(|| "http://127.0.0.1:8000".to_owned())
+            });
+            let stack = serve_cmd::run_up_command(
                 data_dir,
                 meta_port,
                 scheduler_port,
                 gateway_port,
                 auth_disabled,
-                xengine_url.zip(xengine_model),
-            )
-            .await?;
+                source.zip(xengine_model.clone()),
+            );
+            if launch_xengine.is_empty() {
+                stack.await?;
+            } else {
+                let model =
+                    xengine_model.ok_or_else(|| CliError::general("missing --xengine-model"))?;
+                xengine::run_local(&model, &launch_xengine, stack).await?;
+            }
         }
         Command::Completions { shell } => {
             use std::io::Write;

@@ -117,10 +117,18 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         auth_disabled: bool,
         /// Attach one externally managed XEngine server to the in-memory stack.
-        #[arg(long, requires = "xengine_model", conflicts_with = "data_dir")]
+        #[arg(
+            long,
+            group = "engine_source",
+            requires = "xengine_model",
+            conflicts_with = "data_dir"
+        )]
         xengine_url: Option<String>,
+        /// Start xe-server on loopback port 8000. Put its serve arguments last.
+        #[arg(long, group = "engine_source", requires = "xengine_model", conflicts_with = "data_dir", num_args = 1.., allow_hyphen_values = true)]
+        launch_xengine: Vec<String>,
         /// Exact --served-model-name exposed by the attached XEngine.
-        #[arg(long, requires = "xengine_url")]
+        #[arg(long, requires = "engine_source")]
         xengine_model: Option<String>,
     },
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
@@ -508,4 +516,34 @@ pub enum ModelCommand {
         #[arg(long, default_value_t = 120)]
         timeout: u64,
     },
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[test]
+    fn local_engine_requires_model_and_excludes_external_attachment() {
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(["nebula", "up"].into_iter().chain(args.iter().copied()))
+        };
+        let launch = ["--launch-xengine", "--model-dir", "/weights"];
+        assert!(parse(&launch).is_err());
+        let mut args = vec!["--xengine-model", "chat"];
+        args.extend(launch);
+        let parsed = parse(&args).expect("local launch");
+        assert!(
+            matches!(parsed.command, Command::Up { launch_xengine, .. } if launch_xengine == ["--model-dir", "/weights"])
+        );
+        args.splice(0..0, ["--xengine-url", "http://127.0.0.1:8000"]);
+        assert!(parse(&args).is_err());
+        assert!(parse(&[
+            "--xengine-model",
+            "chat",
+            "--xengine-url",
+            "http://localhost:8000"
+        ])
+        .is_ok());
+        assert!(parse(&[]).is_ok());
+    }
 }

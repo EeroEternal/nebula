@@ -10,6 +10,40 @@ use control::now_ms;
 
 const TTL_MS: u64 = 15_000;
 
+pub async fn run_local(
+    model: &str,
+    args: &[String],
+    stack: impl std::future::Future<Output = CliResult>,
+) -> CliResult {
+    derive_model_uid(model)?;
+    let mut engine = tokio::process::Command::new("xe-server");
+    engine
+        .args([
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8000",
+            "--served-model-name",
+            model,
+        ])
+        .args(args)
+        .kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        if name.as_encoded_bytes().starts_with(b"NEBULA_") {
+            engine.env_remove(name);
+        }
+    }
+    let mut child = engine.spawn()?;
+    tokio::select! {
+        status = child.wait() => Err(CliError::general(format!("local XEngine exited with {}", status?))),
+        result = stack => {
+            child.kill().await?;
+            result
+        }
+    }
+}
+
 pub struct Attachment {
     base: String,
     model_uid: String,
