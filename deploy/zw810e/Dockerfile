@@ -22,6 +22,7 @@ ENV LD_LIBRARY_PATH=/usr/local/lib PATH="/opt/nebula/bin:/opt/xengine/bin:${PATH
     NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo
 RUN --network=none nebula version && nebula up --help | grep -q -- '--launch-xengine' && \
     xe-server serve --help >/dev/null && cd /opt/xengine/worker/third_party && sha256sum -c evokernels.sha256
+RUN mkdir -p /etc/alternatives && ln -s /usr/bin/gcc /etc/alternatives/cc && ln -s /usr/bin/g++ /etc/alternatives/c++
 WORKDIR /opt/nebula
 EXPOSE 8081
 STOPSIGNAL SIGINT
