@@ -35,20 +35,35 @@ pub async fn run_local(
             engine.env_remove(name);
         }
     }
+    let qualification = startup_limit
+        .map(|limit| {
+            Attachment::new("http://127.0.0.1:8000", model.to_owned()).map(|probe| (limit, probe))
+        })
+        .transpose()?;
     let mut child = engine.spawn()?;
-    if let Some(limit) = startup_limit {
-        let probe = Attachment::new("http://127.0.0.1:8000", model.to_owned())?;
+    if let Some((limit, probe)) = qualification {
         for attempt in 1..=2 {
             let samples = tokio::select! {
                 status = child.wait() => return Err(CliError::general(format!("XEngine exited during qualification: {}", status?))),
-                result = probe.startup_samples() => result?,
+                signal = tokio::signal::ctrl_c() => {
+                    stop_engine(&mut child).await?;
+                    signal?;
+                    return Ok(());
+                }
+                result = probe.startup_samples() => match result {
+                    Ok(samples) => samples,
+                    Err(error) => {
+                        stop_engine(&mut child).await?;
+                        return Err(error);
+                    }
+                },
             };
             let median = startup_median(samples);
             eprintln!("XEngine startup attempt={attempt} samples_us_per_token={samples:?} median={median} limit={limit}");
             if median <= u128::from(limit.get()) {
                 break;
             }
-            stop_slow_engine(&mut child).await?;
+            stop_engine(&mut child).await?;
             if attempt == 2 {
                 return Err(CliError::general(
                     "XEngine missed startup latency limit twice",
@@ -61,7 +76,7 @@ pub async fn run_local(
     tokio::select! {
         status = child.wait() => Err(CliError::general(format!("local XEngine exited with {}", status?))),
         result = stack => {
-            child.kill().await?;
+            stop_engine(&mut child).await?;
             result
         }
     }
@@ -72,22 +87,29 @@ fn startup_median(mut samples: [u128; 3]) -> u128 {
     samples[1]
 }
 
-async fn stop_slow_engine(child: &mut tokio::process::Child) -> CliResult {
+async fn stop_engine(child: &mut tokio::process::Child) -> CliResult {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
     let pid = child
         .id()
         .ok_or_else(|| CliError::general("local engine already exited"))?;
     // SIGTERM allows XEngine to drain its worker group before reacquiring PPU memory.
-    let status = tokio::process::Command::new("/usr/bin/kill")
+    let sent = tokio::process::Command::new("/usr/bin/kill")
         .args(["-TERM", &pid.to_string()])
         .status()
-        .await?;
-    if !status.success() {
-        return Err(CliError::general("failed to stop slow local engine"));
-    }
-    tokio::time::timeout(Duration::from_secs(45), child.wait())
         .await
-        .map_err(|_| CliError::general("slow local engine did not stop"))??;
-    Ok(())
+        .is_ok_and(|status| status.success());
+    if sent {
+        if let Ok(status) = tokio::time::timeout(Duration::from_secs(45), child.wait()).await {
+            status?;
+            return Ok(());
+        }
+    }
+    child.kill().await?;
+    Err(CliError::general(
+        "forced local engine termination after graceful stop failed",
+    ))
 }
 
 pub struct Attachment {
@@ -205,28 +227,44 @@ impl Attachment {
         Ok(samples)
     }
 
-    async fn probe_get(&self, path: &str) -> reqwest::Result<reqwest::Response> {
+    async fn probe_get(&self, path: &str) -> reqwest::Result<(reqwest::StatusCode, Vec<u8>)> {
         let url = format!("{}{path}", self.base);
-        match self.client.get(&url).send().await {
-            Err(error) if error.is_timeout() || error.is_connect() || error.is_request() => {
+        let fetch = || async {
+            let response = self.client.get(&url).send().await?;
+            let status = response.status();
+            let bytes = if status == 200 && path == "/v1/models" {
+                response.bytes().await?.to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok::<_, reqwest::Error>((status, bytes))
+        };
+        match fetch().await {
+            Err(error)
+                if error.is_timeout()
+                    || error.is_connect()
+                    || error.is_request()
+                    || error.is_body()
+                    || error.is_decode() =>
+            {
                 tracing::warn!(
                     path,
                     timeout = error.is_timeout(),
                     "retrying XEngine transport failure"
                 );
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                self.client.get(url).send().await
+                fetch().await
             }
             result => result,
         }
     }
 
     async fn probe(&self) -> anyhow::Result<()> {
-        let ready = self.probe_get("/ready").await?;
-        anyhow::ensure!(ready.status() == 200, "XEngine is not ready");
-        let response = self.probe_get("/v1/models").await?;
-        anyhow::ensure!(response.status() == 200, "XEngine catalog unavailable");
-        let catalog: serde_json::Value = response.json().await?;
+        let (ready, _) = self.probe_get("/ready").await?;
+        anyhow::ensure!(ready == 200, "XEngine is not ready");
+        let (status, body) = self.probe_get("/v1/models").await?;
+        anyhow::ensure!(status == 200, "XEngine catalog unavailable");
+        let catalog: serde_json::Value = serde_json::from_slice(&body)?;
         anyhow::ensure!(
             catalog["data"].as_array().is_some_and(|models| models
                 .iter()
@@ -414,11 +452,42 @@ mod tests {
             Ok::<_, std::io::Error>(())
         });
         let engine = Attachment::new(&base, "chat".into())?;
-        assert_eq!(engine.probe_get("/ready").await?.status(), 200);
-        assert_eq!(engine.probe_get("/ready").await?.status(), 503);
-        assert_eq!(engine.probe_get("/ready").await?.status(), 200);
+        assert_eq!(engine.probe_get("/ready").await?.0, 200);
+        assert_eq!(engine.probe_get("/ready").await?.0, 503);
+        assert_eq!(engine.probe_get("/ready").await?.0, 200);
         server.await.expect("probe server")?;
         assert!(engine.probe_get("/ready").await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_read_retries_truncated_body_once() -> CliResult {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let engine = Attachment::new(&format!("http://{}", listener.local_addr()?), "chat".into())?;
+        let server = tokio::spawn(async move {
+            for body in ["{", "{}"] {
+                let (mut conn, _) = listener.accept().await?;
+                let mut buf = [0; 1024];
+                let mut used = 0;
+                while !buf[..used].ends_with(b"\r\n\r\n") {
+                    let n = conn.read(&mut buf[used..]).await?;
+                    assert!(n > 0);
+                    used += n;
+                }
+                conn.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{body}"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+                conn.shutdown().await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        assert_eq!(engine.probe_get("/v1/models").await?.1, b"{}");
+        server.await.expect("catalog server")?;
         Ok(())
     }
 
