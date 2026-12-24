@@ -31,4 +31,4 @@ exec nebula up --gateway-port 8081 --xengine-model "$MODEL_UID" --startup-max-us
     --worker-root "$XENGINE_WORKER_ROOT" --max-model-len "${MAX_MODEL_LEN:-131072}" \
     --max-seqs "${MAX_SEQS:-64}" --max-step-tokens 16384 --max-prefill-chunk 16384 \
     --num-kv-pages "${NUM_KV_PAGES:-20480}" --gpu-memory-utilization 0.90 \
-    --enable-prefix-caching --speculative-method mtp --num-speculative-tokens 3 --ready-timeout-secs 1800
+    --enable-prefix-caching --speculative-method mtp --num-speculative-tokens "${DRAFT_DEPTH:-3}" --ready-timeout-secs 1800

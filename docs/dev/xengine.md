@@ -22,3 +22,11 @@ Node 启动参数使用 `--xengine-bin`（默认 `xe-server serve`）、`--xengi
 ## 构建镜像
 
 执行 `scripts/build_cli_image.sh nebula:local`。脚本按 Cargo.lock 准备临时依赖目录，编译阶段禁用网络。基础镜像及 Debian 包需要可用的镜像源。若 Cargo 缓存已经完整，可设置 `CARGO_NET_OFFLINE=true`。脚本仅在本机生成镜像。
+
+### ZW810E 本地引擎的启动检查
+
+一体化镜像启动本地 XEngine 时使用 `--startup-max-us-per-token 5000`。只有本地引擎通过就绪和模型归属检查后，Nebula 才向回环地址连续发送三个合成请求。每个请求关闭思考，以贪心方式生成 384 个 token。取三次完整请求耗时除以输出数的中位数，包含分词、首 token 和返回开销。不要将该数值与流式 TPOT 直接比较。
+
+超过阈值时，Nebula 先向本地子进程发送 SIGTERM，最多等待 45 秒。子进程退出后只重启一次。再次超限、响应不完整或子进程无法按时停止时，网关不开启。排查时查找启动日志中的 `samples_us_per_token`、`median` 和 `limit`。外接服务不执行这项检查。
+
+默认 MTP 深度为 3。在同一模型与卡组上对照测试时可以通过容器环境变量 `DRAFT_DEPTH=2` 选择两步草稿。保留全部并发和采样参数，同时比较输出吞吐、TTFT、TPOT、显存及探活。调整草稿长度会改变推测解码的工作量。
