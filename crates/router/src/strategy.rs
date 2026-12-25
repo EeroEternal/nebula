@@ -463,6 +463,37 @@ mod tests {
     }
 
     #[test]
+    fn congested_warm_owner_prefers_warm_replica_over_cold_least_loaded() {
+        // The spillover path used to delegate to `LeastPending`, which would have
+        // picked the idle but cold replica. Affinity is only worth keeping if the
+        // replica we move to can actually serve a warm prefix.
+        let seed = 314;
+        let ids = [0u32, 1, 2];
+        let owner = owner_id(seed, &ids);
+        let others: Vec<u32> = ids.iter().copied().filter(|&id| id != owner).collect();
+        let cold_idle = others[0];
+        let warm_busy = others[1];
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                if id == owner {
+                    stats(id, 8, Some(0.2), Some(0.9), Some(256.0))
+                } else if id == cold_idle {
+                    stats(id, 0, Some(0.2), Some(0.01), Some(256.0))
+                } else {
+                    stats(id, 3, Some(0.2), Some(0.9), Some(256.0))
+                }
+            })
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+
+        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, warm_busy);
+    }
+
+    #[test]
     fn all_cold_falls_back_to_least_pending() {
         let seed = 99;
         let ids = [0u32, 1, 2];

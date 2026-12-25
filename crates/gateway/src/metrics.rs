@@ -639,3 +639,24 @@ pub async fn track_requests(
 
     Ok(resp)
 }
+
+#[cfg(test)]
+mod tests {
+    /// The APC spillover counters are rendered by two independent handlers
+    /// (standalone router and embedded gateway). Pin the gateway one so a future
+    /// edit cannot silently drop the series from `nebula up` deployments.
+    #[test]
+    fn router_metrics_render_apc_spillover_counters() {
+        let router = router::Router::new();
+        let body = super::render_router_metrics(router.as_ref());
+        assert!(
+            body.contains("# TYPE nebula_router_prefix_cold_spillover_total counter"),
+            "missing TYPE line for prefix_cold_spillover_total:\n{body}"
+        );
+        assert!(
+            body.contains("nebula_router_prefix_cold_spillover_total "),
+            "missing sample for prefix_cold_spillover_total:\n{body}"
+        );
+        assert!(body.contains("nebula_router_session_affinity_spillover_total "));
+    }
+}
