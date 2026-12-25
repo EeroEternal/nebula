@@ -93,6 +93,7 @@ def run_conversation(conv_idx: int, args: argparse.Namespace) -> list[dict[str, 
             args.api_key or None,
             args.timeout_s,
             extra_headers=extra,
+            chat_completions=True,
         )
         row["conv"] = conv_idx
         row["turn"] = turn
@@ -449,7 +450,13 @@ def parse_args() -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     ap.add_argument("--gateway-url", default="http://127.0.0.1:8081")
-    ap.add_argument("--completions-url", default="", help="Override the full /v1/completions URL")
+    ap.add_argument(
+        "--chat-completions-url",
+        "--completions-url",
+        dest="completions_url",
+        default="",
+        help="Override the full /v1/chat/completions URL (--completions-url is a legacy alias)",
+    )
     ap.add_argument(
         "--metrics-url", default="", help="Router/gateway /metrics URL (default: <gateway>/metrics)"
     )
@@ -487,7 +494,9 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
-    args.completions_url = args.completions_url or f"{args.gateway_url.rstrip('/')}/v1/completions"
+    args.completions_url = (
+        args.completions_url or f"{args.gateway_url.rstrip('/')}/v1/chat/completions"
+    )
     args.metrics_url = args.metrics_url or f"{args.gateway_url.rstrip('/')}/metrics"
     args.engine_metrics = [u.strip() for u in args.engine_metrics.split(",") if u.strip()]
     args.strategies = [s.strip() for s in args.strategies.split(",") if s.strip()]
