@@ -80,6 +80,7 @@ pub fn parse_xengine_metrics_text(
         prompt_cache_hit_rate: None,
         kv_cache_usage,
         prefix_cache_queries_total: diag.prefix_cache_queries_total,
+        prefix_cache_hits_total: diag.prefix_cache_hits_total,
         num_preemptions_total: diag.num_preemptions_total.map(|v| v as u64),
     }
 }

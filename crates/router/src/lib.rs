@@ -1,3 +1,4 @@
+pub mod apc;
 pub mod args;
 pub mod first_byte;
 pub mod handlers;
@@ -18,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use common::{EndpointInfo, EndpointStats, EndpointStatus, ExecutionContext};
 use dashmap::DashMap;
 
+use crate::apc::{ApcHealth, ApcTracker};
 use crate::strategy::{seed_from_bytes, Candidate, LeastPending, RoutingStrategy};
 
 const DEFAULT_STATS_MAX_AGE_MS: u64 = 15_000;
@@ -47,6 +49,8 @@ struct SessionAnchor {
 pub struct Router {
     endpoints: DashMap<(String, u32), EndpointInfo>,
     stats: DashMap<(String, u32), EndpointStats>,
+    /// Windowed APC health derived from consecutive stats scrapes.
+    apc: ApcTracker,
     plan_versions: DashMap<String, u64>,
     /// `model_name` -> `model_uid`
     name_to_uid: DashMap<String, String>,
@@ -103,6 +107,7 @@ impl Router {
         Self {
             endpoints: DashMap::new(),
             stats: DashMap::new(),
+            apc: ApcTracker::from_env(),
             plan_versions: DashMap::new(),
             name_to_uid: DashMap::new(),
             uid_to_name: DashMap::new(),
@@ -164,12 +169,14 @@ impl Router {
     }
 
     pub fn upsert_stats(&self, stats: EndpointStats) {
+        self.apc.observe(&stats);
         self.stats
             .insert((stats.model_uid.clone(), stats.replica_id), stats);
     }
 
     pub fn remove_stats(&self, model_uid: &str, replica_id: u32) {
         self.stats.remove(&(model_uid.to_string(), replica_id));
+        self.apc.remove(model_uid, replica_id);
     }
 
     pub fn replace_all_stats(&self, items: Vec<EndpointStats>) {
@@ -440,6 +447,13 @@ impl Router {
             .zip(owned_stats.iter())
             .map(|(endpoint, stats)| Candidate {
                 endpoint,
+                // Stale or missing stats also invalidate the APC window: acting on an
+                // old verdict would be worse than having no signal at all.
+                apc: if stats.is_some() {
+                    self.apc.health(&endpoint.model_uid, endpoint.replica_id)
+                } else {
+                    ApcHealth::default()
+                },
                 stats: stats.as_ref(),
             })
             .collect();
@@ -466,13 +480,11 @@ impl Router {
                         // engine still reports a warm APC cache; a cold or KV-full
                         // anchor would force a full re-prefill anyway.
                         let anchor_warm = match self.strategy.anchor_health_gate() {
-                            Some(gate) => cand.stats.is_none_or(|s| {
-                                !crate::strategy::prefix_cache_is_cold(
-                                    s,
-                                    gate.min_hit_rate,
-                                    gate.kv_max,
-                                )
-                            }),
+                            Some(gate) => !crate::strategy::replica_cache_is_cold(
+                                cand.stats,
+                                &cand.apc,
+                                gate.kv_max,
+                            ),
                             None => true,
                         };
                         if anchor_warm
@@ -561,6 +573,11 @@ impl Router {
     pub fn prefix_cold_spillover_total(&self) -> u64 {
         crate::strategy::PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed)
     }
+
+    /// Per-replica windowed APC assessment, for observability.
+    pub fn apc_snapshot(&self) -> Vec<(String, u32, ApcHealth)> {
+        self.apc.snapshot()
+    }
 }
 
 #[cfg(test)]
@@ -598,8 +615,30 @@ mod tests {
             prompt_cache_hit_rate: None,
             kv_cache_usage: Some(kv),
             prefix_cache_queries_total: None,
+            prefix_cache_hits_total: None,
             num_preemptions_total: None,
         }
+    }
+
+    /// Drive the APC tracker with cumulative counters, one call per scrape window.
+    fn scrape_apc(
+        router: &Router,
+        model_uid: &str,
+        replica_id: u32,
+        queries: f64,
+        hits: f64,
+        pending: u64,
+        kv: f64,
+    ) {
+        let mut stats = ep_stats(model_uid, replica_id, pending, kv);
+        stats.prefix_cache_queries_total = Some(queries);
+        stats.prefix_cache_hits_total = Some(hits);
+        stats.prefix_cache_hit_rate = if queries > 0.0 {
+            Some(hits / queries)
+        } else {
+            None
+        };
+        router.upsert_stats(stats);
     }
 
     #[test]
@@ -659,8 +698,19 @@ mod tests {
         let router = Router::with_strategy(strat);
         router.upsert_endpoint(ready_ep("qwen", 0, 8000));
         router.upsert_endpoint(ready_ep("qwen", 1, 8001));
-        router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
-        router.upsert_stats(ep_stats("qwen", 1, 5, 0.1));
+        // Two scrapes establish a healthy ~90% windowed baseline on both replicas.
+        for id in 0..2 {
+            scrape_apc(&router, "qwen", id, 0.0, 0.0, 0, 0.1);
+            scrape_apc(
+                &router,
+                "qwen",
+                id,
+                4096.0,
+                3686.0,
+                if id == 0 { 0 } else { 5 },
+                0.1,
+            );
+        }
 
         let ctx = ExecutionContext {
             session_id: Some("sess-cold".into()),
@@ -670,13 +720,10 @@ mod tests {
         let other = if first == 0 { 1 } else { 0 };
         assert_eq!(router.session_affinity_hit_total(), 0);
 
-        // The anchor is still the least loaded replica, but its APC report says the
-        // prefix cache has gone cold. Prefix affinity must not keep pinning to it.
-        let mut cold = ep_stats("qwen", first, 0, 0.2);
-        cold.prefix_cache_hit_rate = Some(0.02);
-        cold.prefix_cache_queries_total = Some(4096.0);
-        router.upsert_stats(cold);
-        router.upsert_stats(ep_stats("qwen", other, 0, 0.2));
+        // The anchor is still the least loaded replica, but its latest APC window
+        // served zero cached tokens: the prefix it was pinned for is gone.
+        scrape_apc(&router, "qwen", first, 8192.0, 3686.0, 0, 0.2);
+        scrape_apc(&router, "qwen", other, 8192.0, 7372.0, 0, 0.2);
 
         let spilled = router.route(&ctx, "qwen", None).unwrap();
         assert_eq!(spilled.replica_id, other);
@@ -686,24 +733,33 @@ mod tests {
 
     #[test]
     fn cold_session_anchor_still_sticks_under_load_balancing_strategies() {
-        // `least_pending` has no APC gate, so its stickiness must stay unchanged.
+        // `least_pending` has no APC gate, so its stickiness must stay unchanged
+        // even when the tracker reports a collapsed window.
         let router = Router::new();
         router.upsert_endpoint(ready_ep("qwen", 0, 8000));
         router.upsert_endpoint(ready_ep("qwen", 1, 8001));
-        router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
-        router.upsert_stats(ep_stats("qwen", 1, 5, 0.1));
+        for id in 0..2 {
+            scrape_apc(&router, "qwen", id, 0.0, 0.0, 0, 0.1);
+            scrape_apc(
+                &router,
+                "qwen",
+                id,
+                4096.0,
+                3686.0,
+                if id == 0 { 0 } else { 5 },
+                0.1,
+            );
+        }
 
         let ctx = ExecutionContext {
             session_id: Some("sess-lb".into()),
             ..Default::default()
         };
         let first = router.route(&ctx, "qwen", None).unwrap().replica_id;
-
-        let mut cold = ep_stats("qwen", first, 0, 0.2);
-        cold.prefix_cache_hit_rate = Some(0.02);
-        cold.prefix_cache_queries_total = Some(4096.0);
-        router.upsert_stats(cold);
-        router.upsert_stats(ep_stats("qwen", if first == 0 { 1 } else { 0 }, 0, 0.2));
+        let other = if first == 0 { 1 } else { 0 };
+        scrape_apc(&router, "qwen", first, 8192.0, 3686.0, 0, 0.2);
+        scrape_apc(&router, "qwen", other, 8192.0, 7372.0, 0, 0.2);
+        assert!(router.apc.health("qwen", first).cold);
 
         assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, first);
         assert_eq!(router.session_affinity_hit_total(), 1);

@@ -2,26 +2,25 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use common::{EndpointInfo, EndpointStats};
 
+use crate::apc::ApcHealth;
+
 static P2C_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Number of prefix-affinity selections that abandoned the Rendezvous owner
 /// because its local prefix cache looked cold or its KV pool looked full.
 pub static PREFIX_COLD_SPILLOVER_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Owner replicas whose prefix-cache hit rate is below this are treated as
-/// having lost the warm prefix they were chosen for.
-const DEFAULT_PREFIX_MIN_HIT_RATE: f64 = 0.4;
 /// Owner replicas whose KV occupancy is at or above this are treated as full:
 /// new requests would evict the prefix they depend on.
 const DEFAULT_PREFIX_OWNER_KV_MAX: f64 = 0.95;
-/// Cumulative prefix-cache queries below this are too few to trust a hit rate
-/// (a freshly started replica reports 0% until it serves a warm request).
-const MIN_PREFIX_QUERIES_FOR_HIT_RATE: f64 = 16.0;
 
 /// A candidate endpoint paired with its freshest optional stats.
 pub struct Candidate<'a> {
     pub endpoint: &'a EndpointInfo,
     pub stats: Option<&'a EndpointStats>,
+    /// Windowed APC assessment from [`crate::apc::ApcTracker`]. The default means
+    /// "no evidence" and is never treated as cold.
+    pub apc: ApcHealth,
 }
 
 /// Deterministic SplitMix64 Rendezvous (HRW) score for `(seed, replica_id)`.
@@ -52,7 +51,6 @@ pub fn seed_from_bytes(parts: &[&[u8]]) -> u64 {
 /// warm on one replica need this; pure load balancers keep raw stickiness.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnchorHealthGate {
-    pub min_hit_rate: f64,
     pub kv_max: f64,
 }
 
@@ -106,7 +104,7 @@ fn load_score(c: &Candidate<'_>) -> (u64, u64) {
     }
 }
 
-fn env_f64(name: &str, default: f64) -> f64 {
+pub(crate) fn env_f64(name: &str, default: f64) -> f64 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
@@ -114,23 +112,16 @@ fn env_f64(name: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
-/// Whether a replica's local prefix cache is too cold or too full to keep
-/// serving as the affinity owner for its current request mix.
+/// Whether a replica is a bad place to keep an affinity owner: either its KV pool
+/// is full, or its windowed APC hit rate collapsed against its own baseline.
 ///
-/// A missing metric is never treated as zero: engines that do not expose a
-/// prefix-cache hit rate simply keep the old pending-only behaviour.
-pub fn prefix_cache_is_cold(stats: &EndpointStats, min_hit_rate: f64, kv_max: f64) -> bool {
-    let hit_rate_is_cold = stats.prefix_cache_hit_rate.is_some_and(|hit| {
-        hit.is_finite()
-            && stats
-                .prefix_cache_queries_total
-                .is_none_or(|queries| queries >= MIN_PREFIX_QUERIES_FOR_HIT_RATE)
-            && hit < min_hit_rate
-    });
+/// Missing evidence is never treated as zero. Engines without APC counters, and
+/// replicas whose stats are stale, keep the old pending-only behaviour.
+pub fn replica_cache_is_cold(stats: Option<&EndpointStats>, apc: &ApcHealth, kv_max: f64) -> bool {
     let kv_is_full = stats
-        .kv_cache_usage
+        .and_then(|s| s.kv_cache_usage)
         .is_some_and(|kv| kv.is_finite() && kv >= kv_max);
-    hit_rate_is_cold || kv_is_full
+    kv_is_full || apc.cold
 }
 
 /// Picks the candidate with lowest `(pending_requests, kv_cache_usage)`.
@@ -191,13 +182,13 @@ impl RoutingStrategy for P2c {
 /// Lightweight Rendezvous prefix affinity with load-bounded spillover.
 ///
 /// Maps each prompt prefix seed to a primary owner replica (highest Rendezvous score)
-/// so XEngine's local APC stays hot, while spilling over to the least-loaded replica
-/// whenever the owner is significantly more congested than the cluster minimum, or
-/// whenever the owner's own APC report shows its prefix cache has gone cold or its
-/// KV pool is full.
+/// so XEngine's local APC stays hot, while spilling over to the least-loaded warm
+/// replica whenever the owner is significantly more congested than the cluster
+/// minimum, its KV pool is full, or its *windowed* APC hit rate collapsed against
+/// its own baseline (see [`crate::apc`]). Replicas without APC evidence are never
+/// treated as cold.
 pub struct PrefixAffinity {
     owner_load_slack: u64,
-    min_hit_rate: f64,
     owner_kv_max: f64,
 }
 
@@ -209,21 +200,20 @@ impl Default for PrefixAffinity {
             .unwrap_or(4);
         Self {
             owner_load_slack: slack,
-            min_hit_rate: env_f64("NEBULA_PREFIX_MIN_HIT_RATE", DEFAULT_PREFIX_MIN_HIT_RATE),
             owner_kv_max: env_f64("NEBULA_PREFIX_OWNER_KV_MAX", DEFAULT_PREFIX_OWNER_KV_MAX),
         }
     }
 }
 
 impl PrefixAffinity {
-    fn owner_is_warm(&self, stats: Option<&EndpointStats>) -> bool {
-        stats.is_none_or(|s| !prefix_cache_is_cold(s, self.min_hit_rate, self.owner_kv_max))
+    fn owner_is_warm(&self, candidate: &Candidate<'_>) -> bool {
+        !replica_cache_is_cold(candidate.stats, &candidate.apc, self.owner_kv_max)
     }
 
     /// Whether this selection actually left a cold owner. When every replica is
     /// cold the fallback can still land back on the owner, which is not a spillover.
     fn counts_as_cold_spillover(&self, owner: &Candidate<'_>, chosen: &EndpointInfo) -> bool {
-        !self.owner_is_warm(owner.stats) && chosen.replica_id != owner.endpoint.replica_id
+        !self.owner_is_warm(owner) && chosen.replica_id != owner.endpoint.replica_id
     }
 }
 
@@ -234,7 +224,6 @@ impl RoutingStrategy for PrefixAffinity {
 
     fn anchor_health_gate(&self) -> Option<AnchorHealthGate> {
         Some(AnchorHealthGate {
-            min_hit_rate: self.min_hit_rate,
             kv_max: self.owner_kv_max,
         })
     }
@@ -259,13 +248,13 @@ impl RoutingStrategy for PrefixAffinity {
             .iter()
             .max_by_key(|c| rendezvous_score(seed, c.endpoint.replica_id))?;
         let owner_pending = owner.stats.map(|s| s.pending_requests).unwrap_or(0);
-        let owner_warm = self.owner_is_warm(owner.stats);
+        let owner_warm = self.owner_is_warm(owner);
         if owner_warm && owner_pending <= min_pending.saturating_add(self.owner_load_slack) {
             return Some(owner.endpoint);
         }
         let chosen = candidates
             .iter()
-            .filter(|c| self.owner_is_warm(c.stats))
+            .filter(|c| self.owner_is_warm(c))
             .min_by_key(|c| (load_score(c), c.endpoint.replica_id))
             .map(|c| c.endpoint)
             .or_else(|| LeastPending.select(candidates, None));
@@ -317,13 +306,7 @@ mod tests {
         }
     }
 
-    fn stats(
-        replica_id: u32,
-        pending: u64,
-        kv: Option<f64>,
-        hit_rate: Option<f64>,
-        queries: Option<f64>,
-    ) -> EndpointStats {
+    fn stats(replica_id: u32, pending: u64, kv: Option<f64>) -> EndpointStats {
         EndpointStats {
             model_uid: "qwen".into(),
             replica_id,
@@ -331,18 +314,14 @@ mod tests {
             pending_requests: pending,
             waiting_requests: Some(pending),
             running_requests: Some(0),
-            prefix_cache_hit_rate: hit_rate,
-            prompt_cache_hit_rate: None,
             kv_cache_usage: kv,
-            prefix_cache_queries_total: queries,
-            num_preemptions_total: None,
+            ..Default::default()
         }
     }
 
     fn strat() -> PrefixAffinity {
         PrefixAffinity {
             owner_load_slack: 1,
-            min_hit_rate: 0.4,
             owner_kv_max: 0.95,
         }
     }
@@ -353,36 +332,45 @@ mod tests {
             .unwrap()
     }
 
+    /// `apc_cold[i]` is the verdict the tracker would have produced for replica i.
     fn candidates<'a>(
         endpoints: &'a [EndpointInfo],
         stats: &'a [EndpointStats],
+        apc_cold: &[bool],
     ) -> Vec<Candidate<'a>> {
         endpoints
             .iter()
             .zip(stats.iter())
-            .map(|(endpoint, stats)| Candidate {
+            .zip(apc_cold.iter())
+            .map(|((endpoint, stats), &cold)| Candidate {
                 endpoint,
                 stats: Some(stats),
+                apc: ApcHealth {
+                    cold,
+                    ..ApcHealth::default()
+                },
             })
             .collect()
     }
 
     #[test]
-    fn cold_detection_requires_enough_samples_and_trusts_explicit_hit_rate() {
-        let few_samples = stats(0, 0, Some(0.1), Some(0.05), Some(4.0));
-        assert!(!prefix_cache_is_cold(&few_samples, 0.4, 0.95));
+    fn kv_full_and_apc_cold_are_independent_triggers() {
+        let warm = ApcHealth::default();
+        let cold = ApcHealth {
+            cold: true,
+            ..ApcHealth::default()
+        };
+        let idle = stats(0, 0, Some(0.2));
+        let full = stats(0, 0, Some(0.99));
+        let nan_kv = stats(0, 0, Some(f64::NAN));
+        let unknown = stats(0, 0, None);
 
-        let enough_samples = stats(0, 0, Some(0.1), Some(0.05), Some(128.0));
-        assert!(prefix_cache_is_cold(&enough_samples, 0.4, 0.95));
-
-        let no_counter = stats(0, 0, Some(0.1), Some(0.05), None);
-        assert!(prefix_cache_is_cold(&no_counter, 0.4, 0.95));
-
-        let no_hit_rate = stats(0, 0, Some(0.1), None, None);
-        assert!(!prefix_cache_is_cold(&no_hit_rate, 0.4, 0.95));
-
-        let full_kv = stats(0, 0, Some(0.99), Some(0.9), Some(128.0));
-        assert!(prefix_cache_is_cold(&full_kv, 0.4, 0.95));
+        assert!(!replica_cache_is_cold(Some(&idle), &warm, 0.95));
+        assert!(replica_cache_is_cold(Some(&full), &warm, 0.95));
+        assert!(replica_cache_is_cold(Some(&idle), &cold, 0.95));
+        assert!(!replica_cache_is_cold(Some(&nan_kv), &warm, 0.95));
+        assert!(!replica_cache_is_cold(Some(&unknown), &warm, 0.95));
+        assert!(!replica_cache_is_cold(None, &warm, 0.95));
     }
 
     #[test]
@@ -396,16 +384,18 @@ mod tests {
         let stats: Vec<_> = ids
             .iter()
             .map(|&id| {
-                if id == owner {
-                    stats(id, 0, Some(0.2), Some(0.02), Some(256.0))
+                let pending = if id == owner {
+                    0
                 } else if id == warm {
-                    stats(id, 1, Some(0.2), Some(0.9), Some(256.0))
+                    1
                 } else {
-                    stats(id, 5, Some(0.5), Some(0.9), Some(256.0))
-                }
+                    5
+                };
+                stats(id, pending, Some(0.2))
             })
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let apc_cold: Vec<bool> = ids.iter().map(|&id| id == owner).collect();
+        let candidates = candidates(&endpoints, &stats, &apc_cold);
 
         let before = PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed);
         let chosen = strat().select(&candidates, Some(seed)).unwrap();
@@ -422,15 +412,9 @@ mod tests {
         let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
         let stats: Vec<_> = ids
             .iter()
-            .map(|&id| {
-                if id == owner {
-                    stats(id, 0, Some(0.2), Some(0.9), Some(256.0))
-                } else {
-                    stats(id, 2, Some(0.3), Some(0.9), Some(256.0))
-                }
-            })
+            .map(|&id| stats(id, if id == owner { 0 } else { 2 }, Some(0.2)))
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let candidates = candidates(&endpoints, &stats, &[false; 3]);
 
         let chosen = strat().select(&candidates, Some(seed)).unwrap();
         assert_eq!(chosen.replica_id, owner);
@@ -447,16 +431,17 @@ mod tests {
         let stats: Vec<_> = ids
             .iter()
             .map(|&id| {
-                if id == owner {
-                    stats(id, 0, Some(0.99), Some(0.9), Some(256.0))
+                let (pending, kv) = if id == owner {
+                    (0, 0.99)
                 } else if id == warm {
-                    stats(id, 1, Some(0.2), Some(0.9), Some(256.0))
+                    (1, 0.2)
                 } else {
-                    stats(id, 6, Some(0.4), Some(0.9), Some(256.0))
-                }
+                    (6, 0.4)
+                };
+                stats(id, pending, Some(kv))
             })
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let candidates = candidates(&endpoints, &stats, &[false; 3]);
 
         let chosen = strat().select(&candidates, Some(seed)).unwrap();
         assert_eq!(chosen.replica_id, warm);
@@ -478,16 +463,18 @@ mod tests {
         let stats: Vec<_> = ids
             .iter()
             .map(|&id| {
-                if id == owner {
-                    stats(id, 8, Some(0.2), Some(0.9), Some(256.0))
+                let pending = if id == owner {
+                    8
                 } else if id == cold_idle {
-                    stats(id, 0, Some(0.2), Some(0.01), Some(256.0))
+                    0
                 } else {
-                    stats(id, 3, Some(0.2), Some(0.9), Some(256.0))
-                }
+                    3
+                };
+                stats(id, pending, Some(0.2))
             })
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let apc_cold: Vec<bool> = ids.iter().map(|&id| id == cold_idle).collect();
+        let candidates = candidates(&endpoints, &stats, &apc_cold);
 
         let chosen = strat().select(&candidates, Some(seed)).unwrap();
         assert_eq!(chosen.replica_id, warm_busy);
@@ -507,10 +494,10 @@ mod tests {
                     1 => 1,
                     _ => 2,
                 };
-                stats(id, pending, Some(0.2), Some(0.01), Some(256.0))
+                stats(id, pending, Some(0.2))
             })
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let candidates = candidates(&endpoints, &stats, &[true; 3]);
 
         let chosen = strat().select(&candidates, Some(seed)).unwrap();
         assert_eq!(chosen.replica_id, 1);
@@ -529,10 +516,10 @@ mod tests {
                 // Every replica is cold; the owner also happens to be the least loaded,
                 // so the all-cold fallback lands back on it.
                 let pending = if id == owner { 0 } else { 9 };
-                stats(id, pending, Some(0.2), Some(0.01), Some(256.0))
+                stats(id, pending, Some(0.2))
             })
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let candidates = candidates(&endpoints, &stats, &[true; 3]);
         let owner_cand = candidates
             .iter()
             .find(|c| c.endpoint.replica_id == owner)
@@ -556,6 +543,7 @@ mod tests {
             .map(|endpoint| Candidate {
                 endpoint,
                 stats: None,
+                apc: ApcHealth::default(),
             })
             .collect();
 
@@ -569,9 +557,9 @@ mod tests {
         let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
         let stats: Vec<_> = ids
             .iter()
-            .map(|&id| stats(id, if id == 2 { 0 } else { 4 }, Some(0.2), None, None))
+            .map(|&id| stats(id, if id == 2 { 0 } else { 4 }, Some(0.2)))
             .collect();
-        let candidates = candidates(&endpoints, &stats);
+        let candidates = candidates(&endpoints, &stats, &[false; 3]);
 
         let chosen = strat().select(&candidates, None).unwrap();
         assert_eq!(chosen.replica_id, 2);
