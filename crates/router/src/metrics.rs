@@ -144,6 +144,8 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
          nebula_router_affinity_hit_total{{kind=\"session\"}} {}\n\
          nebula_router_affinity_hit_total{{kind=\"prefix_hint\"}} {}\n\
          nebula_router_session_affinity_spillover_total {}\n\
+         # HELP nebula_router_prefix_cold_spillover_total Prefix-affinity turns that escaped an owner whose APC report showed a cold prefix cache or a full KV pool.\n\
+         # TYPE nebula_router_prefix_cold_spillover_total counter\n\
          nebula_router_prefix_cold_spillover_total {}\n",
         m.requests_total.load(Ordering::Relaxed),
         m.requests_in_flight.load(Ordering::Relaxed),

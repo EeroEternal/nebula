@@ -185,6 +185,7 @@ impl Router {
             .map(|s| (s.model_uid.clone(), s.replica_id))
             .collect();
         self.stats.retain(|k, _| keep.contains(k));
+        self.apc.retain(&keep);
         for s in items {
             self.upsert_stats(s);
         }
@@ -571,7 +572,7 @@ impl Router {
     /// Prefix-affinity selections that left the Rendezvous owner because its APC
     /// report showed a cold prefix cache or a full KV pool.
     pub fn prefix_cold_spillover_total(&self) -> u64 {
-        crate::strategy::PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed)
+        self.strategy.prefix_cold_spillover_total()
     }
 
     /// Per-replica windowed APC assessment, for observability.
@@ -764,6 +765,23 @@ mod tests {
         assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, first);
         assert_eq!(router.session_affinity_hit_total(), 1);
         assert_eq!(router.session_affinity_spillover_total(), 0);
+    }
+
+    #[test]
+    fn full_stats_snapshot_prunes_apc_state_and_prevents_cross_instance_windows() {
+        let router = Router::new();
+        scrape_apc(&router, "qwen", 0, 0.0, 0.0, 0, 0.1);
+        scrape_apc(&router, "qwen", 0, 4096.0, 3686.0, 0, 0.1);
+        assert_eq!(router.apc_snapshot().len(), 1);
+
+        router.replace_all_stats(Vec::new());
+        assert!(router.apc_snapshot().is_empty());
+
+        // A new engine may reuse the replica ID and larger counter values. Its
+        // first scrape is only a new reference point, not a delta from the old one.
+        scrape_apc(&router, "qwen", 0, 8192.0, 7372.0, 0, 0.1);
+        assert_eq!(router.apc_snapshot().len(), 1);
+        assert_eq!(router.apc.health("qwen", 0), ApcHealth::default());
     }
 
     #[test]

@@ -17,6 +17,8 @@
 //! never shown a high hit rate is not punished for it; a replica that suddenly
 //! drops far below what it used to achieve is treated as cold.
 
+use std::collections::HashSet;
+
 use common::EndpointStats;
 use dashmap::DashMap;
 
@@ -114,6 +116,12 @@ impl ApcTracker {
         self.replicas.remove(&(model_uid.to_string(), replica_id));
     }
 
+    /// Drop replicas absent from a full stats snapshot. Otherwise a later replica
+    /// with the same ID could be differenced against a previous engine instance.
+    pub fn retain(&self, keep: &HashSet<(String, u32)>) {
+        self.replicas.retain(|key, _| keep.contains(key));
+    }
+
     /// Deterministic `(model_uid, replica_id, health)` view for `/metrics`.
     pub fn snapshot(&self) -> Vec<(String, u32, ApcHealth)> {
         let mut out: Vec<_> = self
@@ -125,19 +133,21 @@ impl ApcTracker {
         out
     }
 
-    /// Ingest one scrape. Engines that do not expose APC counters leave the
-    /// previous state untouched; routing then simply has no APC signal.
+    /// Ingest one scrape. Missing or invalid counters invalidate all previous APC
+    /// evidence: routing must not keep using a verdict that has no data support.
     pub fn observe(&self, stats: &EndpointStats) {
+        let key = (stats.model_uid.clone(), stats.replica_id);
         let (Some(queries), Some(hits)) = (
             stats.prefix_cache_queries_total,
             stats.prefix_cache_hits_total,
         ) else {
+            self.replicas.remove(&key);
             return;
         };
         if !queries.is_finite() || !hits.is_finite() {
+            self.replicas.remove(&key);
             return;
         }
-        let key = (stats.model_uid.clone(), stats.replica_id);
         let baseline_of = |window: f64, previous: Option<f64>| previous.unwrap_or(window);
 
         match self.replicas.entry(key) {
@@ -310,14 +320,38 @@ mod tests {
     }
 
     #[test]
-    fn replicas_without_apc_counters_have_no_verdict() {
+    fn missing_or_invalid_counters_clear_a_previous_verdict() {
         let tracker = tracker();
+        for replica_id in 0..2 {
+            tracker.observe(&stats(replica_id, 0.0, 0.0));
+            tracker.observe(&stats(replica_id, 4096.0, 3686.0));
+            tracker.observe(&stats(replica_id, 8192.0, 3686.0));
+            assert!(tracker.health("qwen", replica_id).cold);
+        }
+
         tracker.observe(&EndpointStats {
             model_uid: "qwen".into(),
-            replica_id: 3,
+            replica_id: 0,
             ..Default::default()
         });
-        assert_eq!(tracker.health("qwen", 3), ApcHealth::default());
+        let mut invalid = stats(1, f64::NAN, 3686.0);
+        invalid.prefix_cache_hits_total = Some(3686.0);
+        tracker.observe(&invalid);
+
+        assert_eq!(tracker.health("qwen", 0), ApcHealth::default());
+        assert_eq!(tracker.health("qwen", 1), ApcHealth::default());
+        assert!(tracker.snapshot().is_empty());
+    }
+
+    #[test]
+    fn full_snapshot_retention_drops_removed_replicas() {
+        let tracker = tracker();
+        tracker.observe(&stats(0, 100_000.0, 90_000.0));
+        tracker.observe(&stats(1, 100_000.0, 90_000.0));
+        let keep = HashSet::from([("qwen".to_string(), 1)]);
+        tracker.retain(&keep);
+        assert_eq!(tracker.health("qwen", 0), ApcHealth::default());
+        assert!(tracker.snapshot().iter().all(|(_, id, _)| *id == 1));
     }
 
     #[test]

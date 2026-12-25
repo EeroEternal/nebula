@@ -6,10 +6,6 @@ use crate::apc::ApcHealth;
 
 static P2C_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Number of prefix-affinity selections that abandoned the Rendezvous owner
-/// because its local prefix cache looked cold or its KV pool looked full.
-pub static PREFIX_COLD_SPILLOVER_TOTAL: AtomicU64 = AtomicU64::new(0);
-
 /// Owner replicas whose KV occupancy is at or above this are treated as full:
 /// new requests would evict the prefix they depend on.
 const DEFAULT_PREFIX_OWNER_KV_MAX: f64 = 0.95;
@@ -67,6 +63,11 @@ pub trait RoutingStrategy: Send + Sync {
     /// engine's APC report before reusing it. `None` keeps pure stickiness.
     fn anchor_health_gate(&self) -> Option<AnchorHealthGate> {
         None
+    }
+
+    /// Strategy-local counters must not leak between Router instances.
+    fn prefix_cold_spillover_total(&self) -> u64 {
+        0
     }
 }
 
@@ -190,6 +191,7 @@ impl RoutingStrategy for P2c {
 pub struct PrefixAffinity {
     owner_load_slack: u64,
     owner_kv_max: f64,
+    cold_spillover_total: AtomicU64,
 }
 
 impl Default for PrefixAffinity {
@@ -201,6 +203,7 @@ impl Default for PrefixAffinity {
         Self {
             owner_load_slack: slack,
             owner_kv_max: env_f64("NEBULA_PREFIX_OWNER_KV_MAX", DEFAULT_PREFIX_OWNER_KV_MAX),
+            cold_spillover_total: AtomicU64::new(0),
         }
     }
 }
@@ -226,6 +229,10 @@ impl RoutingStrategy for PrefixAffinity {
         Some(AnchorHealthGate {
             kv_max: self.owner_kv_max,
         })
+    }
+
+    fn prefix_cold_spillover_total(&self) -> u64 {
+        self.cold_spillover_total.load(Ordering::Relaxed)
     }
 
     fn select<'a>(
@@ -262,7 +269,7 @@ impl RoutingStrategy for PrefixAffinity {
         // still land back on the owner, which is not a spillover.
         if let Some(c) = chosen {
             if self.counts_as_cold_spillover(owner, c) {
-                PREFIX_COLD_SPILLOVER_TOTAL.fetch_add(1, Ordering::Relaxed);
+                self.cold_spillover_total.fetch_add(1, Ordering::Relaxed);
             }
         }
         chosen
@@ -323,6 +330,7 @@ mod tests {
         PrefixAffinity {
             owner_load_slack: 1,
             owner_kv_max: 0.95,
+            cold_spillover_total: AtomicU64::new(0),
         }
     }
 
@@ -397,10 +405,11 @@ mod tests {
         let apc_cold: Vec<bool> = ids.iter().map(|&id| id == owner).collect();
         let candidates = candidates(&endpoints, &stats, &apc_cold);
 
-        let before = PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed);
-        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        let strategy = strat();
+        let chosen = strategy.select(&candidates, Some(seed)).unwrap();
         assert_eq!(chosen.replica_id, warm);
-        assert!(PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed) > before);
+        assert_eq!(strategy.prefix_cold_spillover_total(), 1);
+        assert_eq!(strat().prefix_cold_spillover_total(), 0);
     }
 
     #[test]
