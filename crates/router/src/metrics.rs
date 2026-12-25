@@ -143,7 +143,10 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
          nebula_router_circuit_open_total {}\n\
          nebula_router_affinity_hit_total{{kind=\"session\"}} {}\n\
          nebula_router_affinity_hit_total{{kind=\"prefix_hint\"}} {}\n\
-         nebula_router_session_affinity_spillover_total {}\n",
+         nebula_router_session_affinity_spillover_total {}\n\
+         # HELP nebula_router_prefix_cold_spillover_total Prefix-affinity turns that escaped an owner whose APC report showed a cold prefix cache or a full KV pool.\n\
+         # TYPE nebula_router_prefix_cold_spillover_total counter\n\
+         nebula_router_prefix_cold_spillover_total {}\n",
         m.requests_total.load(Ordering::Relaxed),
         m.requests_in_flight.load(Ordering::Relaxed),
         m.status_2xx.load(Ordering::Relaxed),
@@ -159,7 +162,40 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
         r.session_affinity_hit_total(),
         r.prefix_hint_hit_total(),
         r.session_affinity_spillover_total(),
+        r.prefix_cold_spillover_total(),
     );
+    body.push_str(
+        "# HELP nebula_router_prefix_window_hit_rate Token-weighted APC hit rate between the last two stats scrapes.\n\
+         # TYPE nebula_router_prefix_window_hit_rate gauge\n\
+         # HELP nebula_router_prefix_baseline_hit_rate The replica's own demonstrated healthy APC hit rate.\n\
+         # TYPE nebula_router_prefix_baseline_hit_rate gauge\n\
+         # HELP nebula_router_prefix_cold 1 when the latest APC window collapsed against the replica baseline.\n\
+         # TYPE nebula_router_prefix_cold gauge\n",
+    );
+    for (model_uid, replica_id, health) in r.apc_snapshot() {
+        // Replicas without a usable window are omitted, never reported as 0.
+        if health.window_hit_rate.is_none() {
+            continue;
+        }
+        let labels = format!("model_uid=\"{model_uid}\",replica_id=\"{replica_id}\"");
+        if let Some(window) = health.window_hit_rate {
+            let _ = writeln!(
+                body,
+                "nebula_router_prefix_window_hit_rate{{{labels}}} {window:.4}"
+            );
+        }
+        if let Some(baseline) = health.baseline_hit_rate {
+            let _ = writeln!(
+                body,
+                "nebula_router_prefix_baseline_hit_rate{{{labels}}} {baseline:.4}"
+            );
+        }
+        let _ = writeln!(
+            body,
+            "nebula_router_prefix_cold{{{labels}}} {}",
+            u8::from(health.cold)
+        );
+    }
     for entry in m.ttft_by_model.iter() {
         let label = format!("model_uid=\"{}\"", entry.key());
         let _ = write!(

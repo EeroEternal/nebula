@@ -514,11 +514,50 @@ pub fn render_router_metrics(router: &router::Router) -> String {
     );
     let _ = writeln!(
         body,
-        "# HELP nebula_router_session_affinity_spillover_total Sticky session turns that escaped an overloaded or congested anchor replica.\n\
+        "# HELP nebula_router_session_affinity_spillover_total Sticky session turns that escaped an overloaded, cold-cached, or congested anchor replica.\n\
          # TYPE nebula_router_session_affinity_spillover_total counter\n\
          nebula_router_session_affinity_spillover_total {}",
         router.session_affinity_spillover_total()
     );
+    let _ = writeln!(
+        body,
+        "# HELP nebula_router_prefix_cold_spillover_total Prefix-affinity turns that escaped an owner whose APC report showed a cold prefix cache or a full KV pool.\n\
+         # TYPE nebula_router_prefix_cold_spillover_total counter\n\
+         nebula_router_prefix_cold_spillover_total {}",
+        router.prefix_cold_spillover_total()
+    );
+    body.push_str(
+        "# HELP nebula_router_prefix_window_hit_rate Token-weighted APC hit rate between the last two stats scrapes.\n\
+         # TYPE nebula_router_prefix_window_hit_rate gauge\n\
+         # HELP nebula_router_prefix_baseline_hit_rate The replica's own demonstrated healthy APC hit rate.\n\
+         # TYPE nebula_router_prefix_baseline_hit_rate gauge\n\
+         # HELP nebula_router_prefix_cold 1 when the latest APC window collapsed against the replica baseline.\n\
+         # TYPE nebula_router_prefix_cold gauge\n",
+    );
+    for (model_uid, replica_id, health) in router.apc_snapshot() {
+        // Replicas without a usable window are omitted, never reported as 0.
+        if health.window_hit_rate.is_none() {
+            continue;
+        }
+        let labels = format!("model_uid=\"{model_uid}\",replica_id=\"{replica_id}\"");
+        if let Some(window) = health.window_hit_rate {
+            let _ = writeln!(
+                body,
+                "nebula_router_prefix_window_hit_rate{{{labels}}} {window:.4}"
+            );
+        }
+        if let Some(baseline) = health.baseline_hit_rate {
+            let _ = writeln!(
+                body,
+                "nebula_router_prefix_baseline_hit_rate{{{labels}}} {baseline:.4}"
+            );
+        }
+        let _ = writeln!(
+            body,
+            "nebula_router_prefix_cold{{{labels}}} {}",
+            u8::from(health.cold)
+        );
+    }
     body
 }
 /// Per-model engine-queue gauges when queue admission is enabled.
@@ -631,4 +670,48 @@ pub async fn track_requests(
     }
 
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The APC spillover counters are rendered by two independent handlers
+    /// (standalone router and embedded gateway). Pin the gateway one so a future
+    /// edit cannot silently drop the series from `nebula up` deployments.
+    #[test]
+    fn router_metrics_render_apc_spillover_counters() {
+        let router = router::Router::new();
+        let body = super::render_router_metrics(router.as_ref());
+        assert!(
+            body.contains("# TYPE nebula_router_prefix_cold_spillover_total counter"),
+            "missing TYPE line for prefix_cold_spillover_total:\n{body}"
+        );
+        assert!(
+            body.contains("nebula_router_prefix_cold_spillover_total "),
+            "missing sample for prefix_cold_spillover_total:\n{body}"
+        );
+        assert!(body.contains("nebula_router_session_affinity_spillover_total "));
+    }
+
+    #[test]
+    fn router_metrics_render_windowed_apc_health() {
+        let router = router::Router::new();
+        for (queries, hits) in [(0.0, 0.0), (4096.0, 3686.0)] {
+            router.upsert_stats(common::EndpointStats {
+                model_uid: "qwen".into(),
+                replica_id: 0,
+                prefix_cache_queries_total: Some(queries),
+                prefix_cache_hits_total: Some(hits),
+                ..Default::default()
+            });
+        }
+        let body = super::render_router_metrics(router.as_ref());
+        assert!(
+            body.contains(
+                "nebula_router_prefix_window_hit_rate{model_uid=\"qwen\",replica_id=\"0\"} 0.8999"
+            ),
+            "missing windowed hit rate:\n{body}"
+        );
+        assert!(body.contains("nebula_router_prefix_baseline_hit_rate{model_uid=\"qwen\""));
+        assert!(body.contains("nebula_router_prefix_cold{model_uid=\"qwen\",replica_id=\"0\"} 0"));
+    }
 }

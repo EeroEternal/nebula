@@ -106,6 +106,12 @@ pub struct EndpointStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache_queries_total: Option<f64>,
 
+    /// Cumulative prefix-cache hit count in prompt tokens. Paired with
+    /// `prefix_cache_queries_total` this lets a consumer compute a *windowed* hit
+    /// rate between two scrapes instead of relying on the lifetime average.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_cache_hits_total: Option<f64>,
+
     /// Cumulative request preemptions / retractions scraped from `num_preemptions_total`
     /// when exposed by the engine (`None` when not exposed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +136,8 @@ struct EndpointStatsDe {
     kv_cache_usage: Option<f64>,
     #[serde(default)]
     prefix_cache_queries_total: Option<f64>,
+    #[serde(default)]
+    prefix_cache_hits_total: Option<f64>,
     #[serde(default)]
     num_preemptions_total: Option<u64>,
     /// Legacy permille-as-bytes fields; accepted on read only.
@@ -165,6 +173,7 @@ impl From<EndpointStatsDe> for EndpointStats {
             prompt_cache_hit_rate: d.prompt_cache_hit_rate,
             kv_cache_usage,
             prefix_cache_queries_total: d.prefix_cache_queries_total,
+            prefix_cache_hits_total: d.prefix_cache_hits_total,
             num_preemptions_total: d.num_preemptions_total,
         }
     }
@@ -192,6 +201,7 @@ impl EndpointStats {
             prompt_cache_hit_rate: None,
             kv_cache_usage: None,
             prefix_cache_queries_total: None,
+            prefix_cache_hits_total: None,
             num_preemptions_total: None,
         }
     }

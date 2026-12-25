@@ -191,6 +191,7 @@ mod tests {
             prompt_cache_hit_rate: None,
             kv_cache_usage: Some(0.92),
             prefix_cache_queries_total: None,
+            prefix_cache_hits_total: None,
             num_preemptions_total: None,
         }];
         let snap = build_capacity_snapshot(&[dep("m1", 1)], &[], &stats, &[], 1, 0, 100);

@@ -58,19 +58,25 @@ def run_one(
     max_tokens: int,
     api_key: str | None,
     timeout_s: float,
+    extra_headers: dict[str, str] | None = None,
+    chat_completions: bool = False,
 ) -> dict[str, Any]:
-    payload = json.dumps(
-        {
-            "model": model,
-            "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": 0,
-            "stream": True,
-        }
-    ).encode("utf-8")
+    request_body = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "stream": True,
+    }
+    if chat_completions:
+        request_body["messages"] = [{"role": "user", "content": prompt}]
+    else:
+        request_body["prompt"] = prompt
+    payload = json.dumps(request_body).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
 
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     t0 = time.perf_counter()

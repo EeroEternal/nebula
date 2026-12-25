@@ -119,3 +119,40 @@
 修复：`23d9404` —— 缩容清理（`cleanup_extra_replicas`）、终止态 pod 重建（不再卡住）、非 Running 时清 stale `/endpoints` + `/stats`。
 
 **结论**：**多副本 + LeastPending 已做扎实**（均衡 ≈50/50、扩缩容/生命周期正确）。P1c 代码已落地（见 §5），待真机验收。
+
+## 7. v3：XEngine APC 窗口化健康判定（2026-12）
+
+v3 移除了 §5 的 ZMQ KV events / tokenizer 链式哈希 / `nebula-indexd`，`prefix_affinity` 改为直接消费 XEngine 暴露的自动前缀缓存（Automatic Prefix Caching，APC）计数器。这些计数器此前已被抓取进 `EndpointStats`，但没有参与路由。
+
+### 7.1 为什么不用引擎生命周期命中率
+
+`prefix_cache_hit_rate` 是进程级累计值，反映的是「自启动以来的平均命中率」：缓慢变化，对刚刚发生的缓存丢失不敏感；若直接按固定阈值判定，一个长期服务混合负载（天然前缀复用低）的副本会被永久判为冷，而真正刚被打空的副本反而迟迟不降级。因此判定基于**相邻两次采样的差分窗口**，并且与该副本**自身的历史健康基线**比较。
+
+### 7.2 判定规则
+
+- 每个窗口取 `prefix_cache_queries_total` 与 `prefix_cache_hits_total` 的增量，得到 token 加权的窗口命中率。
+- 冷判定：`window < min(baseline × NEBULA_PREFIX_BASELINE_RATIO, NEBULA_PREFIX_MIN_HIT_RATE)`，即同时受相对与绝对上界约束。
+- 冷窗口**不更新**基线，避免一次冷窗口把副本自身标准越拉越低。
+- 计数器回退（引擎重启）清空该副本的基线；指标缺失、样本不足或 stats 过期时**不判冷**，保持原有的「只看 pending」行为。
+- 冷或 KV 占用达到 `NEBULA_PREFIX_OWNER_KV_MAX` 的 owner 会溢出到负载最低的暖副本；只有请求真正离开冷 owner 时，才增加冷溢出计数。
+
+### 7.3 会话锚点
+
+粘性会话快路径原先在策略选择之前直接返回，只看 `pending_requests`，因此发送 `x-session-id` / `metadata.session_id` / `previous_response_id` 的多轮客户端永远走不到 APC 逻辑。`RoutingStrategy` 现在提供可选的 `anchor_health_gate()`：只有 `prefix_affinity` 会复核锚点副本的 APC 健康，其他策略保持原有粘性。
+
+### 7.4 配置与指标
+
+| 变量 | 默认值 | 作用 |
+|------|--------|------|
+| `NEBULA_PREFIX_MIN_HIT_RATE` | `0.4` | 绝对命中率上界 |
+| `NEBULA_PREFIX_BASELINE_RATIO` | `0.5` | 相对该副本基线的比例上界 |
+| `NEBULA_PREFIX_MIN_WINDOW_QUERIES` | `1024` | 判定一个窗口所需的最小新增 prompt token 数 |
+| `NEBULA_PREFIX_OWNER_KV_MAX` | `0.95` | owner KV 占用达到此值即视为已满 |
+
+指标（独立 Router 与嵌入式 Gateway 均输出）：`nebula_router_prefix_cold_spillover_total`、`nebula_router_prefix_window_hit_rate{model_uid,replica_id}`、`nebula_router_prefix_baseline_hit_rate{...}`、`nebula_router_prefix_cold{...}`。没有可用窗口的副本不输出样本，而不是输出 0。
+
+### 7.5 验证工具与边界
+
+`scripts/prefix-affinity-ab.py` 提供多副本、多轮、ABBA 交错的 A/B：两种策略使用互不重叠的前缀区间以免 APC 互相污染，输出客户端 TTFT/goodput、路由提示覆盖率、冷溢出增量与每副本窗口健康；共享前缀短于 Router 的 2048 字节种子窗口时会告警（否则测量无效），`--session-ids` 用于覆盖粘性锚点路径。
+
+已完成：真实八卡 XEngine 单副本验证重复前缀窗口命中率 `0.9885`、`cold=0`，独立前缀降至 `0.0000`、`cold=1` 且基线不变；真实 Nebula 路由栈配两个受控指标端点，冷锚点与 KV 占满锚点均成功迁移。**未完成**：两个真实 XEngine 副本的 TTFT/goodput 对比，因此当前证据只证明路由正确性，不构成性能收益结论。
