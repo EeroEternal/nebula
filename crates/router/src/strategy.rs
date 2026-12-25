@@ -4,6 +4,20 @@ use common::{EndpointInfo, EndpointStats};
 
 static P2C_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+/// Number of prefix-affinity selections that abandoned the Rendezvous owner
+/// because its local prefix cache looked cold or its KV pool looked full.
+pub static PREFIX_COLD_SPILLOVER_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Owner replicas whose prefix-cache hit rate is below this are treated as
+/// having lost the warm prefix they were chosen for.
+const DEFAULT_PREFIX_MIN_HIT_RATE: f64 = 0.4;
+/// Owner replicas whose KV occupancy is at or above this are treated as full:
+/// new requests would evict the prefix they depend on.
+const DEFAULT_PREFIX_OWNER_KV_MAX: f64 = 0.95;
+/// Cumulative prefix-cache queries below this are too few to trust a hit rate
+/// (a freshly started replica reports 0% until it serves a warm request).
+const MIN_PREFIX_QUERIES_FOR_HIT_RATE: f64 = 16.0;
+
 /// A candidate endpoint paired with its freshest optional stats.
 pub struct Candidate<'a> {
     pub endpoint: &'a EndpointInfo,
@@ -77,6 +91,33 @@ fn load_score(c: &Candidate<'_>) -> (u64, u64) {
     }
 }
 
+fn env_f64(name: &str, default: f64) -> f64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default)
+}
+
+/// Whether a replica's local prefix cache is too cold or too full to keep
+/// serving as the affinity owner for its current request mix.
+///
+/// A missing metric is never treated as zero: engines that do not expose a
+/// prefix-cache hit rate simply keep the old pending-only behaviour.
+fn prefix_cache_is_cold(stats: &EndpointStats, min_hit_rate: f64, kv_max: f64) -> bool {
+    let hit_rate_is_cold = stats.prefix_cache_hit_rate.is_some_and(|hit| {
+        hit.is_finite()
+            && stats
+                .prefix_cache_queries_total
+                .is_none_or(|queries| queries >= MIN_PREFIX_QUERIES_FOR_HIT_RATE)
+            && hit < min_hit_rate
+    });
+    let kv_is_full = stats
+        .kv_cache_usage
+        .is_some_and(|kv| kv.is_finite() && kv >= kv_max);
+    hit_rate_is_cold || kv_is_full
+}
+
 /// Picks the candidate with lowest `(pending_requests, kv_cache_usage)`.
 #[derive(Default)]
 pub struct LeastPending;
@@ -136,9 +177,13 @@ impl RoutingStrategy for P2c {
 ///
 /// Maps each prompt prefix seed to a primary owner replica (highest Rendezvous score)
 /// so XEngine's local APC stays hot, while spilling over to the least-loaded replica
-/// whenever the owner is significantly more congested than the cluster minimum.
+/// whenever the owner is significantly more congested than the cluster minimum, or
+/// whenever the owner's own APC report shows its prefix cache has gone cold or its
+/// KV pool is full.
 pub struct PrefixAffinity {
     owner_load_slack: u64,
+    min_hit_rate: f64,
+    owner_kv_max: f64,
 }
 
 impl Default for PrefixAffinity {
@@ -149,7 +194,15 @@ impl Default for PrefixAffinity {
             .unwrap_or(4);
         Self {
             owner_load_slack: slack,
+            min_hit_rate: env_f64("NEBULA_PREFIX_MIN_HIT_RATE", DEFAULT_PREFIX_MIN_HIT_RATE),
+            owner_kv_max: env_f64("NEBULA_PREFIX_OWNER_KV_MAX", DEFAULT_PREFIX_OWNER_KV_MAX),
         }
+    }
+}
+
+impl PrefixAffinity {
+    fn owner_is_warm(&self, stats: Option<&EndpointStats>) -> bool {
+        stats.is_none_or(|s| !prefix_cache_is_cold(s, self.min_hit_rate, self.owner_kv_max))
     }
 }
 
@@ -178,11 +231,19 @@ impl RoutingStrategy for PrefixAffinity {
             .iter()
             .max_by_key(|c| rendezvous_score(seed, c.endpoint.replica_id))?;
         let owner_pending = owner.stats.map(|s| s.pending_requests).unwrap_or(0);
-        if owner_pending <= min_pending.saturating_add(self.owner_load_slack) {
-            Some(owner.endpoint)
-        } else {
-            LeastPending.select(candidates, None)
+        let owner_warm = self.owner_is_warm(owner.stats);
+        if owner_warm && owner_pending <= min_pending.saturating_add(self.owner_load_slack) {
+            return Some(owner.endpoint);
         }
+        if !owner_warm {
+            PREFIX_COLD_SPILLOVER_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
+        candidates
+            .iter()
+            .filter(|c| self.owner_is_warm(c.stats))
+            .min_by_key(|c| (load_score(c), c.endpoint.replica_id))
+            .map(|c| c.endpoint)
+            .or_else(|| LeastPending.select(candidates, None))
     }
 }
 
@@ -197,5 +258,230 @@ pub fn parse_strategy(name: &str) -> Result<Box<dyn RoutingStrategy>, String> {
         other => Err(format!(
             "unknown routing strategy '{other}'; supported: round_robin, least_pending, p2c, prefix_affinity"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::{EndpointKind, EndpointStatus, ReplicaRole};
+
+    fn endpoint(replica_id: u32) -> EndpointInfo {
+        EndpointInfo {
+            model_uid: "qwen".into(),
+            replica_id,
+            plan_version: 1,
+            node_id: format!("node-{replica_id}"),
+            endpoint_kind: EndpointKind::NativeHttp,
+            api_flavor: "openai".into(),
+            status: EndpointStatus::Ready,
+            status_detail: None,
+            last_heartbeat_ms: 0,
+            grpc_target: None,
+            base_url: Some(format!("http://127.0.0.1:{}", 8000 + replica_id)),
+            engine_type: Some("xengine".into()),
+            role: ReplicaRole::Mixed,
+        }
+    }
+
+    fn stats(
+        replica_id: u32,
+        pending: u64,
+        kv: Option<f64>,
+        hit_rate: Option<f64>,
+        queries: Option<f64>,
+    ) -> EndpointStats {
+        EndpointStats {
+            model_uid: "qwen".into(),
+            replica_id,
+            last_updated_ms: 0,
+            pending_requests: pending,
+            waiting_requests: Some(pending),
+            running_requests: Some(0),
+            prefix_cache_hit_rate: hit_rate,
+            prompt_cache_hit_rate: None,
+            kv_cache_usage: kv,
+            prefix_cache_queries_total: queries,
+            num_preemptions_total: None,
+        }
+    }
+
+    fn strat() -> PrefixAffinity {
+        PrefixAffinity {
+            owner_load_slack: 1,
+            min_hit_rate: 0.4,
+            owner_kv_max: 0.95,
+        }
+    }
+
+    fn owner_id(seed: u64, ids: &[u32]) -> u32 {
+        *ids.iter()
+            .max_by_key(|&&id| rendezvous_score(seed, id))
+            .unwrap()
+    }
+
+    fn candidates<'a>(
+        endpoints: &'a [EndpointInfo],
+        stats: &'a [EndpointStats],
+    ) -> Vec<Candidate<'a>> {
+        endpoints
+            .iter()
+            .zip(stats.iter())
+            .map(|(endpoint, stats)| Candidate {
+                endpoint,
+                stats: Some(stats),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn cold_detection_requires_enough_samples_and_trusts_explicit_hit_rate() {
+        let few_samples = stats(0, 0, Some(0.1), Some(0.05), Some(4.0));
+        assert!(!prefix_cache_is_cold(&few_samples, 0.4, 0.95));
+
+        let enough_samples = stats(0, 0, Some(0.1), Some(0.05), Some(128.0));
+        assert!(prefix_cache_is_cold(&enough_samples, 0.4, 0.95));
+
+        let no_counter = stats(0, 0, Some(0.1), Some(0.05), None);
+        assert!(prefix_cache_is_cold(&no_counter, 0.4, 0.95));
+
+        let no_hit_rate = stats(0, 0, Some(0.1), None, None);
+        assert!(!prefix_cache_is_cold(&no_hit_rate, 0.4, 0.95));
+
+        let full_kv = stats(0, 0, Some(0.99), Some(0.9), Some(128.0));
+        assert!(prefix_cache_is_cold(&full_kv, 0.4, 0.95));
+    }
+
+    #[test]
+    fn cold_owner_spills_to_warm_replica() {
+        let seed = 42;
+        let ids = [0u32, 1, 2];
+        let owner = owner_id(seed, &ids);
+        let warm = ids.iter().copied().find(|&id| id != owner).unwrap();
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                if id == owner {
+                    stats(id, 0, Some(0.2), Some(0.02), Some(256.0))
+                } else if id == warm {
+                    stats(id, 1, Some(0.2), Some(0.9), Some(256.0))
+                } else {
+                    stats(id, 5, Some(0.5), Some(0.9), Some(256.0))
+                }
+            })
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+
+        let before = PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed);
+        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, warm);
+        assert!(PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn warm_owner_keeps_affinity() {
+        let seed = 7;
+        let ids = [0u32, 1, 2];
+        let owner = owner_id(seed, &ids);
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                if id == owner {
+                    stats(id, 0, Some(0.2), Some(0.9), Some(256.0))
+                } else {
+                    stats(id, 2, Some(0.3), Some(0.9), Some(256.0))
+                }
+            })
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+
+        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, owner);
+    }
+
+    #[test]
+    fn full_kv_owner_spills_to_warm_replica() {
+        let seed = 1234;
+        let ids = [0u32, 1, 2];
+        let owner = owner_id(seed, &ids);
+        let warm = ids.iter().copied().find(|&id| id != owner).unwrap();
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                if id == owner {
+                    stats(id, 0, Some(0.99), Some(0.9), Some(256.0))
+                } else if id == warm {
+                    stats(id, 1, Some(0.2), Some(0.9), Some(256.0))
+                } else {
+                    stats(id, 6, Some(0.4), Some(0.9), Some(256.0))
+                }
+            })
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+
+        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, warm);
+    }
+
+    #[test]
+    fn all_cold_falls_back_to_least_pending() {
+        let seed = 99;
+        let ids = [0u32, 1, 2];
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let pending = match id {
+                    0 => 3,
+                    1 => 1,
+                    _ => 2,
+                };
+                stats(id, pending, Some(0.2), Some(0.01), Some(256.0))
+            })
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+
+        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, 1);
+    }
+
+    #[test]
+    fn missing_stats_preserves_owner_choice() {
+        let seed = 55;
+        let ids = [0u32, 1, 2];
+        let owner = owner_id(seed, &ids);
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let candidates: Vec<Candidate<'_>> = endpoints
+            .iter()
+            .map(|endpoint| Candidate {
+                endpoint,
+                stats: None,
+            })
+            .collect();
+
+        let chosen = strat().select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, owner);
+    }
+
+    #[test]
+    fn missing_prefix_seed_falls_back_to_least_pending() {
+        let ids = [0u32, 1, 2];
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| stats(id, if id == 2 { 0 } else { 4 }, Some(0.2), None, None))
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+
+        let chosen = strat().select(&candidates, None).unwrap();
+        assert_eq!(chosen.replica_id, 2);
     }
 }

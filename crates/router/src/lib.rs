@@ -541,6 +541,12 @@ impl Router {
         self.session_affinity_spillover_total
             .load(Ordering::Relaxed)
     }
+
+    /// Prefix-affinity selections that left the Rendezvous owner because its APC
+    /// report showed a cold prefix cache or a full KV pool.
+    pub fn prefix_cold_spillover_total(&self) -> u64 {
+        crate::strategy::PREFIX_COLD_SPILLOVER_TOTAL.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]

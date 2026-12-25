@@ -6,6 +6,9 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+### Added
+- **APC-Aware `prefix_affinity` Spillover (`crates/router`).** The Rendezvous prefix-affinity strategy now consults the XEngine `/metrics` prefix-cache signals that were already scraped into `EndpointStats` but previously ignored. An owner replica is abandoned for the least-loaded warm replica when its `prefix_cache_hit_rate` falls below `NEBULA_PREFIX_MIN_HIT_RATE` (default `0.4`; ignored while `prefix_cache_queries_total < 16` so freshly started replicas are not penalised) or when its `kv_cache_usage` reaches `NEBULA_PREFIX_OWNER_KV_MAX` (default `0.95`), instead of being retained solely on `pending_requests`. Missing metrics keep the previous pending-only behaviour. The new counter `nebula_router_prefix_cold_spillover_total` counts every cold-owner spillover.
+
 ## [3.0.0] - 2026-12-22
 
 ### Breaking Changes
