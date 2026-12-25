@@ -47,6 +47,15 @@ pub fn seed_from_bytes(parts: &[&[u8]]) -> u64 {
     h
 }
 
+/// Cache-health thresholds a strategy wants applied before a sticky session
+/// anchor is reused. Only strategies whose value depends on keeping a prefix
+/// warm on one replica need this; pure load balancers keep raw stickiness.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchorHealthGate {
+    pub min_hit_rate: f64,
+    pub kv_max: f64,
+}
+
 /// Routing strategy for selecting among healthy candidate replicas.
 pub trait RoutingStrategy: Send + Sync {
     fn name(&self) -> &'static str;
@@ -55,6 +64,12 @@ pub trait RoutingStrategy: Send + Sync {
         candidates: &[Candidate<'a>],
         prefix_seed: Option<u64>,
     ) -> Option<&'a EndpointInfo>;
+
+    /// When `Some`, the router re-validates a sticky session anchor against the
+    /// engine's APC report before reusing it. `None` keeps pure stickiness.
+    fn anchor_health_gate(&self) -> Option<AnchorHealthGate> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -104,7 +119,7 @@ fn env_f64(name: &str, default: f64) -> f64 {
 ///
 /// A missing metric is never treated as zero: engines that do not expose a
 /// prefix-cache hit rate simply keep the old pending-only behaviour.
-fn prefix_cache_is_cold(stats: &EndpointStats, min_hit_rate: f64, kv_max: f64) -> bool {
+pub fn prefix_cache_is_cold(stats: &EndpointStats, min_hit_rate: f64, kv_max: f64) -> bool {
     let hit_rate_is_cold = stats.prefix_cache_hit_rate.is_some_and(|hit| {
         hit.is_finite()
             && stats
@@ -215,6 +230,13 @@ impl PrefixAffinity {
 impl RoutingStrategy for PrefixAffinity {
     fn name(&self) -> &'static str {
         "prefix_affinity"
+    }
+
+    fn anchor_health_gate(&self) -> Option<AnchorHealthGate> {
+        Some(AnchorHealthGate {
+            min_hit_rate: self.min_hit_rate,
+            kv_max: self.owner_kv_max,
+        })
     }
 
     fn select<'a>(

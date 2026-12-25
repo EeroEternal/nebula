@@ -514,7 +514,7 @@ pub fn render_router_metrics(router: &router::Router) -> String {
     );
     let _ = writeln!(
         body,
-        "# HELP nebula_router_session_affinity_spillover_total Sticky session turns that escaped an overloaded or congested anchor replica.\n\
+        "# HELP nebula_router_session_affinity_spillover_total Sticky session turns that escaped an overloaded, cold-cached, or congested anchor replica.\n\
          # TYPE nebula_router_session_affinity_spillover_total counter\n\
          nebula_router_session_affinity_spillover_total {}",
         router.session_affinity_spillover_total()

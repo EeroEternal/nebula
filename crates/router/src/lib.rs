@@ -462,8 +462,22 @@ impl Router {
                             .min()
                             .unwrap_or(0);
                         let anchor_pending = cand.stats.map(|s| s.pending_requests).unwrap_or(0);
-                        if anchor_pending
-                            <= min_pending.saturating_add(self.session_spillover_slack)
+                        // Prefix-affinity anchors are only worth keeping while the
+                        // engine still reports a warm APC cache; a cold or KV-full
+                        // anchor would force a full re-prefill anyway.
+                        let anchor_warm = match self.strategy.anchor_health_gate() {
+                            Some(gate) => cand.stats.is_none_or(|s| {
+                                !crate::strategy::prefix_cache_is_cold(
+                                    s,
+                                    gate.min_hit_rate,
+                                    gate.kv_max,
+                                )
+                            }),
+                            None => true,
+                        };
+                        if anchor_warm
+                            && anchor_pending
+                                <= min_pending.saturating_add(self.session_spillover_slack)
                         {
                             self.session_affinity_hit_total
                                 .fetch_add(1, Ordering::Relaxed);
@@ -637,6 +651,63 @@ mod tests {
         let third = router.route(&ctx, "qwen", None).unwrap();
         assert_eq!(third.replica_id, 1);
         assert_eq!(router.session_affinity_spillover_total(), 1);
+    }
+
+    #[test]
+    fn prefix_affinity_session_anchor_spills_when_its_apc_goes_cold() {
+        let strat = strategy::parse_strategy("prefix_affinity").unwrap();
+        let router = Router::with_strategy(strat);
+        router.upsert_endpoint(ready_ep("qwen", 0, 8000));
+        router.upsert_endpoint(ready_ep("qwen", 1, 8001));
+        router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
+        router.upsert_stats(ep_stats("qwen", 1, 5, 0.1));
+
+        let ctx = ExecutionContext {
+            session_id: Some("sess-cold".into()),
+            ..Default::default()
+        };
+        let first = router.route(&ctx, "qwen", None).unwrap().replica_id;
+        let other = if first == 0 { 1 } else { 0 };
+        assert_eq!(router.session_affinity_hit_total(), 0);
+
+        // The anchor is still the least loaded replica, but its APC report says the
+        // prefix cache has gone cold. Prefix affinity must not keep pinning to it.
+        let mut cold = ep_stats("qwen", first, 0, 0.2);
+        cold.prefix_cache_hit_rate = Some(0.02);
+        cold.prefix_cache_queries_total = Some(4096.0);
+        router.upsert_stats(cold);
+        router.upsert_stats(ep_stats("qwen", other, 0, 0.2));
+
+        let spilled = router.route(&ctx, "qwen", None).unwrap();
+        assert_eq!(spilled.replica_id, other);
+        assert_eq!(router.session_affinity_spillover_total(), 1);
+        assert_eq!(router.session_affinity_hit_total(), 0);
+    }
+
+    #[test]
+    fn cold_session_anchor_still_sticks_under_load_balancing_strategies() {
+        // `least_pending` has no APC gate, so its stickiness must stay unchanged.
+        let router = Router::new();
+        router.upsert_endpoint(ready_ep("qwen", 0, 8000));
+        router.upsert_endpoint(ready_ep("qwen", 1, 8001));
+        router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
+        router.upsert_stats(ep_stats("qwen", 1, 5, 0.1));
+
+        let ctx = ExecutionContext {
+            session_id: Some("sess-lb".into()),
+            ..Default::default()
+        };
+        let first = router.route(&ctx, "qwen", None).unwrap().replica_id;
+
+        let mut cold = ep_stats("qwen", first, 0, 0.2);
+        cold.prefix_cache_hit_rate = Some(0.02);
+        cold.prefix_cache_queries_total = Some(4096.0);
+        router.upsert_stats(cold);
+        router.upsert_stats(ep_stats("qwen", if first == 0 { 1 } else { 0 }, 0, 0.2));
+
+        assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, first);
+        assert_eq!(router.session_affinity_hit_total(), 1);
+        assert_eq!(router.session_affinity_spillover_total(), 0);
     }
 
     #[test]
