@@ -519,6 +519,13 @@ pub fn render_router_metrics(router: &router::Router) -> String {
          nebula_router_session_affinity_spillover_total {}",
         router.session_affinity_spillover_total()
     );
+    let _ = writeln!(
+        body,
+        "# HELP nebula_router_prefix_cold_spillover_total Prefix-affinity turns that escaped an owner whose APC report showed a cold prefix cache or a full KV pool.\n\
+         # TYPE nebula_router_prefix_cold_spillover_total counter\n\
+         nebula_router_prefix_cold_spillover_total {}",
+        router.prefix_cold_spillover_total()
+    );
     body
 }
 /// Per-model engine-queue gauges when queue admission is enabled.
