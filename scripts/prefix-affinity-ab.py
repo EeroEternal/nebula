@@ -140,6 +140,16 @@ def metric(metrics: dict[str, float], name: str, labels: dict[str, str] | None =
     return 0.0
 
 
+def series(metrics: dict[str, float], name: str) -> dict[str, float]:
+    """Return `{label_set: value}` for every sample of a labeled metric."""
+    prefix = name + "{"
+    return {
+        key[len(prefix) : -1]: value
+        for key, value in metrics.items()
+        if key.startswith(prefix) and key.endswith("}")
+    }
+
+
 def scrape_engines(urls: list[str]) -> dict[str, dict[str, Any]]:
     """Return `{url: snapshot}` so before/after pairing cannot misalign."""
     out: dict[str, dict[str, Any]] = {}
@@ -286,6 +296,12 @@ def run_round(
             "session_hint_delta": round(session_delta, 1),
         },
         "engines": engine_delta,
+        # The exact signal the strategy now routes on, per replica.
+        "apc_window": {
+            "window_hit_rate": series(after, "nebula_router_prefix_window_hit_rate"),
+            "baseline_hit_rate": series(after, "nebula_router_prefix_baseline_hit_rate"),
+            "cold": series(after, "nebula_router_prefix_cold"),
+        },
     }
 
 
@@ -373,6 +389,31 @@ def compare(summary: dict[str, Any]) -> dict[str, Any]:
 
 def _fmt(value: Any) -> str:
     return f"{value:.1f}" if isinstance(value, (int, float)) else "n/a"
+
+
+def print_apc_windows(rounds: list[dict[str, Any]]) -> None:
+    """Show the windowed hit rate / baseline of the last round per strategy."""
+    latest: dict[str, dict[str, Any]] = {}
+    for round_ in rounds:
+        if round_["round"] > 0:
+            latest[round_["strategy"]] = round_
+    printed = False
+    for strategy, round_ in latest.items():
+        apc = round_.get("apc_window") or {}
+        windows = apc.get("window_hit_rate") or {}
+        if not windows:
+            continue
+        if not printed:
+            print("\nwindowed APC hit rate per replica (last measured round):")
+            printed = True
+        baselines = apc.get("baseline_hit_rate") or {}
+        cold = apc.get("cold") or {}
+        for labels, window in sorted(windows.items()):
+            print(
+                f"  {strategy:<18}{labels} window={window:.3f} "
+                f"baseline={baselines.get(labels, float('nan')):.3f} "
+                f"cold={int(cold.get(labels, 0))}"
+            )
 
 
 def print_report(summary: dict[str, Any], comparison: dict[str, Any]) -> None:
@@ -527,6 +568,7 @@ def main() -> int:
         "comparison": comparison,
     }
     print_report(summary, comparison)
+    print_apc_windows(all_rounds)
     if args.out:
         Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out).write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
