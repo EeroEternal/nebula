@@ -204,6 +204,12 @@ impl PrefixAffinity {
     fn owner_is_warm(&self, stats: Option<&EndpointStats>) -> bool {
         stats.is_none_or(|s| !prefix_cache_is_cold(s, self.min_hit_rate, self.owner_kv_max))
     }
+
+    /// Whether this selection actually left a cold owner. When every replica is
+    /// cold the fallback can still land back on the owner, which is not a spillover.
+    fn counts_as_cold_spillover(&self, owner: &Candidate<'_>, chosen: &EndpointInfo) -> bool {
+        !self.owner_is_warm(owner.stats) && chosen.replica_id != owner.endpoint.replica_id
+    }
 }
 
 impl RoutingStrategy for PrefixAffinity {
@@ -235,15 +241,20 @@ impl RoutingStrategy for PrefixAffinity {
         if owner_warm && owner_pending <= min_pending.saturating_add(self.owner_load_slack) {
             return Some(owner.endpoint);
         }
-        if !owner_warm {
-            PREFIX_COLD_SPILLOVER_TOTAL.fetch_add(1, Ordering::Relaxed);
-        }
-        candidates
+        let chosen = candidates
             .iter()
             .filter(|c| self.owner_is_warm(c.stats))
             .min_by_key(|c| (load_score(c), c.endpoint.replica_id))
             .map(|c| c.endpoint)
-            .or_else(|| LeastPending.select(candidates, None))
+            .or_else(|| LeastPending.select(candidates, None));
+        // Count only real departures: when every replica is cold the fallback can
+        // still land back on the owner, which is not a spillover.
+        if let Some(c) = chosen {
+            if self.counts_as_cold_spillover(owner, c) {
+                PREFIX_COLD_SPILLOVER_TOTAL.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        chosen
     }
 }
 
@@ -450,6 +461,34 @@ mod tests {
 
         let chosen = strat().select(&candidates, Some(seed)).unwrap();
         assert_eq!(chosen.replica_id, 1);
+    }
+
+    #[test]
+    fn cold_owner_with_no_warm_alternative_is_not_counted_as_spillover() {
+        let seed = 2024;
+        let ids = [0u32, 1, 2];
+        let owner = owner_id(seed, &ids);
+
+        let endpoints: Vec<_> = ids.iter().map(|&id| endpoint(id)).collect();
+        let stats: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                // Every replica is cold; the owner also happens to be the least loaded,
+                // so the all-cold fallback lands back on it.
+                let pending = if id == owner { 0 } else { 9 };
+                stats(id, pending, Some(0.2), Some(0.01), Some(256.0))
+            })
+            .collect();
+        let candidates = candidates(&endpoints, &stats);
+        let owner_cand = candidates
+            .iter()
+            .find(|c| c.endpoint.replica_id == owner)
+            .unwrap();
+        let strat = strat();
+
+        let chosen = strat.select(&candidates, Some(seed)).unwrap();
+        assert_eq!(chosen.replica_id, owner);
+        assert!(!strat.counts_as_cold_spillover(owner_cand, chosen));
     }
 
     #[test]
