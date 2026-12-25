@@ -58,6 +58,7 @@ def run_one(
     max_tokens: int,
     api_key: str | None,
     timeout_s: float,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     payload = json.dumps(
         {
@@ -71,6 +72,8 @@ def run_one(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    if extra_headers:
+        headers.update(extra_headers)
 
     req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     t0 = time.perf_counter()

@@ -50,6 +50,12 @@ from verify_bench import VOCAB, percentile, run_one  # noqa: E402
 ASSISTANT_PLACEHOLDER = "assistant says the answer is recorded ."
 WARM_PREFIX_BASE = 100
 MEASURED_PREFIX_BASE = 1_000
+# `Router::extract_prefix_seed()` hashes only the first 2048 bytes of a `prompt`
+# body. If the shared prefix is shorter than that, each turn's appended tail
+# changes the seed and every turn lands on a different owner, which silently
+# invalidates the whole measurement.
+ROUTER_PREFIX_SEED_BYTES = 2048
+SESSION_HEADER = "x-session-id"
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +83,7 @@ def run_conversation(conv_idx: int, args: argparse.Namespace) -> list[dict[str, 
     rows: list[dict[str, Any]] = []
     for turn in range(1, args.turns + 1):
         prompt = f"{history} {build_turn_tail(turn, args.suffix_words)}"
+        extra = {SESSION_HEADER: f"conv-{conv_idx}"} if args.session_ids else None
         row = run_one(
             conv_idx * 1_000 + turn,
             args.completions_url,
@@ -85,6 +92,7 @@ def run_conversation(conv_idx: int, args: argparse.Namespace) -> list[dict[str, 
             args.max_tokens,
             args.api_key or None,
             args.timeout_s,
+            extra_headers=extra,
         )
         row["conv"] = conv_idx
         row["turn"] = turn
@@ -254,6 +262,11 @@ def run_round(
         "strategy": strategy,
         "round": round_idx,
         "prefix_base": prefix_base,
+        # Without a reset command the first measured round of each strategy is the
+        # only cold one; later rounds reuse the same prefix range and are warm.
+        "cache_state": (
+            "cold-reset" if args.reset_cmd else ("cold" if round_idx <= 1 else "warm")
+        ),
         "wall_s": round(wall_s, 2),
         "throughput_rps": round(overall["ok"] / wall_s, 2),
         "goodput_rps": round(overall["slo_ok"] / wall_s, 2),
@@ -402,6 +415,11 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--engine-metrics", default="", help="Comma-separated XEngine /metrics URLs")
     ap.add_argument("--model", required=True, help="Served model name exposed by the gateway")
     ap.add_argument("--api-key", default="")
+    ap.add_argument(
+        "--session-ids",
+        action="store_true",
+        help="Send x-session-id per conversation so the sticky-anchor path is exercised",
+    )
     ap.add_argument("--prefixes", type=int, default=8, help="Concurrent conversations")
     ap.add_argument("--prefix-words", type=int, default=1024)
     ap.add_argument("--suffix-words", type=int, default=24, help="Per-turn appended question words")
@@ -440,6 +458,17 @@ def parse_args() -> argparse.Namespace:
         ap.error("--turns must be >= 2 so warm-turn TTFT is meaningful")
     if not args.static_strategy and not args.restart_cmd:
         ap.error("either --restart-cmd or --static-strategy is required")
+    args.prefix_seed_bytes = len(build_prefix(0, args.prefix_words).encode("utf-8"))
+    args.seed_stable_across_turns = args.prefix_seed_bytes >= ROUTER_PREFIX_SEED_BYTES
+    if not args.seed_stable_across_turns:
+        print(
+            f"[prefix-affinity-ab] WARNING: the shared prefix is only "
+            f"{args.prefix_seed_bytes} bytes, below the router's "
+            f"{ROUTER_PREFIX_SEED_BYTES}-byte seed window. Each turn's tail changes "
+            "the Rendezvous seed, so turns will NOT stick to one owner and the warm "
+            "TTFT comparison is meaningless. Raise --prefix-words (default 1024).",
+            file=sys.stderr,
+        )
     return args
 
 
@@ -459,7 +488,7 @@ def main() -> int:
             apply_strategy(strategy, args)
             for w in range(args.warmup_rounds):
                 print(f"[prefix-affinity-ab] warmup {strategy} #{w + 1}")
-                run_round(strategy, 0, WARM_PREFIX_BASE + 200 * idx, args)
+                run_round(strategy, -(w + 1), WARM_PREFIX_BASE + 200 * idx, args)
 
     for round_idx in range(args.rounds):
         for strategy in abba_order(args.strategies, round_idx):
@@ -483,11 +512,14 @@ def main() -> int:
             "rounds": args.rounds,
             "warmup_rounds": args.warmup_rounds,
             "strategies": args.strategies,
+            "session_ids": args.session_ids,
+            "prefix_seed_bytes": args.prefix_seed_bytes,
+            "seed_stable_across_turns": args.seed_stable_across_turns,
             "engine_metrics": args.engine_metrics,
             "cache_state": (
                 "cold-reset before each measured round"
                 if args.reset_cmd
-                else "warm steady state; no cold reset (per-strategy prefix isolation only)"
+                else "no cold reset: round 1 per strategy is cold, later rounds are warm"
             ),
         },
         "rounds": all_rounds,
