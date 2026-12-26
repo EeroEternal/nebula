@@ -574,6 +574,7 @@ pub async fn scrape_xengine_stats(
 
     let ts_ms = now_ms();
     let stats = parse_xengine_metrics_text(&text, model_uid, replica_id, ts_ms);
+    super::telemetry::enqueue(base_url, &stats);
     let diag = common::parse_engine_scrape_diagnostics(Some("xengine"), &text);
     if let Some(tau) = diag.spec_decode_mean_acceptance_length {
         tracing::debug!(

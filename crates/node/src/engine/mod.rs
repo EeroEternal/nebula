@@ -1,5 +1,6 @@
 pub mod container;
 pub mod discover;
+mod telemetry;
 pub mod xengine;
 
 use std::collections::BTreeMap;
