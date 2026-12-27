@@ -64,7 +64,7 @@ impl GoodputObservation {
     ) -> Self {
         let sse_chunk_count = tracker.content_chunk_count();
         let output_tokens = tracker.reported_output_tokens();
-        let completed_ok = transport_ok && tracker.stream_completed();
+        let completed_ok = transport_ok && tracker.stream_completed() && !tracker.stream_aborted();
         let mode = if output_tokens == Some(1) && sse_chunk_count == 1 {
             RequestTimingMode::SingleToken
         } else {
@@ -1820,5 +1820,86 @@ mod tests {
             output_tokens: None,
         };
         assert_eq!(slo.classify(&failed_non_stream), GoodputOutcome::Failed);
+    }
+
+    #[test]
+    fn r29_aborted_sse_and_missing_done_classified_as_failed_matching_evalith() {
+        let slo = GoodputSloConfig {
+            ttft_slo_secs: Some(1.0),
+            tpot_slo_secs: None,
+            e2el_slo_secs: None,
+            max_sse_gap_p99_secs: None,
+            max_sse_gap_secs: None,
+        };
+        let t0 = std::time::Instant::now();
+        let ts = t0 + std::time::Duration::from_millis(100);
+
+        let eval = |sse_bytes: &[u8]| -> (bool, bool, GoodputOutcome) {
+            let mut tracker = router::SseDecodeTracker::default();
+            tracker.feed_at(sse_bytes, ts);
+            let obs = GoodputObservation::from_sse_tracker(
+                &tracker,
+                true,
+                Some(0.100),
+                tracker.finish_tpot_at(ts),
+                Some(0.100),
+            );
+            (
+                tracker.stream_aborted(),
+                tracker.stream_completed(),
+                slo.classify_observation(&obs),
+            )
+        };
+
+        // Exact Evalith-shared HTTP 200 SSE byte payloads (1 content frame, completion_tokens=1, TTFT SLO=1000ms):
+        // 1. finish_reason="stop" + data: [DONE] -> Met
+        let (aborted, completed, outcome) = eval(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+        );
+        assert!(!aborted);
+        assert!(completed);
+        assert_eq!(outcome, GoodputOutcome::Met);
+
+        // 2. finish_reason="abort" + data: [DONE] -> Failed (even with [DONE]!)
+        let (aborted, completed, outcome) = eval(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"abort\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+        );
+        assert!(aborted);
+        assert!(!completed);
+        assert_eq!(outcome, GoodputOutcome::Failed);
+
+        // 3. finish_reason="error" / "cancelled" / "canceled" / "aborted" / "failed" / "timeout" + [DONE] -> Failed
+        for reason in [
+            "error",
+            "cancelled",
+            "canceled",
+            "aborted",
+            "failed",
+            "timeout",
+        ] {
+            let bytes = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":1}}}}\n\ndata: [DONE]\n\n"
+            );
+            let (aborted, completed, outcome) = eval(bytes.as_bytes());
+            assert!(aborted, "reason={reason}");
+            assert!(!completed, "reason={reason}");
+            assert_eq!(outcome, GoodputOutcome::Failed, "reason={reason}");
+        }
+
+        // 4. finish_reason="stop" + NO data: [DONE] -> Failed (matching Evalith 1:1!)
+        let (aborted, completed, outcome) = eval(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n",
+        );
+        assert!(!aborted);
+        assert!(!completed);
+        assert_eq!(outcome, GoodputOutcome::Failed);
+
+        // 5. Top-level SSE JSON error event + data: [DONE] -> Failed
+        let (aborted, completed, outcome) = eval(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: {\"error\":{\"message\":\"upstream abort\",\"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n",
+        );
+        assert!(aborted);
+        assert!(!completed);
+        assert_eq!(outcome, GoodputOutcome::Failed);
     }
 }

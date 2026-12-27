@@ -464,7 +464,9 @@ async fn proxy_chat_as_responses(
             }
             let e2el = started_at.elapsed().as_secs_f64();
             let transport_ok = !aborted;
-            let completed_ok = transport_ok && decode_tracker.stream_completed();
+            let completed_ok = transport_ok
+                && decode_tracker.stream_completed()
+                && !decode_tracker.stream_aborted();
             let tpot = if completed_ok {
                 metrics.observe_e2e_latency(&model_for_metrics, e2el);
                 let t = decode_tracker.finish_tpot();
@@ -796,7 +798,9 @@ async fn proxy_chat_as_anthropic(
             }
             let e2el = started_at.elapsed().as_secs_f64();
             let transport_ok = !aborted;
-            let completed_ok = transport_ok && decode_tracker.stream_completed();
+            let completed_ok = transport_ok
+                && decode_tracker.stream_completed()
+                && !decode_tracker.stream_aborted();
             let tpot = if completed_ok {
                 metrics.observe_e2e_latency(&model_for_metrics, e2el);
                 let t = decode_tracker.finish_tpot();

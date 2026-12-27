@@ -499,7 +499,9 @@ pub async fn forward_upstream_response(
             }
             if let Some((ref m, _)) = routed_for_stream {
                 let transport_ok = !aborted && status.is_success();
-                let completed_ok = transport_ok && decode_tracker.stream_completed();
+                let completed_ok = transport_ok
+                    && decode_tracker.stream_completed()
+                    && !decode_tracker.stream_aborted();
                 let e2el = req_start.map(|req_t0| req_t0.elapsed().as_secs_f64());
                 let tpot = if completed_ok {
                     if let Some(secs) = e2el {
@@ -1205,5 +1207,161 @@ mod tests {
 
         srv_a.abort();
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn r29_forward_upstream_response_aborted_sse_and_missing_done_classified_as_failed() {
+        use axum::{routing::post, Router as AxumRouter};
+        use std::sync::Arc;
+
+        let sse_stop_done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        let sse_abort_done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"abort\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        let sse_error_done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"error\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        let sse_cancelled_done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"cancelled\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
+        let sse_stop_no_done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = AxumRouter::new()
+            .route(
+                "/stop_done",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse_stop_done,
+                    )
+                }),
+            )
+            .route(
+                "/abort_done",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse_abort_done,
+                    )
+                }),
+            )
+            .route(
+                "/error_done",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse_error_done,
+                    )
+                }),
+            )
+            .route(
+                "/cancelled_done",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse_cancelled_done,
+                    )
+                }),
+            )
+            .route(
+                "/stop_no_done",
+                post(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse_stop_no_done,
+                    )
+                }),
+            );
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let slo = crate::metrics::GoodputSloConfig {
+            ttft_slo_secs: Some(1.0),
+            tpot_slo_secs: None,
+            e2el_slo_secs: None,
+            max_sse_gap_p99_secs: None,
+            max_sse_gap_secs: None,
+        };
+
+        let run_case = |path: &'static str, expected_met: u64, expected_failed: u64| async move {
+            let store = Arc::new(meta::MetaStoreHandle::in_memory());
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let st = AppState {
+                _noop: Arc::new(()),
+                router_base_url: String::new(),
+                router: None,
+                retry_max: 0,
+                retry_backoff_ms: 10,
+                stage_timing: false,
+                queues: None,
+                http: http.clone(),
+                upstream: Arc::new(common::ReqwestTransport::new(http.clone())),
+                store: store.clone(),
+                auth: crate::platform_auth::build_gateway_auth(store),
+                metrics: Arc::new(crate::metrics::Metrics::with_goodput_slo(slo)),
+                max_request_body_bytes: 1024 * 1024,
+                log_path: String::new(),
+                audit: None,
+                bff_url: String::new(),
+                tenant_admission: common::TenantAdmission::new(),
+                meta_snapshot: crate::sync::GatewayMetaSnapshot::new(),
+                response_state: Arc::new(crate::responses::ResponseStateStore::default()),
+                member_registry: None,
+                session_extract: common::SessionExtractConfig::default(),
+            };
+
+            let req_start = std::time::Instant::now();
+            let raw_resp = http
+                .post(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            let upstream_resp = UpstreamResponse::from_reqwest(raw_resp);
+            let out = forward_upstream_response(
+                &st,
+                upstream_resp,
+                Some("req-r29"),
+                Some(req_start),
+                None,
+                0,
+                0,
+                None,
+                None,
+                Some(("qwen".to_string(), 0)),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(out.status(), StatusCode::OK, "path={path}");
+            // Drain stream completely; the spawned task records goodput before dropping tx.
+            let body = axum::body::to_bytes(out.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(!body.is_empty(), "path={path}");
+
+            let rendered = crate::metrics::render_metrics(&st.metrics);
+            assert!(
+                rendered.contains(&format!(
+                    "nebula_gateway_goodput_requests_total{{model_uid=\"qwen\",outcome=\"met\"}} {expected_met}"
+                )),
+                "path={path}\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "nebula_gateway_goodput_requests_total{{model_uid=\"qwen\",outcome=\"failed\"}} {expected_failed}"
+                )),
+                "path={path}\n{rendered}"
+            );
+        };
+
+        run_case("/stop_done", 1, 0).await;
+        run_case("/abort_done", 0, 1).await;
+        run_case("/error_done", 0, 1).await;
+        run_case("/cancelled_done", 0, 1).await;
+        run_case("/stop_no_done", 0, 1).await;
+
+        srv.abort();
     }
 }

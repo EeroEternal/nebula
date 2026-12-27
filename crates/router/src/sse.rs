@@ -15,7 +15,11 @@ pub struct SseDecodeTracker {
     usage_only_chunk_count: u64,
     reported_completion_tokens: Option<u32>,
     seen_done: bool,
-    seen_finish_reason: bool,
+    seen_valid_finish_reason: bool,
+    seen_abort_finish_reason: bool,
+    seen_error_event: bool,
+    seen_protocol_terminal: bool,
+    last_finish_reason: Option<String>,
     max_chunk_gap_secs: Option<f64>,
     chunk_gaps_secs: Vec<f64>,
 }
@@ -55,6 +59,20 @@ impl SseDecodeTracker {
     fn inspect_line(&mut self, raw_line: &[u8], now: std::time::Instant) -> Option<f64> {
         let text = std::str::from_utf8(raw_line).ok()?;
         let trimmed = text.trim();
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            let ev_name = ev.trim();
+            if ev_name.eq_ignore_ascii_case("message_stop")
+                || ev_name.eq_ignore_ascii_case("response.completed")
+            {
+                self.seen_protocol_terminal = true;
+            } else if ev_name.eq_ignore_ascii_case("error")
+                || ev_name.eq_ignore_ascii_case("response.failed")
+                || ev_name.eq_ignore_ascii_case("response.incomplete")
+            {
+                self.seen_error_event = true;
+            }
+            return None;
+        }
         let rest = trimmed.strip_prefix("data:")?;
         let payload = rest.trim();
         if payload.is_empty() {
@@ -65,6 +83,21 @@ impl SseDecodeTracker {
             return None;
         }
         let val = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+        if has_error_payload(&val) {
+            self.seen_error_event = true;
+        }
+        if let Some(ev_type) = val.get("type").and_then(|v| v.as_str()).map(str::trim) {
+            if ev_type.eq_ignore_ascii_case("message_stop")
+                || ev_type.eq_ignore_ascii_case("response.completed")
+            {
+                self.seen_protocol_terminal = true;
+            } else if ev_type.eq_ignore_ascii_case("error")
+                || ev_type.eq_ignore_ascii_case("response.failed")
+                || ev_type.eq_ignore_ascii_case("response.incomplete")
+            {
+                self.seen_error_event = true;
+            }
+        }
         let has_usage = val.get("usage").is_some_and(|u| !u.is_null());
         if let Some(usage) = val.get("usage") {
             if let Some(n) = usage
@@ -76,14 +109,25 @@ impl SseDecodeTracker {
             }
         }
         if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
-            if choices.iter().any(|choice| {
-                choice
+            for choice in choices {
+                if let Some(reason) = choice
                     .get("finish_reason")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.is_empty())
-            }) {
-                self.seen_finish_reason = true;
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.record_finish_reason(reason);
+                }
             }
+        }
+        if let Some(stop_reason) = val
+            .get("delta")
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.record_finish_reason(stop_reason);
         }
         let emitted = sse_frame_token_events(&val);
         if emitted > 0 {
@@ -161,6 +205,21 @@ impl SseDecodeTracker {
         self.reported_completion_tokens.is_none()
     }
 
+    fn record_finish_reason(&mut self, reason: &str) {
+        self.last_finish_reason = Some(reason.to_string());
+        if is_abort_finish_reason(reason) {
+            self.seen_abort_finish_reason = true;
+        } else if is_valid_finish_reason(reason) {
+            self.seen_valid_finish_reason = true;
+        }
+    }
+
+    /// Explicitly mark a non-`[DONE]` protocol stream (e.g., Anthropic `message_stop`
+    /// or Responses `response.completed`) as having reached its clean terminal event.
+    pub fn mark_protocol_terminal(&mut self) {
+        self.seen_protocol_terminal = true;
+    }
+
     /// True when `data: [DONE]` was observed on the stream.
     pub fn seen_done(&self) -> bool {
         self.seen_done
@@ -168,12 +227,44 @@ impl SseDecodeTracker {
 
     /// True when any choice reported a non-empty `finish_reason`.
     pub fn seen_finish_reason(&self) -> bool {
-        self.seen_finish_reason
+        self.last_finish_reason.is_some()
     }
 
-    /// True when the SSE stream terminated cleanly via `[DONE]` or a non-empty `finish_reason`.
+    /// True when a normal/non-abort `finish_reason` (e.g., `stop`, `length`, `tool_calls`) was seen.
+    pub fn seen_valid_finish_reason(&self) -> bool {
+        self.seen_valid_finish_reason
+    }
+
+    /// True when an explicit abort/error `finish_reason` was observed on any choice.
+    pub fn seen_abort_finish_reason(&self) -> bool {
+        self.seen_abort_finish_reason
+    }
+
+    /// True when an explicit SSE error frame or failed/incomplete protocol event was observed.
+    pub fn seen_error_event(&self) -> bool {
+        self.seen_error_event
+    }
+
+    /// Most recent non-empty `finish_reason` (or Anthropic `stop_reason`) observed on the stream.
+    pub fn last_finish_reason(&self) -> Option<&str> {
+        self.last_finish_reason.as_deref()
+    }
+
+    /// True when the SSE stream observed an abort/error `finish_reason` or an error event.
+    ///
+    /// Takes strict precedence over `data: [DONE]` or protocol terminal markers.
+    pub fn stream_aborted(&self) -> bool {
+        self.seen_abort_finish_reason || self.seen_error_event
+    }
+
+    /// True when the SSE stream terminated cleanly without abort/error markers.
+    ///
+    /// For OpenAI SSE (`/v1/chat/completions`, `/v1/completions`), requires `!stream_aborted() && seen_done`
+    /// so `finish_reason="stop"` without `data: [DONE]` is rejected as incomplete.
+    /// Non-`[DONE]` protocols (Anthropic `message_stop`, Responses `response.completed`) satisfy
+    /// completion via `seen_protocol_terminal` / `mark_protocol_terminal()`.
     pub fn stream_completed(&self) -> bool {
-        self.seen_done || self.seen_finish_reason
+        !self.stream_aborted() && (self.seen_done || self.seen_protocol_terminal)
     }
 
     /// Maximum inter-token SSE chunk gap observed on this stream in seconds.
@@ -217,6 +308,35 @@ impl SseDecodeTracker {
         }
         let decode_secs = end.saturating_duration_since(first_at).as_secs_f64();
         Some(decode_secs / (tokens as f64))
+    }
+}
+
+fn is_abort_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "abort" | "aborted" | "error" | "cancelled" | "canceled" | "failed" | "timeout"
+    )
+}
+
+fn is_valid_finish_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "stop"
+            | "length"
+            | "tool_calls"
+            | "content_filter"
+            | "function_call"
+            | "end_turn"
+            | "max_tokens"
+            | "tool_use"
+    )
+}
+
+fn has_error_payload(val: &serde_json::Value) -> bool {
+    match val.get("error") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
     }
 }
 
@@ -455,6 +575,134 @@ mod tests {
         assert_eq!(tracker.content_chunk_count(), 2);
         assert!(!tracker.seen_done());
         assert!(!tracker.seen_finish_reason());
+        assert!(!tracker.stream_aborted());
         assert!(!tracker.stream_completed());
+    }
+
+    #[test]
+    fn r29_aborted_finish_reason_error_event_missing_done_and_protocol_terminals() {
+        let t0 = Instant::now();
+        let ts = t0 + Duration::from_millis(50);
+
+        // 1. finish_reason="stop" + [DONE] -> completed, not aborted.
+        let mut ok_tracker = SseDecodeTracker::default();
+        ok_tracker.feed_at(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+            ts,
+        );
+        assert!(ok_tracker.seen_done());
+        assert!(ok_tracker.seen_valid_finish_reason());
+        assert!(!ok_tracker.seen_abort_finish_reason());
+        assert_eq!(ok_tracker.last_finish_reason(), Some("stop"));
+        assert!(!ok_tracker.stream_aborted());
+        assert!(ok_tracker.stream_completed());
+
+        // 2. Abort/error finish_reasons + [DONE] -> stream_aborted takes strict precedence!
+        for reason in [
+            "abort",
+            "aborted",
+            "error",
+            "cancelled",
+            "canceled",
+            "failed",
+            "timeout",
+            "ABORT",
+            "Cancelled",
+        ] {
+            let mut tr = SseDecodeTracker::default();
+            let payload = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":1}}}}\n\ndata: [DONE]\n\n"
+            );
+            tr.feed_at(payload.as_bytes(), ts);
+            assert!(tr.seen_done(), "reason={reason}");
+            assert!(tr.seen_abort_finish_reason(), "reason={reason}");
+            assert!(!tr.seen_valid_finish_reason(), "reason={reason}");
+            assert_eq!(tr.last_finish_reason(), Some(reason));
+            assert!(tr.stream_aborted(), "reason={reason}");
+            assert!(!tr.stream_completed(), "reason={reason}");
+        }
+
+        // 3. finish_reason="stop" WITHOUT data: [DONE] -> incomplete (NOT completed!).
+        let mut missing_done = SseDecodeTracker::default();
+        missing_done.feed_at(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n",
+            ts,
+        );
+        assert!(!missing_done.seen_done());
+        assert!(missing_done.seen_valid_finish_reason());
+        assert!(!missing_done.stream_aborted());
+        assert!(!missing_done.stream_completed());
+
+        // 4. Top-level JSON "error" object even followed by [DONE] -> stream_aborted!
+        let mut err_tracker = SseDecodeTracker::default();
+        err_tracker.feed_at(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"error\":{\"message\":\"engine abort\",\"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n",
+            ts,
+        );
+        assert!(err_tracker.seen_done());
+        assert!(err_tracker.seen_error_event());
+        assert!(err_tracker.stream_aborted());
+        assert!(!err_tracker.stream_completed());
+
+        // 5. All valid finish reasons + [DONE] complete cleanly.
+        for reason in [
+            "stop",
+            "length",
+            "tool_calls",
+            "content_filter",
+            "function_call",
+            "end_turn",
+            "max_tokens",
+            "tool_use",
+        ] {
+            let mut tr = SseDecodeTracker::default();
+            let payload = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"{reason}\"}}],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":1}}}}\n\ndata: [DONE]\n\n"
+            );
+            tr.feed_at(payload.as_bytes(), ts);
+            assert!(tr.seen_valid_finish_reason(), "reason={reason}");
+            assert!(!tr.stream_aborted(), "reason={reason}");
+            assert!(tr.stream_completed(), "reason={reason}");
+        }
+
+        // 6. Protocol-aware non-[DONE] terminal events: Anthropic message_stop & Responses completed.
+        let mut anth_ok = SseDecodeTracker::default();
+        anth_ok.feed_at(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ts,
+        );
+        assert!(!anth_ok.seen_done());
+        assert!(anth_ok.seen_valid_finish_reason());
+        assert!(!anth_ok.stream_aborted());
+        assert!(anth_ok.stream_completed());
+
+        let mut resp_ok = SseDecodeTracker::default();
+        resp_ok.feed_at(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+            ts,
+        );
+        assert!(!resp_ok.seen_done());
+        assert!(!resp_ok.stream_aborted());
+        assert!(resp_ok.stream_completed());
+
+        // 7. Protocol error/failed/incomplete events mark stream_aborted even with terminal marker.
+        for bad_ev in [
+            b"event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".as_slice(),
+            b"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_2\"}}\n\ndata: [DONE]\n\n".as_slice(),
+            b"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_3\"}}\n\ndata: [DONE]\n\n".as_slice(),
+        ] {
+            let mut tr = SseDecodeTracker::default();
+            tr.feed_at(bad_ev, ts);
+            assert!(tr.stream_aborted());
+            assert!(!tr.stream_completed());
+        }
+
+        // 8. Explicit mark_protocol_terminal() respects stream_aborted precedence.
+        let mut manual = SseDecodeTracker::default();
+        manual.mark_protocol_terminal();
+        assert!(manual.stream_completed());
+        manual.feed_at(b"data: {\"error\":{\"message\":\"late error\"}}\n\n", ts);
+        assert!(manual.stream_aborted());
+        assert!(!manual.stream_completed());
     }
 }
