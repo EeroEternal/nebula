@@ -668,18 +668,24 @@ fn compute_desired_replicas(
         0.0
     };
 
-    // Compute average pending requests
-    let avg_pending: f64 =
-        stats.iter().map(|s| s.pending_requests as f64).sum::<f64>() / stats.len() as f64;
+    // Compute average pending requests over replicas with observed pending counts.
+    let observed_pending: Vec<u64> = stats.iter().filter_map(|s| s.observed_pending()).collect();
+    let avg_pending: Option<f64> = if observed_pending.is_empty() {
+        None
+    } else {
+        Some(observed_pending.iter().sum::<u64>() as f64 / observed_pending.len() as f64)
+    };
 
     // Scale-up: if avg KV cache usage > threshold OR avg pending > threshold
-    if avg_kv_usage > SCALE_UP_KV_THRESHOLD || avg_pending > SCALE_UP_PENDING_THRESHOLD {
+    if avg_kv_usage > SCALE_UP_KV_THRESHOLD
+        || avg_pending.is_some_and(|p| p > SCALE_UP_PENDING_THRESHOLD)
+    {
         let target = (current + 1).min(max_replicas);
         if target > current {
             info!(
                 model_uid=%plan.model_uid,
                 avg_kv_usage=format!("{:.2}", avg_kv_usage),
-                avg_pending=format!("{:.1}", avg_pending),
+                avg_pending=format!("{:.1}", avg_pending.unwrap_or(0.0)),
                 current=current,
                 target=target,
                 "autoscale: scaling up"
@@ -688,21 +694,25 @@ fn compute_desired_replicas(
         }
     }
 
-    // Scale-down: if avg pending == 0 and KV usage is low, and cooldown has passed
-    if avg_pending <= SCALE_DOWN_IDLE_THRESHOLD && avg_kv_usage < SCALE_UP_KV_THRESHOLD * 0.5 {
-        let plan_age = now.saturating_sub(plan.effective_updated_at_ms());
-        if plan_age > SCALE_DOWN_COOLDOWN_MS && current > min_replicas {
-            let target = (current - 1).max(min_replicas);
-            info!(
-                model_uid=%plan.model_uid,
-                avg_kv_usage=format!("{:.2}", avg_kv_usage),
-                avg_pending=format!("{:.1}", avg_pending),
-                current=current,
-                target=target,
-                plan_age_ms=plan_age,
-                "autoscale: scaling down"
-            );
-            return target;
+    // Scale-down: only when pending was actually observed (never fabricate 0 from Unknown!)
+    if let Some(avg_pending_val) = avg_pending {
+        if avg_pending_val <= SCALE_DOWN_IDLE_THRESHOLD
+            && avg_kv_usage < SCALE_UP_KV_THRESHOLD * 0.5
+        {
+            let plan_age = now.saturating_sub(plan.effective_updated_at_ms());
+            if plan_age > SCALE_DOWN_COOLDOWN_MS && current > min_replicas {
+                let target = (current - 1).max(min_replicas);
+                info!(
+                    model_uid=%plan.model_uid,
+                    avg_kv_usage=format!("{:.2}", avg_kv_usage),
+                    avg_pending=format!("{:.1}", avg_pending_val),
+                    current=current,
+                    target=target,
+                    plan_age_ms=plan_age,
+                    "autoscale: scaling down"
+                );
+                return target;
+            }
         }
     }
 
@@ -730,6 +740,8 @@ mod assignment_tests {
             base_url: Some("http://127.0.0.1:10824".into()),
             engine_type: None,
             role: Default::default(),
+            lifecycle_state: None,
+            render_fingerprint: None,
         }
     }
 

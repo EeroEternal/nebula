@@ -110,6 +110,29 @@ async fn fetch(client: &reqwest::Client, base: &str) -> Option<Workload> {
     Some(data)
 }
 
+fn is_safe_fingerprint(fp: &str) -> bool {
+    !fp.is_empty()
+        && fp.len() <= 128
+        && fp
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.'))
+}
+
+fn build_workload_json(stats: &EndpointStats) -> Option<serde_json::Value> {
+    let wl = stats.workload.as_ref().filter(|w| !w.is_empty())?;
+    let render_fingerprint = wl
+        .render_fingerprint
+        .as_deref()
+        .filter(|fp| is_safe_fingerprint(fp));
+    Some(serde_json::json!({
+        "queued_prefill_tokens": wl.queued_prefill_tokens,
+        "decode_kv_tokens": wl.decode_kv_tokens(),
+        "engine_idle": wl.engine_idle,
+        "triton_recompilations": wl.triton_recompilations,
+        "render_fingerprint": render_fingerprint,
+    }))
+}
+
 async fn export(client: &reqwest::Client, root: &Path, job: Job) -> std::io::Result<()> {
     use tokio::{fs, io::AsyncWriteExt};
     let s = job.stats;
@@ -131,12 +154,13 @@ async fn export(client: &reqwest::Client, root: &Path, job: Job) -> std::io::Res
             "epoch": digest(&t.instance), "commit": t.commit, "every": t.every, "samples": t.samples
         })
     });
+    let workload = build_workload_json(&s);
     let data = serde_json::json!({
         "schema": "nebula.telemetry.v1", "ts_ms": s.last_updated_ms,
         "source": source, "model": digest(&s.model_uid),
         "running": s.running_requests, "waiting": s.waiting_requests,
         "kv_usage": s.kv_cache_usage, "prefix_hit": s.prefix_cache_hit_rate,
-        "preemptions": s.num_preemptions_total, "trace": trace,
+        "preemptions": s.num_preemptions_total, "workload": workload, "trace": trace,
     });
     let tmp = dir.join(format!(".{}-{}.tmp", std::process::id(), s.last_updated_ms));
     let mut file = fs::OpenOptions::new()
@@ -156,6 +180,7 @@ async fn export(client: &reqwest::Client, root: &Path, job: Job) -> std::io::Res
     }
     tracing::debug!(
         has_trace = !data["trace"].is_null(),
+        has_workload = !data["workload"].is_null(),
         "telemetry export attempted"
     );
     result
@@ -222,6 +247,45 @@ mod tests {
             }
             assert_eq!(data["ts_ms"], t / 60000 * 60000);
         }
+
+        // Additive workload snapshot export (backward-compatible extension).
+        export(
+            &client,
+            &root,
+            Job {
+                base: base.clone(),
+                stats: EndpointStats {
+                    model_uid: "secret-model".into(),
+                    last_updated_ms: 120000,
+                    waiting_requests: Some(1),
+                    running_requests: Some(2),
+                    kv_cache_usage: Some(0.35),
+                    workload: Some(common::WorkloadSnapshot {
+                        queued_prefill_tokens: Some(2048),
+                        queued_decode_kv_tokens: Some(512),
+                        scheduled_decode_kv_tokens: Some(16384),
+                        engine_idle: Some(false),
+                        triton_recompilations: Some(1),
+                        render_fingerprint: Some("rf1:deadbeef".into()),
+                        kv_ledger_quarantined_pages: None,
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .await?;
+        let raw_wl =
+            tokio::fs::read_to_string(root.join(digest("secret-model:0")).join("0002.json"))
+                .await?;
+        assert!(!raw_wl.contains("secret-model") && !raw_wl.contains("127.0.0.1"));
+        let data_wl: serde_json::Value = serde_json::from_str(&raw_wl)?;
+        assert_eq!(data_wl["schema"], "nebula.telemetry.v1");
+        assert_eq!(data_wl["workload"]["queued_prefill_tokens"], 2048);
+        assert_eq!(data_wl["workload"]["decode_kv_tokens"], 16896);
+        assert_eq!(data_wl["workload"]["engine_idle"], false);
+        assert_eq!(data_wl["workload"]["triton_recompilations"], 1);
+        assert_eq!(data_wl["workload"]["render_fingerprint"], "rf1:deadbeef");
+
         assert!(fetch(&client, "http://192.0.2.1").await.is_none());
         server.abort();
         tokio::fs::remove_dir_all(root).await?;

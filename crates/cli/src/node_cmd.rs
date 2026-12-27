@@ -74,7 +74,7 @@ pub async fn load_endpoints_with_stats(store: &dyn MetaStore) -> anyhow::Result<
                 engine_type: ep.engine_type,
                 base_url: ep.base_url,
                 status_detail: ep.status_detail,
-                pending_requests: st.map(|s| s.pending_requests),
+                pending_requests: st.and_then(|s| s.observed_pending()),
                 running_requests: st.and_then(|s| s.running_requests),
                 waiting_requests: st.and_then(|s| s.waiting_requests),
                 kv_cache_usage: st.and_then(|s| s.kv_cache_usage),

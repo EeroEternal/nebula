@@ -374,14 +374,18 @@ pub async fn forward_upstream_response(
 
     if is_sse {
         let first_already_seen = prefetched_first.is_some();
-        if let (Some(_head), Some(req_t0), Some((ref m, _))) = (
+        let initial_ttft = if let (Some(_head), Some(req_t0), Some((ref m, _))) = (
             prefetched_first.as_ref(),
             req_start,
             routed_endpoint.as_ref(),
         ) {
             // The byte that let us commit 200 arrived here; TTFT is measured once.
-            st.metrics.observe_ttft(m, req_t0.elapsed().as_secs_f64());
-        }
+            let ttft = req_t0.elapsed().as_secs_f64();
+            st.metrics.observe_ttft(m, ttft);
+            Some(ttft)
+        } else {
+            None
+        };
         let mut upstream: std::pin::Pin<
             Box<dyn futures_util::Stream<Item = Result<Bytes, UpstreamError>> + Send>,
         > = match prefetched_first {
@@ -402,6 +406,7 @@ pub async fn forward_upstream_response(
             let _permit = permit;
             let _conc_guard = conc_guard;
             let mut first = !first_already_seen;
+            let mut observed_ttft = initial_ttft;
             let mut aborted = false;
             let mut decode_tracker = router::SseDecodeTracker::default();
             loop {
@@ -423,7 +428,9 @@ pub async fn forward_upstream_response(
                                     if let (Some(req_t0), Some((ref m, _))) =
                                         (req_start, routed_for_stream.as_ref())
                                     {
-                                        metrics.observe_ttft(m, req_t0.elapsed().as_secs_f64());
+                                        let ttft = req_t0.elapsed().as_secs_f64();
+                                        observed_ttft = Some(ttft);
+                                        metrics.observe_ttft(m, ttft);
                                     }
                                     if stage_timing {
                                         tracing::info!(
@@ -435,7 +442,11 @@ pub async fn forward_upstream_response(
                                         );
                                     }
                                 }
-                                decode_tracker.feed(&b);
+                                if let Some(gap) = decode_tracker.feed(&b) {
+                                    if let Some((ref m, _)) = routed_for_stream {
+                                        metrics.observe_sse_chunk_gap(m, gap);
+                                    }
+                                }
                                 if tx.send(Ok(b)).await.is_err() {
                                     aborted = true;
                                     metrics
@@ -479,21 +490,34 @@ pub async fn forward_upstream_response(
                                         "upstream stream stalled past the deadline",
                                     )))
                                     .await;
+                                aborted = true;
                                 break;
                             }
                         }
                     }
                 }
             }
-            if !aborted {
-                if let Some((ref m, _)) = routed_for_stream {
+            if let Some((ref m, _)) = routed_for_stream {
+                let tpot = if !aborted {
                     if let Some(req_t0) = req_start {
                         metrics.observe_e2e_latency(m, req_t0.elapsed().as_secs_f64());
                     }
-                    if let Some(tpot) = decode_tracker.finish_tpot() {
-                        metrics.observe_tpot(m, tpot);
+                    let t = decode_tracker.finish_tpot();
+                    if let Some(tpot_val) = t {
+                        metrics.observe_tpot(m, tpot_val);
                     }
-                }
+                    t
+                } else {
+                    None
+                };
+                metrics.record_goodput(
+                    m,
+                    !aborted && status.is_success(),
+                    observed_ttft,
+                    tpot,
+                    decode_tracker.max_chunk_gap_secs(),
+                    u64::from(decode_tracker.total_output_tokens()),
+                );
             }
         });
 
@@ -522,10 +546,12 @@ pub async fn forward_upstream_response(
         }
     };
     if let Some((ref m, _)) = routed_endpoint {
-        if let Some(req_t0) = req_start {
-            st.metrics
-                .observe_e2e_latency(m, req_t0.elapsed().as_secs_f64());
+        let elapsed = req_start.map(|req_t0| req_t0.elapsed().as_secs_f64());
+        if let Some(secs) = elapsed {
+            st.metrics.observe_e2e_latency(m, secs);
         }
+        st.metrics
+            .record_goodput(m, status.is_success(), elapsed, None, None, 0);
     }
     let _ = (tenant_id, session_id);
     if let Some(normalized) = maybe_normalize_router_error(status, &bytes) {
@@ -671,6 +697,7 @@ pub async fn forward_embedded(
             headers: req_headers,
             body: Some(body.clone()),
         };
+        let _inflight_guard = router.track_inflight(&ep.model_uid, ep.replica_id);
         match st.upstream.execute(upstream_request).await {
             Ok(mut resp) => {
                 if resp.status().is_server_error() {

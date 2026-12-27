@@ -38,7 +38,10 @@ pub use compat::{
     default_compatibility_rules, evaluate_compatibility, CompatCheckInput, CompatVerdict,
     CompatibilityRule, PlacementRejectReason,
 };
-pub use endpoint::{EndpointInfo, EndpointKind, EndpointStats, EndpointStatus};
+pub use endpoint::{
+    EndpointInfo, EndpointKind, EndpointLifecycleState, EndpointStats, EndpointStatus,
+    LoadObservation, WorkloadSnapshot,
+};
 pub use engine_args::{build_engine_extra_args, build_engine_extra_args_lenient};
 pub use engine_image::{EngineImage, ImagePullStatus, NodeImageStatus, VersionPolicy};
 pub use engine_metrics::{

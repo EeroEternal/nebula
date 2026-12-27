@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use common::{EndpointInfo, EndpointStatus, EngineAlertType, EngineProbeAlert, NodeStatus};
+use common::{
+    EndpointInfo, EndpointLifecycleState, EndpointStatus, EngineAlertType, EngineProbeAlert,
+    NodeStatus,
+};
 use meta::{MetaStore, MetaStoreHandle};
 
 use crate::docker_api::{
@@ -429,6 +432,7 @@ pub async fn heartbeat_loop(
                         let mut ep_guard = endpoint.lock().await;
                         if let Some(info) = ep_guard.get_mut(&target.rkey) {
                             info.status = EndpointStatus::Unhealthy;
+                            info.lifecycle_state = Some(EndpointLifecycleState::Faulted);
                             info.status_detail = Some(reason);
                             let _ = register_endpoint(&store, info, ttl_ms, lease_id).await;
                         }
@@ -437,11 +441,12 @@ pub async fn heartbeat_loop(
                 }
             }
 
-            let healthy = if container_failed {
-                false
+            let probe_outcome = if container_failed {
+                crate::engine::HealthProbeOutcome::faulted("container probe failed")
             } else {
-                target.engine.health_check(&probe).await
+                target.engine.probe_lifecycle(&probe).await
             };
+            let healthy = probe_outcome.ready_ok;
 
             if healthy {
                 let mut probe_alert_emitted = false;
@@ -459,12 +464,14 @@ pub async fn heartbeat_loop(
                     if let Some(info) = ep_guard.get_mut(&target.rkey) {
                         if info.status == EndpointStatus::Unhealthy {
                             info.status = EndpointStatus::Ready;
-                            info.status_detail = None;
+                            info.lifecycle_state = Some(probe_outcome.lifecycle_state);
+                            info.status_detail = probe_outcome.detail.clone();
                             info.base_url = Some(target.base_url.clone());
                             let _ = register_endpoint(&store, info, ttl_ms, lease_id).await;
                             tracing::info!(
                                 model_uid=%target.model_uid,
                                 replica_id=target.replica_id,
+                                lifecycle=?probe_outcome.lifecycle_state,
                                 "endpoint marked Ready again"
                             );
                         }
@@ -549,6 +556,38 @@ pub async fn heartbeat_loop(
                             probe_failures: *count,
                         });
 
+                        let (evaluated_lifecycle, evaluated_detail) =
+                            crate::engine::xengine::evaluate_endpoint_lifecycle(
+                                probe_outcome.lifecycle_state,
+                                probe_outcome.detail.clone(),
+                                Some(&stats),
+                                None,
+                            );
+                        let scraped_fp = stats
+                            .workload
+                            .as_ref()
+                            .and_then(|w| w.render_fingerprint.clone());
+                        {
+                            let mut ep_guard = endpoint.lock().await;
+                            if let Some(info) = ep_guard.get_mut(&target.rkey) {
+                                if info.status == EndpointStatus::Ready {
+                                    let changed = info.lifecycle_state != Some(evaluated_lifecycle)
+                                        || info.status_detail != evaluated_detail
+                                        || (scraped_fp.is_some()
+                                            && info.render_fingerprint != scraped_fp);
+                                    info.lifecycle_state = Some(evaluated_lifecycle);
+                                    info.status_detail = evaluated_detail;
+                                    if let Some(fp) = scraped_fp {
+                                        info.render_fingerprint = Some(fp);
+                                    }
+                                    if changed {
+                                        let _ =
+                                            register_endpoint(&store, info, ttl_ms, lease_id).await;
+                                    }
+                                }
+                            }
+                        }
+
                         if let Err(e) = register_stats(&store, &stats, ttl_ms, lease_id).await {
                             tracing::warn!(
                                 model_uid=%target.model_uid,
@@ -593,6 +632,7 @@ pub async fn heartbeat_loop(
                     let mut ep_guard = endpoint.lock().await;
                     if let Some(info) = ep_guard.get_mut(&target.rkey) {
                         info.status = EndpointStatus::Unhealthy;
+                        info.lifecycle_state = Some(EndpointLifecycleState::Faulted);
                         if info.status_detail.is_none() {
                             info.status_detail = Some("engine health probe failed".to_string());
                         }
@@ -681,6 +721,7 @@ pub async fn heartbeat_loop(
                     let mut ep_guard = endpoint.lock().await;
                     if let Some(info) = ep_guard.get_mut(&target.rkey) {
                         info.status = EndpointStatus::Failed;
+                        info.lifecycle_state = Some(EndpointLifecycleState::Faulted);
                         info.status_detail = Some(reason.clone());
                         let _ = register_endpoint(&store, info, ttl_ms, lease_id).await;
                     }

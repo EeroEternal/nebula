@@ -1,26 +1,38 @@
-//! SSE response helpers and TPOT decode tracker for Nebula Router & Gateway.
+//! SSE response helpers and TPOT / inter-chunk gap tracker for Nebula Router & Gateway.
 
 const SSE_DECODE_LINE_CAP: usize = 64 * 1024;
+const SSE_GAP_SAMPLE_CAP: usize = 4096;
 
-/// Stateful SSE stream token counter and decode-phase timer for TPOT (Time Per
-/// Output Token).
+/// Stateful SSE stream token counter, decode-phase TPOT timer, and inter-token
+/// SSE chunk gap tracker.
 #[derive(Debug, Default)]
 pub struct SseDecodeTracker {
     buf: Vec<u8>,
     first_token_at: Option<std::time::Instant>,
+    last_token_at: Option<std::time::Instant>,
     decode_token_events: u32,
     reported_completion_tokens: Option<u32>,
+    max_chunk_gap_secs: Option<f64>,
+    chunk_gaps_secs: Vec<f64>,
 }
 
 impl SseDecodeTracker {
-    pub fn feed(&mut self, chunk: &[u8]) {
-        self.feed_at(chunk, std::time::Instant::now());
+    pub fn feed(&mut self, chunk: &[u8]) -> Option<f64> {
+        self.feed_at(chunk, std::time::Instant::now())
     }
 
-    pub fn feed_at(&mut self, chunk: &[u8], now: std::time::Instant) {
+    /// Feed a streamed SSE chunk at timestamp `now`.
+    ///
+    /// Returns the observed inter-token chunk gap in seconds if this chunk emitted
+    /// at least one decode token after the first token.
+    pub fn feed_at(&mut self, chunk: &[u8], now: std::time::Instant) -> Option<f64> {
         if chunk.is_empty() {
-            return;
+            return None;
         }
+        let had_first_before = self.first_token_at.is_some();
+        let prev_token_at = self.last_token_at;
+        let tokens_before = self.decode_token_events;
+
         let mut buf = std::mem::take(&mut self.buf);
         buf.extend_from_slice(chunk);
         let mut consumed = 0;
@@ -34,6 +46,23 @@ impl SseDecodeTracker {
             buf.clear();
         }
         self.buf = buf;
+
+        if had_first_before && self.decode_token_events > tokens_before {
+            let gap = prev_token_at
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
+                .unwrap_or(0.0);
+            self.last_token_at = Some(now);
+            self.max_chunk_gap_secs =
+                Some(self.max_chunk_gap_secs.map(|m| m.max(gap)).unwrap_or(gap));
+            if self.chunk_gaps_secs.len() < SSE_GAP_SAMPLE_CAP {
+                self.chunk_gaps_secs.push(gap);
+            }
+            return Some(gap);
+        }
+        if !had_first_before && self.first_token_at.is_some() {
+            self.last_token_at = Some(now);
+        }
+        None
     }
 
     fn inspect_line(&mut self, raw_line: &[u8], now: std::time::Instant) {
@@ -83,6 +112,38 @@ impl SseDecodeTracker {
             }
         }
         self.decode_token_events
+    }
+
+    /// Total output tokens observed on this stream (including the first token).
+    pub fn total_output_tokens(&self) -> u32 {
+        if let Some(reported) = self.reported_completion_tokens {
+            return reported;
+        }
+        self.decode_token_events
+            .saturating_add(u32::from(self.first_token_at.is_some()))
+    }
+
+    /// Maximum inter-token SSE chunk gap observed on this stream in seconds.
+    pub fn max_chunk_gap_secs(&self) -> Option<f64> {
+        self.max_chunk_gap_secs
+    }
+
+    /// Recorded inter-token SSE chunk gaps in seconds (capped at 4096 samples).
+    pub fn chunk_gaps_secs(&self) -> &[f64] {
+        &self.chunk_gaps_secs
+    }
+
+    /// Nearest-rank P99 inter-token SSE chunk gap for this stream in seconds.
+    pub fn p99_chunk_gap_secs(&self) -> Option<f64> {
+        if self.chunk_gaps_secs.is_empty() {
+            return None;
+        }
+        let mut sorted = self.chunk_gaps_secs.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        Some(sorted[idx])
     }
 
     pub fn finish_tpot(&self) -> Option<f64> {

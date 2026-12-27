@@ -248,6 +248,8 @@ mod tests {
             base_url: Some("http://127.0.0.1:8000".into()),
             engine_type: Some("xengine".into()),
             role: ReplicaRole::Mixed,
+            lifecycle_state: None,
+            render_fingerprint: None,
         };
         store
             .put("/endpoints/m/0", serde_json::to_vec(&ep).unwrap(), None)

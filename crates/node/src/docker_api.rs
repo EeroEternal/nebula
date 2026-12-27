@@ -19,7 +19,7 @@ pub struct EngineMetricSnapshot {
     pub model_uid: String,
     pub replica_id: u32,
     pub gpu_indices: Vec<u32>,
-    pub pending_requests: u64,
+    pub pending_requests: Option<u64>,
     pub kv_cache_usage: Option<f64>,
     pub prefix_cache_hit_rate: Option<f64>,
     pub container_running: Option<bool>,
@@ -287,11 +287,13 @@ fn render_metrics(snap: &NodeMetricsSnapshot) -> String {
         );
         let _ = writeln!(out, "# TYPE nebula_node_engine_pending_requests gauge");
         for eng in &snap.engines {
-            let _ = writeln!(
-                out,
-                "nebula_node_engine_pending_requests{{model_uid=\"{}\",replica_id=\"{}\"}} {}",
-                eng.model_uid, eng.replica_id, eng.pending_requests
-            );
+            if let Some(pending) = eng.pending_requests {
+                let _ = writeln!(
+                    out,
+                    "nebula_node_engine_pending_requests{{model_uid=\"{}\",replica_id=\"{}\"}} {}",
+                    eng.model_uid, eng.replica_id, pending
+                );
+            }
         }
 
         let _ = writeln!(
@@ -415,7 +417,7 @@ mod metrics_tests {
                 model_uid: "qwen".into(),
                 replica_id: 0,
                 gpu_indices: vec![1],
-                pending_requests: 2,
+                pending_requests: Some(2),
                 kv_cache_usage: None,
                 prefix_cache_hit_rate: None,
                 container_running: None,

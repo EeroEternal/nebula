@@ -9,16 +9,19 @@ pub mod strategy;
 pub mod sync;
 
 pub use sse::{sse_error_frame, SseDecodeTracker};
+pub use strategy::{
+    Candidate, CandidateCostEstimate, WorkloadAware, WorkloadCostConfig, WorkloadShadowDecision,
+};
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use common::{EndpointInfo, EndpointStats, EndpointStatus, ExecutionContext};
+use common::{EndpointInfo, EndpointStats, ExecutionContext, LoadObservation};
 use dashmap::DashMap;
 
-use crate::strategy::{seed_from_bytes, Candidate, LeastPending, RoutingStrategy};
+use crate::strategy::{seed_from_bytes, LeastPending, RoutingStrategy};
 
 const DEFAULT_STATS_MAX_AGE_MS: u64 = 15_000;
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
@@ -44,9 +47,24 @@ struct SessionAnchor {
     expires_at_ms: u64,
 }
 
+/// RAII guard tracking router-local in-flight requests per `(model_uid, replica_id)`.
+pub struct InflightGuard {
+    router: Arc<Router>,
+    model_uid: String,
+    replica_id: u32,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.router
+            .decrement_inflight(&self.model_uid, self.replica_id);
+    }
+}
+
 pub struct Router {
     endpoints: DashMap<(String, u32), EndpointInfo>,
     stats: DashMap<(String, u32), EndpointStats>,
+    local_inflight: DashMap<(String, u32), AtomicU64>,
     plan_versions: DashMap<String, u64>,
     /// `model_name` -> `model_uid`
     name_to_uid: DashMap<String, String>,
@@ -68,6 +86,9 @@ pub struct Router {
     session_affinity_hit_total: AtomicU64,
     prefix_hint_hit_total: AtomicU64,
     session_affinity_spillover_total: AtomicU64,
+    degraded_fallback_total: AtomicU64,
+    render_fingerprint_mismatch_total: AtomicU64,
+    workload_shadow_diverged_total: AtomicU64,
 }
 
 fn now_ms() -> u64 {
@@ -103,6 +124,7 @@ impl Router {
         Self {
             endpoints: DashMap::new(),
             stats: DashMap::new(),
+            local_inflight: DashMap::new(),
             plan_versions: DashMap::new(),
             name_to_uid: DashMap::new(),
             uid_to_name: DashMap::new(),
@@ -126,11 +148,50 @@ impl Router {
             session_affinity_hit_total: AtomicU64::new(0),
             prefix_hint_hit_total: AtomicU64::new(0),
             session_affinity_spillover_total: AtomicU64::new(0),
+            degraded_fallback_total: AtomicU64::new(0),
+            render_fingerprint_mismatch_total: AtomicU64::new(0),
+            workload_shadow_diverged_total: AtomicU64::new(0),
         }
     }
 
     pub fn strategy_name(&self) -> &'static str {
         self.strategy.name()
+    }
+
+    // ---- Local in-flight tracking ----
+
+    pub fn increment_inflight(&self, model_uid: &str, replica_id: u32) -> u64 {
+        let key = (model_uid.to_string(), replica_id);
+        let entry = self
+            .local_inflight
+            .entry(key)
+            .or_insert_with(|| AtomicU64::new(0));
+        entry.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn decrement_inflight(&self, model_uid: &str, replica_id: u32) {
+        let key = (model_uid.to_string(), replica_id);
+        if let Some(entry) = self.local_inflight.get(&key) {
+            let _ = entry.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        }
+    }
+
+    pub fn local_inflight(&self, model_uid: &str, replica_id: u32) -> u64 {
+        self.local_inflight
+            .get(&(model_uid.to_string(), replica_id))
+            .map(|v| v.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub fn track_inflight(self: &Arc<Self>, model_uid: &str, replica_id: u32) -> InflightGuard {
+        self.increment_inflight(model_uid, replica_id);
+        InflightGuard {
+            router: self.clone(),
+            model_uid: model_uid.to_string(),
+            replica_id,
+        }
     }
 
     // ---- Endpoint / stats / model / plan_version state sync ----
@@ -147,7 +208,7 @@ impl Router {
     pub fn ready_endpoints_snapshot(&self) -> Vec<EndpointInfo> {
         self.endpoints
             .iter()
-            .filter(|e| e.value().status == EndpointStatus::Ready)
+            .filter(|e| e.value().accepts_production_traffic())
             .map(|e| e.value().clone())
             .collect()
     }
@@ -295,15 +356,15 @@ impl Router {
         let mut saturated_count = 0usize;
         for entry in self.endpoints.iter() {
             let ep = entry.value();
-            if ep.model_uid != model_uid || ep.status != EndpointStatus::Ready {
+            if ep.model_uid != model_uid || !ep.accepts_production_traffic() {
                 continue;
             }
             ready_count += 1;
             if let Some(stats) = self.stats.get(&(ep.model_uid.clone(), ep.replica_id)) {
-                let fresh = stats.last_updated_ms == 0
-                    || now.saturating_sub(stats.last_updated_ms) <= self.stats_max_age_ms;
-                if fresh {
-                    let pending_sat = max_pending > 0 && stats.pending_requests >= max_pending;
+                let obs = stats.effective_observation(now, self.stats_max_age_ms);
+                if obs.is_trustworthy() {
+                    let pending_sat = max_pending > 0
+                        && stats.observed_pending().is_some_and(|p| p >= max_pending);
                     let kv_sat = max_kv > 0.0 && stats.kv_cache_usage.is_some_and(|u| u >= max_kv);
                     if pending_sat || kv_sat {
                         saturated_count += 1;
@@ -312,6 +373,91 @@ impl Router {
             }
         }
         ready_count > 0 && saturated_count == ready_count
+    }
+
+    // ---- Shadow-decision helper for WorkloadAware ----
+
+    /// Evaluate `WorkloadAware` in shadow mode against the current endpoint/stats snapshot
+    /// for `model_uid` and compare with `primary_replica_id`.
+    pub fn shadow_workload_decision(
+        &self,
+        model_uid: &str,
+        primary_replica_id: u32,
+        prefix_seed: Option<u64>,
+        expected_fingerprint: Option<&str>,
+    ) -> Option<WorkloadShadowDecision> {
+        let now = now_ms();
+        let mut raw_endpoints: Vec<EndpointInfo> = self
+            .endpoints
+            .iter()
+            .filter_map(|e| {
+                let ep = e.value();
+                if ep.model_uid == model_uid && ep.accepts_production_traffic() {
+                    Some(ep.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if raw_endpoints.is_empty() {
+            return None;
+        }
+        raw_endpoints.sort_by_key(|ep| ep.replica_id);
+        let (owned_stats, observations, inflights) =
+            self.collect_candidate_state(&raw_endpoints, now, false);
+        let candidates: Vec<Candidate<'_>> = raw_endpoints
+            .iter()
+            .zip(owned_stats.iter())
+            .zip(observations.iter())
+            .zip(inflights.iter())
+            .map(|(((ep, st), &obs), &inflight)| {
+                Candidate::with_observation(ep, st.as_ref(), obs, inflight)
+            })
+            .collect();
+        let decision = WorkloadAware::default().shadow_decision(
+            &candidates,
+            primary_replica_id,
+            prefix_seed,
+            expected_fingerprint,
+        )?;
+        if decision.diverged {
+            self.workload_shadow_diverged_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if decision.fingerprint_mismatch_detected {
+            self.render_fingerprint_mismatch_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Some(decision)
+    }
+
+    fn collect_candidate_state(
+        &self,
+        raw_endpoints: &[EndpointInfo],
+        now: u64,
+        count_stale_drops: bool,
+    ) -> (Vec<Option<EndpointStats>>, Vec<LoadObservation>, Vec<u64>) {
+        let mut owned_stats = Vec::with_capacity(raw_endpoints.len());
+        let mut observations = Vec::with_capacity(raw_endpoints.len());
+        let mut inflights = Vec::with_capacity(raw_endpoints.len());
+
+        for ep in raw_endpoints {
+            let (st, obs) = match self.stats.get(&(ep.model_uid.clone(), ep.replica_id)) {
+                Some(s) => {
+                    let obs = s.effective_observation(now, self.stats_max_age_ms);
+                    if obs == LoadObservation::Stale && count_stale_drops {
+                        self.stale_stats_dropped_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    (Some(s.clone()), obs)
+                }
+                None => (None, LoadObservation::Unknown),
+            };
+            owned_stats.push(st);
+            observations.push(obs);
+            inflights.push(self.local_inflight(&ep.model_uid, ep.replica_id));
+        }
+        (owned_stats, observations, inflights)
     }
 
     // ---- Core routing ----
@@ -376,7 +522,7 @@ impl Router {
             .iter()
             .filter_map(|e| {
                 let ep = e.value();
-                if ep.model_uid != model_uid || ep.status != EndpointStatus::Ready {
+                if ep.model_uid != model_uid || !ep.accepts_production_traffic() {
                     return None;
                 }
                 if let Some((ex_m, ex_r)) = excluded {
@@ -415,36 +561,55 @@ impl Router {
         }
         raw_endpoints.sort_by_key(|ep| ep.replica_id);
 
-        // Attach fresh stats.
-        let mut owned_stats: Vec<Option<EndpointStats>> = Vec::with_capacity(raw_endpoints.len());
-        for ep in &raw_endpoints {
-            let st = self
-                .stats
-                .get(&(ep.model_uid.clone(), ep.replica_id))
-                .and_then(|s| {
-                    if s.last_updated_ms == 0
-                        || now.saturating_sub(s.last_updated_ms) <= self.stats_max_age_ms
-                    {
-                        Some(s.clone())
-                    } else {
-                        self.stale_stats_dropped_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        None
-                    }
-                });
-            owned_stats.push(st);
-        }
+        // Attach stats with explicit LoadObservation and local in-flight count.
+        let (owned_stats, observations, inflights) =
+            self.collect_candidate_state(&raw_endpoints, now, true);
 
-        let candidates: Vec<Candidate<'_>> = raw_endpoints
+        let all_candidates: Vec<Candidate<'_>> = raw_endpoints
             .iter()
             .zip(owned_stats.iter())
-            .map(|(endpoint, stats)| Candidate {
-                endpoint,
-                stats: stats.as_ref(),
+            .zip(observations.iter())
+            .zip(inflights.iter())
+            .map(|(((endpoint, stats), &observation), &local_inflight)| {
+                Candidate::with_observation(endpoint, stats.as_ref(), observation, local_inflight)
             })
             .collect();
 
-        // Sticky session affinity with spillover protection.
+        // Tiered lifecycle preference: prefer healthy Ready replicas over Degraded replicas
+        // across all strategies (including RoundRobin), falling back to Degraded only when
+        // no non-degraded Ready replica is available.
+        let non_degraded_indices: Vec<usize> = all_candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.is_degraded())
+            .map(|(i, _)| i)
+            .collect();
+        let candidates: Vec<Candidate<'_>> = if non_degraded_indices.is_empty() {
+            self.degraded_fallback_total.fetch_add(1, Ordering::Relaxed);
+            all_candidates
+        } else {
+            non_degraded_indices
+                .into_iter()
+                .map(|i| Candidate {
+                    endpoint: all_candidates[i].endpoint,
+                    stats: all_candidates[i].stats,
+                    observation: all_candidates[i].observation,
+                    local_inflight: all_candidates[i].local_inflight,
+                })
+                .collect()
+        };
+
+        // Detect heterogeneous render_fingerprint (rf1) across active candidates.
+        let distinct_fps: HashSet<&str> = candidates
+            .iter()
+            .filter_map(|c| c.render_fingerprint())
+            .collect();
+        if distinct_fps.len() > 1 {
+            self.render_fingerprint_mismatch_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+
+        // Sticky session affinity with observation-aware spillover protection.
         let session_key = ctx.session_id.as_deref().map(|sid| {
             let tenant = ctx.tenant_id.as_deref().unwrap_or("");
             format!("{tenant}:{model_uid}:{sid}")
@@ -456,15 +621,41 @@ impl Router {
                         .iter()
                         .find(|c| c.endpoint.replica_id == anchor.replica_id)
                     {
-                        let min_pending = candidates
-                            .iter()
-                            .filter_map(|c| c.stats.map(|s| s.pending_requests))
-                            .min()
-                            .unwrap_or(0);
-                        let anchor_pending = cand.stats.map(|s| s.pending_requests).unwrap_or(0);
-                        if anchor_pending
-                            <= min_pending.saturating_add(self.session_spillover_slack)
-                        {
+                        let anchor_can_stick = if cand.observation.is_trustworthy() {
+                            let min_pending = candidates
+                                .iter()
+                                .filter_map(|c| {
+                                    c.observed_pending()
+                                        .map(|p| p.saturating_add(c.local_inflight))
+                                })
+                                .min()
+                                .unwrap_or(0);
+                            cand.observed_pending()
+                                .map(|p| p.saturating_add(cand.local_inflight))
+                                .is_some_and(|anchor_pending| {
+                                    anchor_pending
+                                        <= min_pending.saturating_add(self.session_spillover_slack)
+                                })
+                        } else {
+                            // Never treat missing/stale/unknown anchor stats as zero load when
+                            // a healthy trustworthy replica exists.
+                            let better_exists = candidates.iter().any(|c| {
+                                c.observation.preference_rank() < cand.observation.preference_rank()
+                            });
+                            if better_exists {
+                                false
+                            } else {
+                                let min_inflight = candidates
+                                    .iter()
+                                    .map(|c| c.local_inflight)
+                                    .min()
+                                    .unwrap_or(0);
+                                cand.local_inflight
+                                    <= min_inflight.saturating_add(self.session_spillover_slack)
+                            }
+                        };
+
+                        if anchor_can_stick {
                             self.session_affinity_hit_total
                                 .fetch_add(1, Ordering::Relaxed);
                             self.sessions.insert(
@@ -492,7 +683,9 @@ impl Router {
                 ])
             })
         });
-        if prefix_seed.is_some() && self.strategy.name() == "prefix_affinity" {
+        if prefix_seed.is_some()
+            && matches!(self.strategy.name(), "prefix_affinity" | "workload_aware")
+        {
             self.prefix_hint_hit_total.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -541,12 +734,27 @@ impl Router {
         self.session_affinity_spillover_total
             .load(Ordering::Relaxed)
     }
+
+    pub fn degraded_fallback_total(&self) -> u64 {
+        self.degraded_fallback_total.load(Ordering::Relaxed)
+    }
+
+    pub fn render_fingerprint_mismatch_total(&self) -> u64 {
+        self.render_fingerprint_mismatch_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn workload_shadow_diverged_total(&self) -> u64 {
+        self.workload_shadow_diverged_total.load(Ordering::Relaxed)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::{EndpointKind, ReplicaRole};
+    use common::{
+        EndpointKind, EndpointLifecycleState, EndpointStatus, ReplicaRole, WorkloadSnapshot,
+    };
 
     fn ready_ep(model_uid: &str, replica_id: u32, port: u16) -> EndpointInfo {
         EndpointInfo {
@@ -563,6 +771,8 @@ mod tests {
             status: EndpointStatus::Ready,
             status_detail: None,
             last_heartbeat_ms: now_ms(),
+            lifecycle_state: Some(EndpointLifecycleState::Ready),
+            render_fingerprint: None,
         }
     }
 
@@ -571,7 +781,8 @@ mod tests {
             model_uid: model_uid.into(),
             replica_id,
             last_updated_ms: now_ms(),
-            pending_requests: pending,
+            pending_requests: Some(pending),
+            load_observation: LoadObservation::Fresh,
             waiting_requests: Some(pending),
             running_requests: Some(0),
             prefix_cache_hit_rate: None,
@@ -579,6 +790,7 @@ mod tests {
             kv_cache_usage: Some(kv),
             prefix_cache_queries_total: None,
             num_preemptions_total: None,
+            workload: None,
         }
     }
 
@@ -634,6 +846,26 @@ mod tests {
     }
 
     #[test]
+    fn session_affinity_spills_over_when_anchor_stats_become_unknown() {
+        let router = Router::new();
+        router.upsert_endpoint(ready_ep("qwen", 0, 8000));
+        router.upsert_endpoint(ready_ep("qwen", 1, 8001));
+        router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
+        router.upsert_stats(ep_stats("qwen", 1, 2, 0.1));
+
+        let ctx = ExecutionContext {
+            session_id: Some("sess-unknown".into()),
+            ..Default::default()
+        };
+        assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, 0);
+
+        // Remove stats on anchor 0 => Unknown; must spill over to Fresh replica 1.
+        router.remove_stats("qwen", 0);
+        assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, 1);
+        assert_eq!(router.session_affinity_spillover_total(), 1);
+    }
+
+    #[test]
     fn prefix_affinity_routes_deterministically_for_same_prompt() {
         let strat = strategy::parse_strategy("prefix_affinity").unwrap();
         let router = Router::with_strategy(strat);
@@ -654,29 +886,115 @@ mod tests {
     }
 
     #[test]
-    fn sse_decode_tracker_computes_tpot() {
+    fn tiered_lifecycle_excludes_non_ready_and_deprioritizes_degraded() {
+        let router = Router::new();
+        let mut warming = ready_ep("qwen", 0, 8000);
+        warming.lifecycle_state = Some(EndpointLifecycleState::Warming);
+        let mut validating = ready_ep("qwen", 1, 8001);
+        validating.lifecycle_state = Some(EndpointLifecycleState::Validating);
+        let mut degraded = ready_ep("qwen", 2, 8002);
+        degraded.lifecycle_state = Some(EndpointLifecycleState::Degraded);
+        let ready = ready_ep("qwen", 3, 8003);
+
+        router.upsert_endpoint(warming);
+        router.upsert_endpoint(validating);
+        router.upsert_endpoint(degraded);
+        router.upsert_endpoint(ready);
+        router.upsert_stats(ep_stats("qwen", 2, 0, 0.05));
+        router.upsert_stats(ep_stats("qwen", 3, 5, 0.4));
+
+        // Only Ready (3) and Degraded (2) accept production traffic; Ready (3) wins despite higher load.
+        let ctx = ExecutionContext::default();
+        assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, 3);
+        assert_eq!(router.degraded_fallback_total(), 0);
+
+        // Removing Ready (3) leaves only Degraded (2) accepting restricted fallback traffic.
+        router.remove_endpoint("qwen", 3);
+        assert_eq!(router.route(&ctx, "qwen", None).unwrap().replica_id, 2);
+        assert_eq!(router.degraded_fallback_total(), 1);
+
+        // Removing Degraded (2) leaves only Warming + Validating => NoEndpoint.
+        router.remove_endpoint("qwen", 2);
+        assert_eq!(
+            router.route(&ctx, "qwen", None),
+            Err(RouteError::NoEndpoint)
+        );
+    }
+
+    #[test]
+    fn workload_aware_shadow_and_inflight_guard() {
+        let router = Router::new();
+        let mut ep0 = ready_ep("qwen", 0, 8000);
+        ep0.render_fingerprint = Some("rf1:aaa".into());
+        let mut ep1 = ready_ep("qwen", 1, 8001);
+        ep1.render_fingerprint = Some("rf1:aaa".into());
+        router.upsert_endpoint(ep0);
+        router.upsert_endpoint(ep1);
+
+        let mut st0 = ep_stats("qwen", 0, 1, 0.2);
+        st0.workload = Some(WorkloadSnapshot {
+            queued_prefill_tokens: Some(12_000),
+            scheduled_decode_kv_tokens: Some(4_096),
+            ..Default::default()
+        });
+        let mut st1 = ep_stats("qwen", 1, 1, 0.2);
+        st1.workload = Some(WorkloadSnapshot {
+            queued_prefill_tokens: Some(64),
+            scheduled_decode_kv_tokens: Some(512),
+            ..Default::default()
+        });
+        router.upsert_stats(st0);
+        router.upsert_stats(st1);
+
+        let _g = router.track_inflight("qwen", 0);
+        assert_eq!(router.local_inflight("qwen", 0), 1);
+        let shadow = router
+            .shadow_workload_decision("qwen", 0, None, Some("rf1:aaa"))
+            .unwrap();
+        assert!(shadow.diverged);
+        assert_eq!(shadow.shadow_replica_id, 1);
+        assert_eq!(router.workload_shadow_diverged_total(), 1);
+        drop(_g);
+        assert_eq!(router.local_inflight("qwen", 0), 0);
+    }
+
+    #[test]
+    fn sse_decode_tracker_computes_tpot_and_chunk_gaps() {
         let mut tracker = SseDecodeTracker::default();
         let t0 = std::time::Instant::now();
-        tracker.feed_at(
-            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n",
-            t0,
-        );
-        tracker.feed_at(
-            b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n",
-            t0 + std::time::Duration::from_millis(100),
-        );
-        tracker.feed_at(
-            b"data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n",
-            t0 + std::time::Duration::from_millis(150),
-        );
-        tracker.feed_at(
-            b"data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n",
-            t0 + std::time::Duration::from_millis(200),
-        );
-        assert_eq!(tracker.decode_tokens(), 2);
-        let tpot = tracker
-            .finish_tpot_at(t0 + std::time::Duration::from_millis(200))
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n",
+                t0,
+            )
+            .is_none());
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n",
+                t0 + std::time::Duration::from_millis(100),
+            )
+            .is_none());
+        let gap1 = tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n",
+                t0 + std::time::Duration::from_millis(150),
+            )
             .unwrap();
-        assert!((tpot - 0.05).abs() < 1e-6);
+        let gap2 = tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n",
+                t0 + std::time::Duration::from_millis(350),
+            )
+            .unwrap();
+        assert!((gap1 - 0.05).abs() < 1e-6);
+        assert!((gap2 - 0.20).abs() < 1e-6);
+        assert!((tracker.max_chunk_gap_secs().unwrap() - 0.20).abs() < 1e-6);
+        assert!((tracker.p99_chunk_gap_secs().unwrap() - 0.20).abs() < 1e-6);
+        assert_eq!(tracker.decode_tokens(), 2);
+        assert_eq!(tracker.total_output_tokens(), 3);
+        let tpot = tracker
+            .finish_tpot_at(t0 + std::time::Duration::from_millis(350))
+            .unwrap();
+        assert!((tpot - 0.125).abs() < 1e-6);
     }
 }

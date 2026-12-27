@@ -20,6 +20,203 @@ pub enum EndpointStatus {
     Failed,
 }
 
+/// Tiered endpoint health lifecycle state.
+///
+/// Coexists additively with the coarse `EndpointStatus` field for backward
+/// compatibility with existing control-plane and OpenAPI consumers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointLifecycleState {
+    Starting,
+    Loading,
+    Warming,
+    Validating,
+    Ready,
+    Degraded,
+    Draining,
+    Faulted,
+}
+
+impl EndpointLifecycleState {
+    /// Whether this endpoint may accept production inference traffic.
+    ///
+    /// `Ready` accepts full production traffic; `Degraded` accepts restricted /
+    /// deprioritized traffic (prefer healthy `Ready` replicas first); all other
+    /// lifecycle states do not accept production traffic.
+    #[inline]
+    pub const fn accepts_production_traffic(self) -> bool {
+        matches!(self, Self::Ready | Self::Degraded)
+    }
+
+    /// Whether this endpoint should be deprioritized behind healthy `Ready` replicas.
+    #[inline]
+    pub const fn is_deprioritized(self) -> bool {
+        matches!(self, Self::Degraded)
+    }
+
+    /// Coarse backward-compatible `EndpointStatus` projection.
+    #[inline]
+    pub const fn to_endpoint_status(self) -> EndpointStatus {
+        match self {
+            Self::Starting | Self::Loading | Self::Warming | Self::Validating => {
+                EndpointStatus::Starting
+            }
+            Self::Ready | Self::Degraded => EndpointStatus::Ready,
+            Self::Draining => EndpointStatus::Draining,
+            Self::Faulted => EndpointStatus::Failed,
+        }
+    }
+
+    /// Default lifecycle state derived from a coarse legacy `EndpointStatus`.
+    #[inline]
+    pub const fn from_endpoint_status(status: EndpointStatus) -> Self {
+        match status {
+            EndpointStatus::Starting => Self::Starting,
+            EndpointStatus::Ready => Self::Ready,
+            EndpointStatus::Unhealthy => Self::Faulted,
+            EndpointStatus::Draining => Self::Draining,
+            EndpointStatus::Failed => Self::Faulted,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Loading => "loading",
+            Self::Warming => "warming",
+            Self::Validating => "validating",
+            Self::Ready => "ready",
+            Self::Degraded => "degraded",
+            Self::Draining => "draining",
+            Self::Faulted => "faulted",
+        }
+    }
+}
+
+/// Explicit observation quality for replica load metrics.
+///
+/// Prevents missing or stale telemetry from being silently treated as zero load.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadObservation {
+    /// Both waiting and running request gauges were freshly observed.
+    Fresh,
+    /// Only a subset of load gauges was observed (e.g., waiting without running).
+    Partial,
+    /// Load gauges were observed previously but exceeded the freshness window.
+    Stale,
+    /// No trustworthy load observation is available (absent metrics or no scrape).
+    #[default]
+    Unknown,
+}
+
+impl LoadObservation {
+    /// Preference rank for routing comparisons: `Fresh (0) < Partial (1) < Stale (2) < Unknown (3)`.
+    #[inline]
+    pub const fn preference_rank(self) -> u8 {
+        match self {
+            Self::Fresh => 0,
+            Self::Partial => 1,
+            Self::Stale => 2,
+            Self::Unknown => 3,
+        }
+    }
+
+    /// True when load values are trustworthy for load-aware decisions (`Fresh` or `Partial`).
+    #[inline]
+    pub const fn is_trustworthy(self) -> bool {
+        matches!(self, Self::Fresh | Self::Partial)
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Partial => "partial",
+            Self::Stale => "stale",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Extended XEngine workload snapshot scraped from `/metrics` when exposed.
+///
+/// Every field is optional so older XEngine builds remain fully backward-compatible.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkloadSnapshot {
+    /// Unscheduled prefill tokens queued in XEngine (`queued_prefill_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_prefill_tokens: Option<u64>,
+
+    /// Queued decode KV tokens waiting for scheduling (`queued_decode_kv_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_decode_kv_tokens: Option<u64>,
+
+    /// Currently scheduled decode KV tokens in the active batch (`scheduled_decode_kv_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_decode_kv_tokens: Option<u64>,
+
+    /// Explicit idle indicator exposed by XEngine (`engine_idle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_idle: Option<bool>,
+
+    /// Cumulative Triton recompilation count (`triton_recompilations`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triton_recompilations: Option<u64>,
+
+    /// Canonical tokenizer/chat-template render fingerprint (`render_fingerprint`, e.g. `rf1:...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_fingerprint: Option<String>,
+
+    /// Quarantined KV ledger pages (`kv_ledger_pages{state="quarantined"}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_ledger_quarantined_pages: Option<u64>,
+}
+
+impl WorkloadSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.queued_prefill_tokens.is_none()
+            && self.queued_decode_kv_tokens.is_none()
+            && self.scheduled_decode_kv_tokens.is_none()
+            && self.engine_idle.is_none()
+            && self.triton_recompilations.is_none()
+            && self.render_fingerprint.is_none()
+            && self.kv_ledger_quarantined_pages.is_none()
+    }
+
+    /// Total decode KV token pressure (scheduled + queued when present).
+    pub fn decode_kv_tokens(&self) -> Option<u64> {
+        match (
+            self.scheduled_decode_kv_tokens,
+            self.queued_decode_kv_tokens,
+        ) {
+            (Some(sched), Some(queued)) => Some(sched.saturating_add(queued)),
+            (Some(sched), None) => Some(sched),
+            (None, Some(queued)) => Some(queued),
+            (None, None) => None,
+        }
+    }
+
+    /// True if any health degradation signal (Triton recompilations or quarantined KV pages) is active.
+    pub fn has_degradation_signal(&self) -> bool {
+        self.triton_recompilations.is_some_and(|n| n > 0)
+            || self.kv_ledger_quarantined_pages.is_some_and(|n| n > 0)
+    }
+
+    /// Human-readable degradation reasons when `has_degradation_signal()` is true.
+    pub fn degradation_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if let Some(n) = self.triton_recompilations.filter(|&n| n > 0) {
+            reasons.push(format!("triton_recompilations={n}"));
+        }
+        if let Some(n) = self.kv_ledger_quarantined_pages.filter(|&n| n > 0) {
+            reasons.push(format!("kv_ledger_quarantined_pages={n}"));
+        }
+        reasons
+    }
+}
+
 fn default_endpoint_kind() -> EndpointKind {
     EndpointKind::NativeHttp
 }
@@ -48,7 +245,7 @@ pub struct EndpointInfo {
     #[serde(default)]
     pub last_heartbeat_ms: u64,
 
-    /// Human-readable detail when status is unhealthy/failed (OOM, exit code, etc.).
+    /// Human-readable detail when status is unhealthy/failed/degraded (OOM, exit code, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
 
@@ -56,7 +253,7 @@ pub struct EndpointInfo {
     pub grpc_target: Option<String>,
     pub base_url: Option<String>,
 
-    /// Underlying engine type if known (e.g. "vllm", "powerllm", "sglang").
+    /// Underlying engine type if known (e.g. "xengine").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_type: Option<String>,
 
@@ -64,6 +261,37 @@ pub struct EndpointInfo {
     /// execution plane at registration from the replica_spec's role.
     #[serde(default)]
     pub role: ReplicaRole,
+
+    /// Optional tiered lifecycle state. Falls back to `EndpointLifecycleState::from_endpoint_status(status)`
+    /// when omitted by older producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_state: Option<EndpointLifecycleState>,
+
+    /// Canonical render fingerprint (`rf1:...`) advertised by the replica when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_fingerprint: Option<String>,
+}
+
+impl EndpointInfo {
+    /// Resolved tiered lifecycle state (falls back to coarse `status` when unset).
+    #[inline]
+    pub fn effective_lifecycle_state(&self) -> EndpointLifecycleState {
+        self.lifecycle_state
+            .unwrap_or_else(|| EndpointLifecycleState::from_endpoint_status(self.status))
+    }
+
+    /// True when this endpoint accepts production inference traffic (`Ready` or `Degraded`).
+    #[inline]
+    pub fn accepts_production_traffic(&self) -> bool {
+        self.effective_lifecycle_state()
+            .accepts_production_traffic()
+    }
+
+    /// True when this endpoint is `Degraded` (restricted/deprioritized).
+    #[inline]
+    pub fn is_degraded(&self) -> bool {
+        self.effective_lifecycle_state().is_deprioritized()
+    }
 }
 
 /// Real-time control-plane stats for a replica.
@@ -77,7 +305,13 @@ pub struct EndpointStats {
     pub replica_id: u32,
     pub last_updated_ms: u64,
 
-    pub pending_requests: u64,
+    /// Observed pending requests (`waiting + running`). `None` when neither gauge was observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_requests: Option<u64>,
+
+    /// Explicit observation quality of the load metrics in this snapshot.
+    #[serde(default)]
+    pub load_observation: LoadObservation,
 
     /// Queued (unscheduled / Head-of-Line blocked) requests scraped from
     /// `num_requests_waiting` when exposed by the engine.
@@ -101,7 +335,7 @@ pub struct EndpointStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_cache_usage: Option<f64>,
 
-    /// Cumulative prefix-cache query count scraped from `vllm:prefix_cache_queries_total`
+    /// Cumulative prefix-cache query count scraped from `prefix_cache_queries_total`
     /// when exposed by the engine (`None` when the engine does not expose the counter).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_cache_queries_total: Option<f64>,
@@ -110,6 +344,10 @@ pub struct EndpointStats {
     /// when exposed by the engine (`None` when not exposed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_preemptions_total: Option<u64>,
+
+    /// Extended XEngine workload snapshot when exposed by newer XEngine builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<WorkloadSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,7 +355,10 @@ struct EndpointStatsDe {
     model_uid: String,
     replica_id: u32,
     last_updated_ms: u64,
-    pending_requests: u64,
+    #[serde(default)]
+    pending_requests: Option<u64>,
+    #[serde(default)]
+    load_observation: Option<LoadObservation>,
     #[serde(default)]
     waiting_requests: Option<u64>,
     #[serde(default)]
@@ -132,6 +373,8 @@ struct EndpointStatsDe {
     prefix_cache_queries_total: Option<f64>,
     #[serde(default)]
     num_preemptions_total: Option<u64>,
+    #[serde(default)]
+    workload: Option<WorkloadSnapshot>,
     /// Legacy permille-as-bytes fields; accepted on read only.
     #[serde(default)]
     kv_cache_used_bytes: Option<u64>,
@@ -154,11 +397,32 @@ impl From<EndpointStatsDe> for EndpointStats {
                     }
                     _ => None,
                 });
+        let load_observation = d.load_observation.unwrap_or(
+            match (d.waiting_requests, d.running_requests, d.pending_requests) {
+                (Some(_), Some(_), _) => LoadObservation::Fresh,
+                (Some(_), None, _) | (None, Some(_), _) | (None, None, Some(_)) => {
+                    LoadObservation::Partial
+                }
+                (None, None, None) => LoadObservation::Unknown,
+            },
+        );
+        let pending_requests = match load_observation {
+            LoadObservation::Unknown => None,
+            _ => d
+                .pending_requests
+                .or_else(|| match (d.waiting_requests, d.running_requests) {
+                    (Some(w), Some(r)) => Some(w.saturating_add(r)),
+                    (Some(w), None) => Some(w),
+                    (None, Some(r)) => Some(r),
+                    (None, None) => None,
+                }),
+        };
         Self {
             model_uid: d.model_uid,
             replica_id: d.replica_id,
             last_updated_ms: d.last_updated_ms,
-            pending_requests: d.pending_requests,
+            pending_requests,
+            load_observation,
             waiting_requests: d.waiting_requests,
             running_requests: d.running_requests,
             prefix_cache_hit_rate: d.prefix_cache_hit_rate,
@@ -166,6 +430,7 @@ impl From<EndpointStatsDe> for EndpointStats {
             kv_cache_usage,
             prefix_cache_queries_total: d.prefix_cache_queries_total,
             num_preemptions_total: d.num_preemptions_total,
+            workload: d.workload.filter(|w| !w.is_empty()),
         }
     }
 }
@@ -185,7 +450,8 @@ impl EndpointStats {
             model_uid: model_uid.into(),
             replica_id,
             last_updated_ms,
-            pending_requests: 0,
+            pending_requests: None,
+            load_observation: LoadObservation::Unknown,
             waiting_requests: None,
             running_requests: None,
             prefix_cache_hit_rate: None,
@@ -193,7 +459,55 @@ impl EndpointStats {
             kv_cache_usage: None,
             prefix_cache_queries_total: None,
             num_preemptions_total: None,
+            workload: None,
         }
+    }
+
+    /// Resolve effective load observation quality at `now_ms` given a `max_age_ms` freshness budget.
+    pub fn effective_observation(&self, now_ms: u64, max_age_ms: u64) -> LoadObservation {
+        let base = if self.load_observation == LoadObservation::Unknown {
+            // Preserve explicit Unknown even if timestamp is recent; however if a caller
+            // constructed EndpointStats with struct-update `..Default::default()` and
+            // populated waiting/running/pending directly, infer accurately.
+            match (
+                self.waiting_requests,
+                self.running_requests,
+                self.pending_requests,
+            ) {
+                (Some(_), Some(_), _) => LoadObservation::Fresh,
+                (Some(_), None, _) | (None, Some(_), _) | (None, None, Some(_)) => {
+                    LoadObservation::Partial
+                }
+                (None, None, None) => LoadObservation::Unknown,
+            }
+        } else {
+            self.load_observation
+        };
+        if base == LoadObservation::Unknown {
+            return LoadObservation::Unknown;
+        }
+        if self.last_updated_ms != 0 && now_ms.saturating_sub(self.last_updated_ms) > max_age_ms {
+            return LoadObservation::Stale;
+        }
+        base
+    }
+
+    /// Observed pending count only when load metrics are not `Unknown`.
+    pub fn observed_pending(&self) -> Option<u64> {
+        if self.load_observation == LoadObservation::Unknown
+            && self.waiting_requests.is_none()
+            && self.running_requests.is_none()
+            && self.pending_requests.is_none()
+        {
+            return None;
+        }
+        self.pending_requests
+            .or_else(|| match (self.waiting_requests, self.running_requests) {
+                (Some(w), Some(r)) => Some(w.saturating_add(r)),
+                (Some(w), None) => Some(w),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            })
     }
 }
 
@@ -212,6 +526,8 @@ mod tests {
             "kv_cache_free_bytes": 550
         }"#;
         let stats: EndpointStats = serde_json::from_str(json).unwrap();
+        assert_eq!(stats.pending_requests, Some(2));
+        assert_eq!(stats.load_observation, LoadObservation::Partial);
         assert!((stats.kv_cache_usage.unwrap() - 0.45).abs() < 1e-9);
     }
 
@@ -228,11 +544,67 @@ mod tests {
         assert_eq!(ep.model_uid, "qwen2.5-7b");
         assert_eq!(ep.replica_id, 0);
         assert_eq!(ep.status, EndpointStatus::Ready);
+        assert_eq!(
+            ep.effective_lifecycle_state(),
+            EndpointLifecycleState::Ready
+        );
+        assert!(ep.accepts_production_traffic());
+        assert!(!ep.is_degraded());
         assert_eq!(ep.base_url.as_deref(), Some("http://10.99.255.102:9997"));
         assert_eq!(ep.endpoint_kind, EndpointKind::NativeHttp);
         assert_eq!(ep.api_flavor, "openai");
         assert_eq!(ep.plan_version, 0);
         assert_eq!(ep.node_id, "");
         assert_eq!(ep.engine_type.as_deref(), Some("powerllm"));
+    }
+
+    #[test]
+    fn lifecycle_state_traffic_and_deprioritization_rules() {
+        for (state, accepts, deprioritized) in [
+            (EndpointLifecycleState::Starting, false, false),
+            (EndpointLifecycleState::Loading, false, false),
+            (EndpointLifecycleState::Warming, false, false),
+            (EndpointLifecycleState::Validating, false, false),
+            (EndpointLifecycleState::Ready, true, false),
+            (EndpointLifecycleState::Degraded, true, true),
+            (EndpointLifecycleState::Draining, false, false),
+            (EndpointLifecycleState::Faulted, false, false),
+        ] {
+            assert_eq!(state.accepts_production_traffic(), accepts, "{state:?}");
+            assert_eq!(state.is_deprioritized(), deprioritized, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn load_observation_preference_order_and_staleness() {
+        assert!(
+            LoadObservation::Fresh.preference_rank() < LoadObservation::Partial.preference_rank()
+        );
+        assert!(
+            LoadObservation::Partial.preference_rank() < LoadObservation::Stale.preference_rank()
+        );
+        assert!(
+            LoadObservation::Stale.preference_rank() < LoadObservation::Unknown.preference_rank()
+        );
+
+        let mut stats = EndpointStats::new("m", 0, 1_000);
+        assert_eq!(
+            stats.effective_observation(1_500, 15_000),
+            LoadObservation::Unknown
+        );
+        assert_eq!(stats.observed_pending(), None);
+
+        stats.waiting_requests = Some(0);
+        stats.running_requests = Some(0);
+        stats.pending_requests = Some(0);
+        stats.load_observation = LoadObservation::Fresh;
+        assert_eq!(
+            stats.effective_observation(1_500, 15_000),
+            LoadObservation::Fresh
+        );
+        assert_eq!(
+            stats.effective_observation(20_000, 15_000),
+            LoadObservation::Stale
+        );
     }
 }

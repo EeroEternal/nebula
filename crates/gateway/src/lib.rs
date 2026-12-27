@@ -4,7 +4,7 @@ mod auth;
 mod control;
 mod handlers;
 mod interface;
-mod metrics;
+pub mod metrics;
 mod platform_auth;
 mod platform_idempotency;
 mod platform_v1;
@@ -138,7 +138,9 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let auth = build_gateway_auth(Arc::new(store.clone()));
 
-    let metrics = Arc::new(metrics::Metrics::default());
+    let metrics = Arc::new(metrics::Metrics::with_goodput_slo(
+        metrics::GoodputSloConfig::from_env(),
+    ));
     let max_request_body_bytes = std::env::var("NEBULA_GATEWAY_MAX_REQUEST_BODY_BYTES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())

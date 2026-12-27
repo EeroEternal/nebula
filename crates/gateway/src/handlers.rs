@@ -322,6 +322,7 @@ async fn proxy_chat_as_responses(
             let _permit = queue_permit;
             let _conc_guard = conc_guard;
             let mut first_chunk = true;
+            let mut observed_ttft: Option<f64> = None;
             let mut decode_tracker = router::SseDecodeTracker::default();
             if tx
                 .send(Ok(
@@ -352,12 +353,13 @@ async fn proxy_chat_as_responses(
                             Some(Ok(chunk)) => {
                                 if first_chunk {
                                     first_chunk = false;
-                                    metrics.observe_ttft(
-                                        &model_for_metrics,
-                                        started_at.elapsed().as_secs_f64(),
-                                    );
+                                    let ttft = started_at.elapsed().as_secs_f64();
+                                    observed_ttft = Some(ttft);
+                                    metrics.observe_ttft(&model_for_metrics, ttft);
                                 }
-                                decode_tracker.feed(&chunk);
+                                if let Some(gap) = decode_tracker.feed(&chunk) {
+                                    metrics.observe_sse_chunk_gap(&model_for_metrics, gap);
+                                }
                                 buf.push_str(&String::from_utf8_lossy(&chunk));
                                 while let Some(pos) = buf.find('\n') {
                                     let mut line = buf[..pos].to_string();
@@ -394,12 +396,21 @@ async fn proxy_chat_as_responses(
                                                 let _ = tx
                                                     .send(Ok(Event::default().data(completed.to_string())))
                                                     .await;
-                                                if let Some(tpot) = decode_tracker.finish_tpot() {
-                                                    metrics.observe_tpot(&model_for_metrics, tpot);
+                                                let tpot = decode_tracker.finish_tpot();
+                                                if let Some(tpot_val) = tpot {
+                                                    metrics.observe_tpot(&model_for_metrics, tpot_val);
                                                 }
                                                 metrics.observe_e2e_latency(
                                                     &model_for_metrics,
                                                     started_at.elapsed().as_secs_f64(),
+                                                );
+                                                metrics.record_goodput(
+                                                    &model_for_metrics,
+                                                    true,
+                                                    observed_ttft,
+                                                    tpot,
+                                                    decode_tracker.max_chunk_gap_secs(),
+                                                    u64::from(decode_tracker.total_output_tokens()),
                                                 );
                                                 return;
                                             }
@@ -586,6 +597,7 @@ async fn proxy_chat_as_anthropic(
             let _permit = queue_permit;
             let _conc_guard = conc_guard;
             let mut first_chunk = true;
+            let mut observed_ttft: Option<f64> = None;
             let mut decode_tracker = router::SseDecodeTracker::default();
             let msg_id = format!("msg_{}", Uuid::new_v4());
             let start = json!({
@@ -645,12 +657,13 @@ async fn proxy_chat_as_anthropic(
                             Some(Ok(chunk)) => {
                                 if first_chunk {
                                     first_chunk = false;
-                                    metrics.observe_ttft(
-                                        &model_for_metrics,
-                                        started_at.elapsed().as_secs_f64(),
-                                    );
+                                    let ttft = started_at.elapsed().as_secs_f64();
+                                    observed_ttft = Some(ttft);
+                                    metrics.observe_ttft(&model_for_metrics, ttft);
                                 }
-                                decode_tracker.feed(&chunk);
+                                if let Some(gap) = decode_tracker.feed(&chunk) {
+                                    metrics.observe_sse_chunk_gap(&model_for_metrics, gap);
+                                }
                                 buf.push_str(&String::from_utf8_lossy(&chunk));
                                 while let Some(pos) = buf.find('\n') {
                                     let mut line = buf[..pos].to_string();
@@ -679,12 +692,21 @@ async fn proxy_chat_as_anthropic(
                                             }
                                         }
                                         if is_done {
-                                            if let Some(tpot) = decode_tracker.finish_tpot() {
-                                                metrics.observe_tpot(&model_for_metrics, tpot);
+                                            let tpot = decode_tracker.finish_tpot();
+                                            if let Some(tpot_val) = tpot {
+                                                metrics.observe_tpot(&model_for_metrics, tpot_val);
                                             }
                                             metrics.observe_e2e_latency(
                                                 &model_for_metrics,
                                                 started_at.elapsed().as_secs_f64(),
+                                            );
+                                            metrics.record_goodput(
+                                                &model_for_metrics,
+                                                true,
+                                                observed_ttft,
+                                                tpot,
+                                                decode_tracker.max_chunk_gap_secs(),
+                                                u64::from(decode_tracker.total_output_tokens()),
                                             );
                                             return;
                                         }
