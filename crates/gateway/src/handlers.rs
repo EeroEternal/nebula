@@ -323,6 +323,7 @@ async fn proxy_chat_as_responses(
             let _conc_guard = conc_guard;
             let mut first_chunk = true;
             let mut observed_ttft: Option<f64> = None;
+            let mut aborted = false;
             let mut decode_tracker = router::SseDecodeTracker::default();
             if tx
                 .send(Ok(
@@ -334,19 +335,30 @@ async fn proxy_chat_as_responses(
                 metrics
                     .requests_aborted_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                metrics.record_goodput_observation(
+                    &model_for_metrics,
+                    crate::metrics::GoodputObservation::from_sse_tracker(
+                        &decode_tracker,
+                        false,
+                        observed_ttft,
+                        None,
+                        Some(started_at.elapsed().as_secs_f64()),
+                    ),
+                );
                 return;
             }
 
             let mut buf = String::new();
-            loop {
+            'stream_loop: loop {
                 tokio::select! {
                     biased;
                     _ = tx.closed() => {
+                        aborted = true;
                         metrics
                             .requests_aborted_total
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tracing::info!("responses SSE aborted: client disconnected");
-                        break;
+                        break 'stream_loop;
                     }
                     item = upstream.next() => {
                         match item {
@@ -396,43 +408,16 @@ async fn proxy_chat_as_responses(
                                                 let _ = tx
                                                     .send(Ok(Event::default().data(completed.to_string())))
                                                     .await;
-                                                let tpot = decode_tracker.finish_tpot();
-                                                if let Some(tpot_val) = tpot {
-                                                    metrics.observe_tpot(&model_for_metrics, tpot_val);
-                                                }
-                                                let e2el = started_at.elapsed().as_secs_f64();
-                                                metrics.observe_e2e_latency(
-                                                    &model_for_metrics,
-                                                    e2el,
-                                                );
-                                                let total_output_tokens = u64::from(decode_tracker.total_output_tokens());
-                                                let mode = if total_output_tokens == 1 {
-                                                    crate::metrics::RequestTimingMode::SingleToken
-                                                } else {
-                                                    crate::metrics::RequestTimingMode::Streaming
-                                                };
-                                                metrics.record_goodput_observation(
-                                                    &model_for_metrics,
-                                                    crate::metrics::GoodputObservation {
-                                                        completed_ok: true,
-                                                        mode,
-                                                        ttft_secs: observed_ttft,
-                                                        tpot_secs: tpot,
-                                                        e2el_secs: Some(e2el),
-                                                        p99_sse_chunk_gap_secs: decode_tracker.p99_sse_chunk_gap_secs(),
-                                                        max_sse_chunk_gap_secs: decode_tracker.max_sse_chunk_gap_secs(),
-                                                        output_tokens: total_output_tokens,
-                                                    },
-                                                );
-                                                return;
+                                                break 'stream_loop;
                                             }
                                             OpenAiStreamChunk::Text(delta) => {
                                                 let ev = builder.push_delta(delta);
                                                 if tx.send(Ok(Event::default().data(ev.to_string()))).await.is_err() {
+                                                    aborted = true;
                                                     metrics
                                                         .requests_aborted_total
                                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                    return;
+                                                    break 'stream_loop;
                                                 }
                                             }
                                             OpenAiStreamChunk::ToolCallDelta {
@@ -445,10 +430,11 @@ async fn proxy_chat_as_responses(
                                                     index, id, name, arguments,
                                                 ) {
                                                     if tx.send(Ok(Event::default().data(ev.to_string()))).await.is_err() {
+                                                        aborted = true;
                                                         metrics
                                                             .requests_aborted_total
                                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                        return;
+                                                        break 'stream_loop;
                                                     }
                                                 }
                                             }
@@ -457,24 +443,48 @@ async fn proxy_chat_as_responses(
                                     }
                                 }
                             }
-                            Some(Err(_)) | None => {
+                            Some(Err(_)) => {
+                                aborted = true;
                                 let completed = builder.completed_event();
                                 let _ = tx
                                     .send(Ok(Event::default().data(completed.to_string())))
                                     .await;
-                                if let Some(tpot) = decode_tracker.finish_tpot() {
-                                    metrics.observe_tpot(&model_for_metrics, tpot);
-                                }
-                                metrics.observe_e2e_latency(
-                                    &model_for_metrics,
-                                    started_at.elapsed().as_secs_f64(),
-                                );
-                                break;
+                                break 'stream_loop;
+                            }
+                            None => {
+                                let completed = builder.completed_event();
+                                let _ = tx
+                                    .send(Ok(Event::default().data(completed.to_string())))
+                                    .await;
+                                break 'stream_loop;
                             }
                         }
                     }
                 }
             }
+            let e2el = started_at.elapsed().as_secs_f64();
+            let transport_ok = !aborted;
+            let completed_ok = transport_ok && decode_tracker.stream_completed();
+            let tpot = if completed_ok {
+                metrics.observe_e2e_latency(&model_for_metrics, e2el);
+                let t = decode_tracker.finish_tpot();
+                if let Some(tpot_val) = t {
+                    metrics.observe_tpot(&model_for_metrics, tpot_val);
+                }
+                t
+            } else {
+                None
+            };
+            metrics.record_goodput_observation(
+                &model_for_metrics,
+                crate::metrics::GoodputObservation::from_sse_tracker(
+                    &decode_tracker,
+                    transport_ok,
+                    observed_ttft,
+                    tpot,
+                    Some(e2el),
+                ),
+            );
         });
 
         return Sse::new(ReceiverStream::new(rx))
@@ -483,7 +493,10 @@ async fn proxy_chat_as_responses(
     }
 
     let started_at = std::time::Instant::now();
-    let bytes = resp.bytes().await.unwrap_or_default();
+    let (bytes, body_ok) = match resp.bytes().await {
+        Ok(b) => (b, true),
+        Err(_) => (Bytes::new(), false),
+    };
     let elapsed = started_at.elapsed().as_secs_f64();
     let model_for_metrics = routed_endpoint
         .as_ref()
@@ -493,6 +506,27 @@ async fn proxy_chat_as_responses(
     st.metrics.observe_e2e_latency(model_for_metrics, elapsed);
     let _ = session_id;
     let openai: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+    let output_tokens = openai
+        .get("usage")
+        .and_then(|u| {
+            u.get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+        })
+        .and_then(|v| v.as_u64());
+    st.metrics.record_goodput_observation(
+        model_for_metrics,
+        crate::metrics::GoodputObservation {
+            completed_ok: body_ok,
+            mode: crate::metrics::RequestTimingMode::NonStreaming,
+            ttft_secs: None,
+            tpot_secs: None,
+            e2el_secs: Some(elapsed),
+            p99_sse_gap_secs: None,
+            max_sse_gap_secs: None,
+            sse_chunk_count: 0,
+            output_tokens,
+        },
+    );
     let text = openai
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
@@ -610,6 +644,7 @@ async fn proxy_chat_as_anthropic(
             let _conc_guard = conc_guard;
             let mut first_chunk = true;
             let mut observed_ttft: Option<f64> = None;
+            let mut aborted = false;
             let mut decode_tracker = router::SseDecodeTracker::default();
             let msg_id = format!("msg_{}", Uuid::new_v4());
             let start = json!({
@@ -635,6 +670,16 @@ async fn proxy_chat_as_anthropic(
                 metrics
                     .requests_aborted_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                metrics.record_goodput_observation(
+                    &model_for_metrics,
+                    crate::metrics::GoodputObservation::from_sse_tracker(
+                        &decode_tracker,
+                        false,
+                        observed_ttft,
+                        None,
+                        Some(started_at.elapsed().as_secs_f64()),
+                    ),
+                );
                 return;
             }
             let block_start = json!({
@@ -649,20 +694,34 @@ async fn proxy_chat_as_anthropic(
                 .await
                 .is_err()
             {
+                metrics
+                    .requests_aborted_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                metrics.record_goodput_observation(
+                    &model_for_metrics,
+                    crate::metrics::GoodputObservation::from_sse_tracker(
+                        &decode_tracker,
+                        false,
+                        observed_ttft,
+                        None,
+                        Some(started_at.elapsed().as_secs_f64()),
+                    ),
+                );
                 return;
             }
 
             let mut buf = String::new();
             let mut mapper = AnthropicSseMapper::new();
-            loop {
+            'stream_loop: loop {
                 tokio::select! {
                     biased;
                     _ = tx.closed() => {
+                        aborted = true;
                         metrics
                             .requests_aborted_total
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         tracing::info!("anthropic SSE aborted: client disconnected");
-                        break;
+                        break 'stream_loop;
                     }
                     item = upstream.next() => {
                         match item {
@@ -697,47 +756,21 @@ async fn proxy_chat_as_anthropic(
                                                 .await
                                                 .is_err()
                                             {
+                                                aborted = true;
                                                 metrics
                                                     .requests_aborted_total
                                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                                return;
+                                                break 'stream_loop;
                                             }
                                         }
                                         if is_done {
-                                            let tpot = decode_tracker.finish_tpot();
-                                            if let Some(tpot_val) = tpot {
-                                                metrics.observe_tpot(&model_for_metrics, tpot_val);
-                                            }
-                                            let e2el = started_at.elapsed().as_secs_f64();
-                                            metrics.observe_e2e_latency(
-                                                &model_for_metrics,
-                                                e2el,
-                                            );
-                                            let total_output_tokens = u64::from(decode_tracker.total_output_tokens());
-                                            let mode = if total_output_tokens == 1 {
-                                                crate::metrics::RequestTimingMode::SingleToken
-                                            } else {
-                                                crate::metrics::RequestTimingMode::Streaming
-                                            };
-                                            metrics.record_goodput_observation(
-                                                &model_for_metrics,
-                                                crate::metrics::GoodputObservation {
-                                                    completed_ok: true,
-                                                    mode,
-                                                    ttft_secs: observed_ttft,
-                                                    tpot_secs: tpot,
-                                                    e2el_secs: Some(e2el),
-                                                    p99_sse_chunk_gap_secs: decode_tracker.p99_sse_chunk_gap_secs(),
-                                                    max_sse_chunk_gap_secs: decode_tracker.max_sse_chunk_gap_secs(),
-                                                    output_tokens: total_output_tokens,
-                                                },
-                                            );
-                                            return;
+                                            break 'stream_loop;
                                         }
                                     }
                                 }
                             }
-                            Some(Err(_)) | None => {
+                            Some(Err(_)) => {
+                                aborted = true;
                                 for (event_name, payload) in mapper.push(OpenAiStreamChunk::Done) {
                                     let _ = tx
                                         .send(Ok(Event::default()
@@ -745,19 +778,45 @@ async fn proxy_chat_as_anthropic(
                                             .data(payload.to_string())))
                                         .await;
                                 }
-                                if let Some(tpot) = decode_tracker.finish_tpot() {
-                                    metrics.observe_tpot(&model_for_metrics, tpot);
+                                break 'stream_loop;
+                            }
+                            None => {
+                                for (event_name, payload) in mapper.push(OpenAiStreamChunk::Done) {
+                                    let _ = tx
+                                        .send(Ok(Event::default()
+                                            .event(event_name)
+                                            .data(payload.to_string())))
+                                        .await;
                                 }
-                                metrics.observe_e2e_latency(
-                                    &model_for_metrics,
-                                    started_at.elapsed().as_secs_f64(),
-                                );
-                                break;
+                                break 'stream_loop;
                             }
                         }
                     }
                 }
             }
+            let e2el = started_at.elapsed().as_secs_f64();
+            let transport_ok = !aborted;
+            let completed_ok = transport_ok && decode_tracker.stream_completed();
+            let tpot = if completed_ok {
+                metrics.observe_e2e_latency(&model_for_metrics, e2el);
+                let t = decode_tracker.finish_tpot();
+                if let Some(tpot_val) = t {
+                    metrics.observe_tpot(&model_for_metrics, tpot_val);
+                }
+                t
+            } else {
+                None
+            };
+            metrics.record_goodput_observation(
+                &model_for_metrics,
+                crate::metrics::GoodputObservation::from_sse_tracker(
+                    &decode_tracker,
+                    transport_ok,
+                    observed_ttft,
+                    tpot,
+                    Some(e2el),
+                ),
+            );
         });
 
         return Sse::new(ReceiverStream::new(rx))
@@ -766,7 +825,10 @@ async fn proxy_chat_as_anthropic(
     }
 
     let started_at = std::time::Instant::now();
-    let bytes = resp.bytes().await.unwrap_or_default();
+    let (bytes, body_ok) = match resp.bytes().await {
+        Ok(b) => (b, true),
+        Err(_) => (Bytes::new(), false),
+    };
     let elapsed = started_at.elapsed().as_secs_f64();
     let model_for_metrics = routed_endpoint
         .as_ref()
@@ -775,6 +837,27 @@ async fn proxy_chat_as_anthropic(
     st.metrics.observe_e2e_latency(model_for_metrics, elapsed);
     let _ = (tenant_id, session_id);
     let openai: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+    let output_tokens = openai
+        .get("usage")
+        .and_then(|u| {
+            u.get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+        })
+        .and_then(|v| v.as_u64());
+    st.metrics.record_goodput_observation(
+        model_for_metrics,
+        crate::metrics::GoodputObservation {
+            completed_ok: body_ok,
+            mode: crate::metrics::RequestTimingMode::NonStreaming,
+            ttft_secs: None,
+            tpot_secs: None,
+            e2el_secs: Some(elapsed),
+            p99_sse_gap_secs: None,
+            max_sse_gap_secs: None,
+            sse_chunk_count: 0,
+            output_tokens,
+        },
+    );
     let anth = openai_chat_json_to_anthropic(&openai, &requested_model);
     (StatusCode::OK, Json(anth)).into_response()
 }

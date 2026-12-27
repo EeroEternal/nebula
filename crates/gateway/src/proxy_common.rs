@@ -498,9 +498,10 @@ pub async fn forward_upstream_response(
                 }
             }
             if let Some((ref m, _)) = routed_for_stream {
-                let total_output_tokens = u64::from(decode_tracker.total_output_tokens());
+                let transport_ok = !aborted && status.is_success();
+                let completed_ok = transport_ok && decode_tracker.stream_completed();
                 let e2el = req_start.map(|req_t0| req_t0.elapsed().as_secs_f64());
-                let tpot = if !aborted {
+                let tpot = if completed_ok {
                     if let Some(secs) = e2el {
                         metrics.observe_e2e_latency(m, secs);
                     }
@@ -512,23 +513,15 @@ pub async fn forward_upstream_response(
                 } else {
                     None
                 };
-                let mode = if total_output_tokens == 1 {
-                    crate::metrics::RequestTimingMode::SingleToken
-                } else {
-                    crate::metrics::RequestTimingMode::Streaming
-                };
                 metrics.record_goodput_observation(
                     m,
-                    crate::metrics::GoodputObservation {
-                        completed_ok: !aborted && status.is_success(),
-                        mode,
-                        ttft_secs: observed_ttft,
-                        tpot_secs: tpot,
-                        e2el_secs: e2el,
-                        p99_sse_chunk_gap_secs: decode_tracker.p99_sse_chunk_gap_secs(),
-                        max_sse_chunk_gap_secs: decode_tracker.max_sse_chunk_gap_secs(),
-                        output_tokens: total_output_tokens,
-                    },
+                    crate::metrics::GoodputObservation::from_sse_tracker(
+                        &decode_tracker,
+                        transport_ok,
+                        observed_ttft,
+                        tpot,
+                        e2el,
+                    ),
                 );
             }
         });
@@ -546,17 +539,18 @@ pub async fn forward_upstream_response(
     }
 
     let _conc_guard = conc_guard;
-    let bytes = match tokio::time::timeout(common::stream_idle_timeout(), resp.bytes()).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => {
-            tracing::warn!(error=%e, "failed to read upstream response body");
-            Bytes::new()
-        }
-        Err(_) => {
-            tracing::warn!("upstream body idle timeout; returning empty body");
-            Bytes::new()
-        }
-    };
+    let (bytes, body_ok) =
+        match tokio::time::timeout(common::stream_idle_timeout(), resp.bytes()).await {
+            Ok(Ok(bytes)) => (bytes, true),
+            Ok(Err(e)) => {
+                tracing::warn!(error=%e, "failed to read upstream response body");
+                (Bytes::new(), false)
+            }
+            Err(_) => {
+                tracing::warn!("upstream body idle timeout; returning empty body");
+                (Bytes::new(), false)
+            }
+        };
     if let Some((ref m, _)) = routed_endpoint {
         let elapsed = req_start.map(|req_t0| req_t0.elapsed().as_secs_f64());
         if let Some(secs) = elapsed {
@@ -566,13 +560,14 @@ pub async fn forward_upstream_response(
         st.metrics.record_goodput_observation(
             m,
             crate::metrics::GoodputObservation {
-                completed_ok: status.is_success(),
+                completed_ok: body_ok && status.is_success(),
                 mode: crate::metrics::RequestTimingMode::NonStreaming,
                 ttft_secs: None,
                 tpot_secs: None,
                 e2el_secs: elapsed,
-                p99_sse_chunk_gap_secs: None,
-                max_sse_chunk_gap_secs: None,
+                p99_sse_gap_secs: None,
+                max_sse_gap_secs: None,
+                sse_chunk_count: 0,
                 output_tokens,
             },
         );
@@ -591,17 +586,14 @@ pub async fn forward_upstream_response(
     out
 }
 
-fn extract_non_streaming_output_tokens(body: &[u8]) -> u64 {
-    let Ok(val) = serde_json::from_slice::<Value>(body) else {
-        return 0;
-    };
+fn extract_non_streaming_output_tokens(body: &[u8]) -> Option<u64> {
+    let val = serde_json::from_slice::<Value>(body).ok()?;
     val.get("usage")
         .and_then(|u| {
             u.get("completion_tokens")
                 .or_else(|| u.get("output_tokens"))
         })
         .and_then(|v| v.as_u64())
-        .unwrap_or(0)
 }
 
 fn inject_nebula_echo_headers(out: &mut Response, request_id: Option<&str>) {
@@ -1105,13 +1097,15 @@ mod tests {
             principal: "test-user".into(),
         };
 
-        // 1. Streaming-only SLOs: non-streaming request MUST report InsufficientEvidence (NOT Met)
-        //    and MUST NOT record TTFT, while shadow routing diverges and primary still hits Replica A.
+        // 1. Streaming-only (or mixed streaming+E2EL) SLOs: non-streaming request MUST report
+        //    InsufficientEvidence (NOT Met) and MUST NOT record TTFT, while shadow routing
+        //    diverges and primary still hits Replica A.
         let st_stream_only = build_state(crate::metrics::GoodputSloConfig {
             ttft_slo_secs: Some(1.0),
             tpot_slo_secs: Some(0.05),
-            e2el_slo_secs: None,
+            e2el_slo_secs: Some(5.0),
             max_sse_gap_p99_secs: Some(0.25),
+            max_sse_gap_secs: None,
         });
         let prepared =
             prepare_upstream(&st_stream_only, &auth, &HeaderMap::new(), body, None, None)
@@ -1162,12 +1156,14 @@ mod tests {
         ));
         assert!(!gw_metrics.contains("nebula_route_ttft_seconds_count"));
 
-        // 2. With e2el_slo_secs configured: non-streaming request evaluates against e2el_slo_secs -> Met!
+        // 2. With E2EL-only SLO configured: non-streaming request evaluates strictly against
+        //    e2el_slo_secs -> Met!
         let st_e2el = build_state(crate::metrics::GoodputSloConfig {
-            ttft_slo_secs: Some(1.0),
-            tpot_slo_secs: Some(0.05),
+            ttft_slo_secs: None,
+            tpot_slo_secs: None,
             e2el_slo_secs: Some(5.0),
-            max_sse_gap_p99_secs: Some(0.25),
+            max_sse_gap_p99_secs: None,
+            max_sse_gap_secs: None,
         });
         let prepared2 = prepare_upstream(&st_e2el, &auth, &HeaderMap::new(), body, None, None)
             .await

@@ -11,7 +11,11 @@ pub struct SseDecodeTracker {
     first_token_at: Option<std::time::Instant>,
     last_token_at: Option<std::time::Instant>,
     decode_token_events: u32,
+    content_chunk_count: u64,
+    usage_only_chunk_count: u64,
     reported_completion_tokens: Option<u32>,
+    seen_done: bool,
+    seen_finish_reason: bool,
     max_chunk_gap_secs: Option<f64>,
     chunk_gaps_secs: Vec<f64>,
 }
@@ -24,21 +28,20 @@ impl SseDecodeTracker {
     /// Feed a streamed SSE chunk at timestamp `now`.
     ///
     /// Returns the observed inter-token chunk gap in seconds if this chunk emitted
-    /// at least one decode token after the first token.
+    /// at least one content-bearing SSE frame after the first content frame.
     pub fn feed_at(&mut self, chunk: &[u8], now: std::time::Instant) -> Option<f64> {
         if chunk.is_empty() {
             return None;
         }
-        let had_first_before = self.first_token_at.is_some();
-        let prev_token_at = self.last_token_at;
-        let tokens_before = self.decode_token_events;
-
         let mut buf = std::mem::take(&mut self.buf);
         buf.extend_from_slice(chunk);
         let mut consumed = 0;
+        let mut observed_gap: Option<f64> = None;
         while let Some(nl) = buf[consumed..].iter().position(|b| *b == b'\n') {
             let line = &buf[consumed..consumed + nl];
-            self.inspect_line(line, now);
+            if let Some(gap) = self.inspect_line(line, now) {
+                observed_gap = Some(observed_gap.map(|m| m.max(gap)).unwrap_or(gap));
+            }
             consumed += nl + 1;
         }
         buf.drain(..consumed);
@@ -46,9 +49,57 @@ impl SseDecodeTracker {
             buf.clear();
         }
         self.buf = buf;
+        observed_gap
+    }
 
-        if had_first_before && self.decode_token_events > tokens_before {
-            let gap = prev_token_at
+    fn inspect_line(&mut self, raw_line: &[u8], now: std::time::Instant) -> Option<f64> {
+        let text = std::str::from_utf8(raw_line).ok()?;
+        let trimmed = text.trim();
+        let rest = trimmed.strip_prefix("data:")?;
+        let payload = rest.trim();
+        if payload.is_empty() {
+            return None;
+        }
+        if payload == "[DONE]" {
+            self.seen_done = true;
+            return None;
+        }
+        let val = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+        let has_usage = val.get("usage").is_some_and(|u| !u.is_null());
+        if let Some(usage) = val.get("usage") {
+            if let Some(n) = usage
+                .get("completion_tokens")
+                .or_else(|| usage.get("output_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                self.reported_completion_tokens = Some(n.min(u32::MAX as u64) as u32);
+            }
+        }
+        if let Some(choices) = val.get("choices").and_then(|c| c.as_array()) {
+            if choices.iter().any(|choice| {
+                choice
+                    .get("finish_reason")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+            }) {
+                self.seen_finish_reason = true;
+            }
+        }
+        let emitted = sse_frame_token_events(&val);
+        if emitted > 0 {
+            self.content_chunk_count = self.content_chunk_count.saturating_add(1);
+            if self.first_token_at.is_none() {
+                self.first_token_at = Some(now);
+                self.last_token_at = Some(now);
+                let after_first = emitted - 1;
+                if after_first > 0 {
+                    self.decode_token_events = self.decode_token_events.saturating_add(after_first);
+                }
+                return None;
+            }
+            self.decode_token_events = self.decode_token_events.saturating_add(emitted);
+            let gap = self
+                .last_token_at
                 .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
                 .unwrap_or(0.0);
             self.last_token_at = Some(now);
@@ -59,49 +110,10 @@ impl SseDecodeTracker {
             }
             return Some(gap);
         }
-        if !had_first_before && self.first_token_at.is_some() {
-            self.last_token_at = Some(now);
+        if has_usage {
+            self.usage_only_chunk_count = self.usage_only_chunk_count.saturating_add(1);
         }
         None
-    }
-
-    fn inspect_line(&mut self, raw_line: &[u8], now: std::time::Instant) {
-        let Ok(text) = std::str::from_utf8(raw_line) else {
-            return;
-        };
-        let trimmed = text.trim();
-        let Some(rest) = trimmed.strip_prefix("data:") else {
-            return;
-        };
-        let payload = rest.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            return;
-        }
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) else {
-            return;
-        };
-        if let Some(usage) = val.get("usage") {
-            if let Some(n) = usage
-                .get("completion_tokens")
-                .or_else(|| usage.get("output_tokens"))
-                .and_then(|v| v.as_u64())
-                .filter(|&n| n > 0)
-            {
-                self.reported_completion_tokens = Some(n.min(u32::MAX as u64) as u32);
-            }
-        }
-        let emitted = sse_frame_token_events(&val);
-        if emitted > 0 {
-            if self.first_token_at.is_none() {
-                self.first_token_at = Some(now);
-                let after_first = emitted - 1;
-                if after_first > 0 {
-                    self.decode_token_events = self.decode_token_events.saturating_add(after_first);
-                }
-            } else {
-                self.decode_token_events = self.decode_token_events.saturating_add(emitted);
-            }
-        }
     }
 
     pub fn decode_tokens(&self) -> u32 {
@@ -121,6 +133,47 @@ impl SseDecodeTracker {
         }
         self.decode_token_events
             .saturating_add(u32::from(self.first_token_at.is_some()))
+    }
+
+    /// Number of SSE frames carrying content, reasoning, tool-call, or text deltas
+    /// (strictly excludes usage-only and empty-delta frames).
+    pub fn content_chunk_count(&self) -> u64 {
+        self.content_chunk_count
+    }
+
+    /// True if at least one content-bearing SSE chunk was observed.
+    pub fn has_content_chunks(&self) -> bool {
+        self.content_chunk_count > 0
+    }
+
+    /// Number of SSE frames carrying a non-null `usage` payload without any content delta.
+    pub fn usage_only_chunk_count(&self) -> u64 {
+        self.usage_only_chunk_count
+    }
+
+    /// Completion/output tokens explicitly reported by SSE `usage` metadata (`None` if missing).
+    pub fn reported_output_tokens(&self) -> Option<u64> {
+        self.reported_completion_tokens.map(u64::from)
+    }
+
+    /// True when no SSE frame reported `usage.completion_tokens` / `usage.output_tokens`.
+    pub fn missing_usage(&self) -> bool {
+        self.reported_completion_tokens.is_none()
+    }
+
+    /// True when `data: [DONE]` was observed on the stream.
+    pub fn seen_done(&self) -> bool {
+        self.seen_done
+    }
+
+    /// True when any choice reported a non-empty `finish_reason`.
+    pub fn seen_finish_reason(&self) -> bool {
+        self.seen_finish_reason
+    }
+
+    /// True when the SSE stream terminated cleanly via `[DONE]` or a non-empty `finish_reason`.
+    pub fn stream_completed(&self) -> bool {
+        self.seen_done || self.seen_finish_reason
     }
 
     /// Maximum inter-token SSE chunk gap observed on this stream in seconds.
@@ -155,6 +208,9 @@ impl SseDecodeTracker {
 
     pub fn finish_tpot_at(&self, end: std::time::Instant) -> Option<f64> {
         let first_at = self.first_token_at?;
+        if self.content_chunk_count < 2 {
+            return None;
+        }
         let tokens = self.decode_tokens();
         if tokens == 0 {
             return None;
@@ -232,4 +288,173 @@ pub fn sse_error_frame(code: &str, message: &str) -> bytes::Bytes {
         "error": { "message": message, "type": "upstream_error", "code": code }
     });
     bytes::Bytes::from(format!("data: {payload}\n\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn tracker_golden_101_frame_stream_excludes_trailing_usage_only_frame() {
+        let mut tracker = SseDecodeTracker::default();
+        let t0 = Instant::now();
+        let mut ts = t0 + Duration::from_millis(120);
+
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"tok0\"}}]}\n\n",
+                ts,
+            )
+            .is_none());
+
+        let mut gaps_ms = vec![20u64; 98];
+        gaps_ms.push(50);
+        gaps_ms.push(200);
+        for (idx, gap_ms) in gaps_ms.iter().enumerate() {
+            ts += Duration::from_millis(*gap_ms);
+            let frame =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{idx}\"}}}}]}}\n\n");
+            let observed = tracker.feed_at(frame.as_bytes(), ts).unwrap();
+            assert!((observed * 1000.0 - *gap_ms as f64).abs() < 1e-6);
+        }
+
+        // Trailing usage-only frame + [DONE] arriving 500ms later MUST NOT count as content
+        // or pollute inter-frame gap stats.
+        let end_ts = ts + Duration::from_millis(500);
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":101}}\n\ndata: [DONE]\n\n",
+                end_ts,
+            )
+            .is_none());
+
+        assert_eq!(tracker.content_chunk_count(), 101);
+        assert!(tracker.has_content_chunks());
+        assert_eq!(tracker.usage_only_chunk_count(), 1);
+        assert!(!tracker.missing_usage());
+        assert_eq!(tracker.reported_output_tokens(), Some(101));
+        assert!(tracker.seen_done());
+        assert!(tracker.seen_finish_reason());
+        assert!(tracker.stream_completed());
+        assert_eq!(tracker.chunk_gaps_secs().len(), 100);
+        assert!((tracker.p99_sse_chunk_gap_secs().unwrap() * 1000.0 - 51.5).abs() < 1e-6);
+        assert!((tracker.max_sse_chunk_gap_secs().unwrap() * 1000.0 - 200.0).abs() < 1e-6);
+        assert!((tracker.finish_tpot_at(ts).unwrap() * 1000.0 - 22.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tracker_single_token_single_frame_has_zero_gaps_and_no_tpot() {
+        let mut tracker = SseDecodeTracker::default();
+        let t0 = Instant::now();
+        let ts = t0 + Duration::from_millis(80);
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"yes\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+                ts,
+            )
+            .is_none());
+
+        assert_eq!(tracker.content_chunk_count(), 1);
+        assert!(tracker.has_content_chunks());
+        assert_eq!(tracker.usage_only_chunk_count(), 0);
+        assert!(!tracker.missing_usage());
+        assert_eq!(tracker.reported_output_tokens(), Some(1));
+        assert!(tracker.stream_completed());
+        assert!(tracker.chunk_gaps_secs().is_empty());
+        assert!(tracker.p99_sse_chunk_gap_secs().is_none());
+        assert!(tracker.max_sse_chunk_gap_secs().is_none());
+        assert!(tracker.finish_tpot_at(ts).is_none());
+    }
+
+    #[test]
+    fn tracker_multi_token_single_sse_chunk_keeps_gaps_and_tpot_unobservable() {
+        let mut tracker = SseDecodeTracker::default();
+        let t0 = Instant::now();
+        let ts = t0 + Duration::from_millis(120);
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"one two three four five six seven eight nine ten\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n",
+                ts,
+            )
+            .is_none());
+
+        assert_eq!(tracker.content_chunk_count(), 1);
+        assert!(tracker.has_content_chunks());
+        assert_eq!(tracker.usage_only_chunk_count(), 0);
+        assert!(!tracker.missing_usage());
+        assert_eq!(tracker.reported_output_tokens(), Some(10));
+        assert!(tracker.stream_completed());
+        assert!(tracker.chunk_gaps_secs().is_empty());
+        assert!(tracker.p99_sse_chunk_gap_secs().is_none());
+        assert!(tracker.max_sse_chunk_gap_secs().is_none());
+        assert!(tracker.finish_tpot_at(ts).is_none());
+    }
+
+    #[test]
+    fn tracker_usage_only_frame_is_not_counted_as_content_chunk() {
+        let mut tracker = SseDecodeTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+                t0 + Duration::from_millis(50),
+            )
+            .is_none());
+
+        assert_eq!(tracker.content_chunk_count(), 0);
+        assert!(!tracker.has_content_chunks());
+        assert_eq!(tracker.usage_only_chunk_count(), 1);
+        assert!(!tracker.missing_usage());
+        assert_eq!(tracker.reported_output_tokens(), Some(5));
+        assert!(tracker.stream_completed());
+        assert!(tracker.p99_sse_chunk_gap_secs().is_none());
+        assert!(tracker.max_sse_chunk_gap_secs().is_none());
+        assert!(tracker
+            .finish_tpot_at(t0 + Duration::from_millis(50))
+            .is_none());
+    }
+
+    #[test]
+    fn tracker_missing_usage_sets_flag_and_none_reported_tokens() {
+        let mut tracker = SseDecodeTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: [DONE]\n\n",
+                t0 + Duration::from_millis(40),
+            )
+            .is_none());
+
+        assert_eq!(tracker.content_chunk_count(), 1);
+        assert!(tracker.has_content_chunks());
+        assert_eq!(tracker.usage_only_chunk_count(), 0);
+        assert!(tracker.missing_usage());
+        assert_eq!(tracker.reported_output_tokens(), None);
+        assert!(tracker.stream_completed());
+    }
+
+    #[test]
+    fn tracker_incomplete_stream_without_done_or_finish_reason_is_not_completed() {
+        let mut tracker = SseDecodeTracker::default();
+        let t0 = Instant::now();
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                t0 + Duration::from_millis(30),
+            )
+            .is_none());
+        let gap = tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\" cut\"}}]}\n\n",
+                t0 + Duration::from_millis(60),
+            )
+            .unwrap();
+        assert!((gap - 0.03).abs() < 1e-6);
+
+        assert_eq!(tracker.content_chunk_count(), 2);
+        assert!(!tracker.seen_done());
+        assert!(!tracker.seen_finish_reason());
+        assert!(!tracker.stream_completed());
+    }
 }
