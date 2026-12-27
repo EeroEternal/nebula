@@ -5,8 +5,8 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 use common::{
-    EndpointInfo, EndpointKind, EndpointStatus, ModelRequest, ModelRequestStatus, ModelSpec,
-    PlacementAssignment, PlacementPlan,
+    EndpointInfo, EndpointKind, EndpointLifecycleState, EndpointStatus, ModelRequest,
+    ModelRequestStatus, ModelSpec, PlacementAssignment, PlacementPlan,
 };
 use meta::{MetaStore, MetaStoreHandle};
 
@@ -112,6 +112,8 @@ fn build_ready_endpoint_info(
         base_url: Some(base_url),
         engine_type: Some(engine_type.to_string()),
         role: assignment.role,
+        lifecycle_state: Some(EndpointLifecycleState::Ready),
+        render_fingerprint: None,
     }
 }
 
@@ -160,7 +162,7 @@ async fn pending_requests(
         return None;
     };
     let stats: common::EndpointStats = serde_json::from_slice(&bytes).ok()?;
-    Some(stats.pending_requests)
+    stats.pending_requests
 }
 
 pub(crate) async fn mark_request_failed(store: &MetaStoreHandle, request_id: &str, reason: String) {
@@ -200,6 +202,7 @@ async fn mark_endpoint_draining(
         if let Some(ep) = guard.get_mut(&key) {
             if ep.status != EndpointStatus::Draining {
                 ep.status = EndpointStatus::Draining;
+                ep.lifecycle_state = Some(EndpointLifecycleState::Draining);
                 ep.last_heartbeat_ms = now_ms();
                 Some(ep.clone())
             } else {

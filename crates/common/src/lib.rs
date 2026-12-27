@@ -38,12 +38,15 @@ pub use compat::{
     default_compatibility_rules, evaluate_compatibility, CompatCheckInput, CompatVerdict,
     CompatibilityRule, PlacementRejectReason,
 };
-pub use endpoint::{EndpointInfo, EndpointKind, EndpointStats, EndpointStatus};
+pub use endpoint::{
+    EndpointInfo, EndpointKind, EndpointLifecycleState, EndpointStats, EndpointStatus,
+    LoadObservation, WorkloadSnapshot,
+};
 pub use engine_args::{build_engine_extra_args, build_engine_extra_args_lenient};
 pub use engine_image::{EngineImage, ImagePullStatus, NodeImageStatus, VersionPolicy};
 pub use engine_metrics::{
-    diagnose_hybrid_prefix_cache, parse_engine_metrics, parse_engine_scrape_diagnostics,
-    EngineScrapeDiagnostics,
+    diagnose_hybrid_prefix_cache, is_valid_render_fingerprint, parse_engine_metrics,
+    parse_engine_scrape_diagnostics, EngineScrapeDiagnostics, MAX_RENDER_FINGERPRINT_LEN,
 };
 pub use execution_context::{
     build_execution_context, extract_session_id_from_json, extract_session_id_with_config,

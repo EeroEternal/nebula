@@ -20,10 +20,8 @@ pub fn select_replicas_to_remove(
         stats
             .and_then(|list| list.iter().find(|s| s.replica_id == replica_id))
             .map(|s| {
-                (
-                    s.pending_requests,
-                    s.running_requests.unwrap_or(s.pending_requests),
-                )
+                let p = s.observed_pending().unwrap_or(0);
+                (p, s.running_requests.unwrap_or(p))
             })
             .unwrap_or((0, 0))
     };
@@ -86,7 +84,8 @@ mod tests {
             model_uid: "m1".into(),
             replica_id,
             last_updated_ms: 0,
-            pending_requests: pending,
+            pending_requests: Some(pending),
+            load_observation: common::LoadObservation::Fresh,
             ..Default::default()
         }
     }

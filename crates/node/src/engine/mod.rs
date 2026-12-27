@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{static_capability, EndpointStats, EngineCapability};
+use common::{static_capability, EndpointLifecycleState, EndpointStats, EngineCapability};
 use tokio::fs;
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
@@ -69,6 +69,39 @@ impl ScrapeError {
     }
 }
 
+/// Structured result of an engine readiness / liveness probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthProbeOutcome {
+    /// True when `/ready` (or legacy `/health`) succeeded.
+    pub ready_ok: bool,
+    /// Optional `/health_generate` result (`None` when disabled or unsupported 404/405).
+    pub generate_ok: Option<bool>,
+    /// Derived tiered lifecycle state from this probe.
+    pub lifecycle_state: EndpointLifecycleState,
+    /// Optional human-readable degradation or fault reason.
+    pub detail: Option<String>,
+}
+
+impl HealthProbeOutcome {
+    pub fn ready() -> Self {
+        Self {
+            ready_ok: true,
+            generate_ok: None,
+            lifecycle_state: EndpointLifecycleState::Ready,
+            detail: None,
+        }
+    }
+
+    pub fn faulted(detail: impl Into<String>) -> Self {
+        Self {
+            ready_ok: false,
+            generate_ok: None,
+            lifecycle_state: EndpointLifecycleState::Faulted,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
 pub type ScrapeResult = Result<EndpointStats, ScrapeError>;
 
 #[async_trait]
@@ -114,6 +147,15 @@ pub trait Engine: Send + Sync {
 
     /// Health check. Returns true if the engine is healthy.
     async fn health_check(&self, handle: &EngineHandle) -> bool;
+
+    /// Tiered health probe (defaults to mapping `health_check` onto `Ready` / `Faulted`).
+    async fn probe_lifecycle(&self, handle: &EngineHandle) -> HealthProbeOutcome {
+        if self.health_check(handle).await {
+            HealthProbeOutcome::ready()
+        } else {
+            HealthProbeOutcome::faulted("engine health probe failed")
+        }
+    }
 
     /// Whether this engine supports resident sleep/wake (offloading weights to
     /// CPU RAM for near-instant warm scale-up / model swap, FMA pattern).

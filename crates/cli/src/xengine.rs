@@ -310,6 +310,8 @@ impl Attachment {
             status: EndpointStatus::Ready,
             status_detail: None,
             last_heartbeat_ms: now_ms(),
+            lifecycle_state: Some(common::EndpointLifecycleState::Ready),
+            render_fingerprint: None,
         };
         store
             .put(&key, serde_json::to_vec(&info)?, Some(TTL_MS))
@@ -538,7 +540,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing stats"))?;
         assert_eq!(
             serde_json::from_slice::<common::EndpointStats>(&bytes)?.pending_requests,
-            3
+            Some(3)
         );
         ready.store(false, Ordering::SeqCst);
         assert!(!engine.refresh(&store).await?);

@@ -61,7 +61,7 @@ pub fn build_capacity_snapshot(
             .iter()
             .filter(|s| s.model_uid == dep.model_uid)
             .collect();
-        let pending_total: u64 = model_stats.iter().map(|s| s.pending_requests).sum();
+        let pending_total: u64 = model_stats.iter().filter_map(|s| s.pending_requests).sum();
         let kv_vals: Vec<f64> = model_stats
             .iter()
             .filter_map(|s| s.kv_cache_usage)
@@ -184,7 +184,8 @@ mod tests {
             model_uid: "m1".into(),
             replica_id: 0,
             last_updated_ms: 100,
-            pending_requests: 12,
+            pending_requests: Some(12),
+            load_observation: crate::endpoint::LoadObservation::Fresh,
             waiting_requests: Some(10),
             running_requests: Some(2),
             prefix_cache_hit_rate: None,
@@ -192,6 +193,7 @@ mod tests {
             kv_cache_usage: Some(0.92),
             prefix_cache_queries_total: None,
             num_preemptions_total: None,
+            workload: None,
         }];
         let snap = build_capacity_snapshot(&[dep("m1", 1)], &[], &stats, &[], 1, 0, 100);
         assert!(snap.models[0]

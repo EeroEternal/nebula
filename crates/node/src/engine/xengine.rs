@@ -7,9 +7,10 @@ use tokio::process::Command;
 use super::{
     configure_process_group, container_name, find_available_port, kill_process_group,
     parse_yaml_defaults, stop_docker_container_by_name, wait_engine_ready, Engine, EngineHandle,
-    EngineProcess, EngineStartContext,
+    EngineProcess, EngineStartContext, HealthProbeOutcome,
 };
 use crate::util::now_ms;
+use common::{EndpointLifecycleState, EndpointStats, EngineScrapeDiagnostics};
 
 /// xengine-specific configuration extracted from Node CLI args.
 #[derive(Debug, Clone)]
@@ -472,12 +473,12 @@ impl Engine for XEngine {
     }
 
     async fn health_check(&self, handle: &EngineHandle) -> bool {
+        self.probe_lifecycle(handle).await.ready_ok
+    }
+
+    async fn probe_lifecycle(&self, handle: &EngineHandle) -> HealthProbeOutcome {
         let http = common::health_http_client().unwrap_or_default();
-        let health_url = format!("{}/health", handle.base_url);
-        match http.get(&health_url).send().await {
-            Ok(resp) => resp.status().is_success(),
-            Err(_) => false,
-        }
+        probe_xengine_readiness(&http, &handle.base_url, health_generate_enabled()).await
     }
 
     async fn scrape_stats(
@@ -537,6 +538,131 @@ impl Engine for XEngine {
 }
 
 pub use common::engine_metrics::parse_xengine_metrics_text;
+
+/// Whether optional `/health_generate` probes are enabled (`NEBULA_XENGINE_HEALTH_GENERATE=1|true`).
+pub fn health_generate_enabled() -> bool {
+    std::env::var("NEBULA_XENGINE_HEALTH_GENERATE")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+/// Probe XEngine `/ready` (falling back to `/health` on 404 for older builds) and
+/// optionally `/health_generate` to determine the tiered `EndpointLifecycleState`.
+///
+/// If `/health_generate` returns 404 or 405, it is treated as unsupported (`None`)
+/// so older XEngine builds remain unaffected. A 5xx/timeout on `/health_generate`
+/// while `/ready` succeeds transitions the endpoint to `Degraded` rather than `Faulted`.
+pub async fn probe_xengine_readiness(
+    http: &reqwest::Client,
+    base_url: &str,
+    check_health_generate: bool,
+) -> HealthProbeOutcome {
+    let base = base_url.trim_end_matches('/');
+    let ready_url = format!("{base}/ready");
+    let ready_ok = match http.get(&ready_url).send().await {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+            let health_url = format!("{base}/health");
+            http.get(&health_url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        }
+        Ok(_) | Err(_) => false,
+    };
+
+    if !ready_ok {
+        return HealthProbeOutcome::faulted("xengine /ready probe failed");
+    }
+
+    if !check_health_generate {
+        return HealthProbeOutcome::ready();
+    }
+
+    let gen_url = format!("{base}/health_generate");
+    match http.get(&gen_url).send().await {
+        Ok(resp) if resp.status().is_success() => HealthProbeOutcome {
+            ready_ok: true,
+            generate_ok: Some(true),
+            lifecycle_state: EndpointLifecycleState::Ready,
+            detail: None,
+        },
+        Ok(resp)
+            if matches!(
+                resp.status(),
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+            ) =>
+        {
+            HealthProbeOutcome {
+                ready_ok: true,
+                generate_ok: None,
+                lifecycle_state: EndpointLifecycleState::Ready,
+                detail: None,
+            }
+        }
+        Ok(resp) => HealthProbeOutcome {
+            ready_ok: true,
+            generate_ok: Some(false),
+            lifecycle_state: EndpointLifecycleState::Degraded,
+            detail: Some(format!("/health_generate returned {}", resp.status())),
+        },
+        Err(err) => HealthProbeOutcome {
+            ready_ok: true,
+            generate_ok: Some(false),
+            lifecycle_state: EndpointLifecycleState::Degraded,
+            detail: Some(format!("/health_generate probe error: {err}")),
+        },
+    }
+}
+
+/// Combine probe lifecycle state with scraped workload/diagnostic degradation signals
+/// (`triton_recompilations > 0` or `kv_ledger_quarantined_pages > 0`).
+pub fn evaluate_endpoint_lifecycle(
+    base_state: EndpointLifecycleState,
+    base_detail: Option<String>,
+    stats: Option<&EndpointStats>,
+    diag: Option<&EngineScrapeDiagnostics>,
+) -> (EndpointLifecycleState, Option<String>) {
+    if !matches!(
+        base_state,
+        EndpointLifecycleState::Ready | EndpointLifecycleState::Degraded
+    ) {
+        return (base_state, base_detail);
+    }
+
+    let mut reasons = Vec::new();
+    if let Some(d) = base_detail.filter(|s| !s.is_empty()) {
+        reasons.push(d);
+    }
+
+    let triton_recompilations = stats
+        .and_then(|s| s.workload.as_ref())
+        .and_then(|w| w.triton_recompilations)
+        .or_else(|| diag.and_then(|d| d.triton_recompilations))
+        .unwrap_or(0);
+    if triton_recompilations > 0 {
+        reasons.push(format!("triton_recompilations={triton_recompilations}"));
+    }
+
+    let quarantined_pages = stats
+        .and_then(|s| s.workload.as_ref())
+        .and_then(|w| w.kv_ledger_quarantined_pages)
+        .or_else(|| diag.and_then(|d| d.kv_ledger_quarantined_pages))
+        .unwrap_or(0);
+    if quarantined_pages > 0 {
+        reasons.push(format!("kv_ledger_quarantined_pages={quarantined_pages}"));
+    }
+
+    if base_state == EndpointLifecycleState::Degraded || !reasons.is_empty() {
+        let detail = (!reasons.is_empty()).then(|| reasons.join(", "));
+        (EndpointLifecycleState::Degraded, detail)
+    } else {
+        (EndpointLifecycleState::Ready, None)
+    }
+}
 
 pub async fn scrape_xengine_stats(
     http: &reqwest::Client,
@@ -703,5 +829,94 @@ mod tests {
         env.insert("XENGINE_BACKEND".into(), "dcu".into());
         assert!(!is_cuda_xengine_backend(Some(&env)));
         assert!(is_cuda_xengine_backend(None));
+    }
+
+    #[test]
+    fn evaluate_lifecycle_surfaces_triton_recompilations_and_quarantined_pages_as_degraded() {
+        let clean = parse_xengine_metrics_text(
+            "xengine:num_requests_waiting 0\nxengine:num_requests_running 0\n",
+            "m",
+            0,
+            100,
+        );
+        let (st, detail) =
+            evaluate_endpoint_lifecycle(EndpointLifecycleState::Ready, None, Some(&clean), None);
+        assert_eq!(st, EndpointLifecycleState::Ready);
+        assert!(detail.is_none());
+
+        let degraded_stats = parse_xengine_metrics_text(
+            "xengine:num_requests_waiting 0\n\
+             xengine:num_requests_running 1\n\
+             xengine:triton_recompilations 2\n\
+             xengine:kv_ledger_pages{state=\"quarantined\"} 5\n",
+            "m",
+            0,
+            100,
+        );
+        let (st, detail) = evaluate_endpoint_lifecycle(
+            EndpointLifecycleState::Ready,
+            None,
+            Some(&degraded_stats),
+            None,
+        );
+        assert_eq!(st, EndpointLifecycleState::Degraded);
+        let msg = detail.unwrap();
+        assert!(msg.contains("triton_recompilations=2"), "{msg}");
+        assert!(msg.contains("kv_ledger_quarantined_pages=5"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn probe_xengine_readiness_handles_health_generate_and_legacy_fallback() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let gen_ok = Arc::new(AtomicBool::new(true));
+        let gen_flag = gen_ok.clone();
+        let app = Router::new()
+            .route("/ready", get(|| async { StatusCode::OK }))
+            .route(
+                "/health_generate",
+                get(move || {
+                    let ok = gen_flag.load(Ordering::SeqCst);
+                    async move {
+                        if ok {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let ok_res = probe_xengine_readiness(&client, &base, true).await;
+        assert!(ok_res.ready_ok);
+        assert_eq!(ok_res.generate_ok, Some(true));
+        assert_eq!(ok_res.lifecycle_state, EndpointLifecycleState::Ready);
+
+        gen_ok.store(false, Ordering::SeqCst);
+        let deg_res = probe_xengine_readiness(&client, &base, true).await;
+        assert!(deg_res.ready_ok);
+        assert_eq!(deg_res.generate_ok, Some(false));
+        assert_eq!(deg_res.lifecycle_state, EndpointLifecycleState::Degraded);
+        assert!(deg_res.detail.is_some());
+
+        server.abort();
+
+        // Legacy server exposing only /health (no /ready, no /health_generate).
+        let legacy_app = Router::new().route("/health", get(|| async { StatusCode::OK }));
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{}", listener2.local_addr().unwrap());
+        let server2 = tokio::spawn(async move { axum::serve(listener2, legacy_app).await });
+
+        let legacy_res = probe_xengine_readiness(&client, &base2, true).await;
+        assert!(legacy_res.ready_ok);
+        assert_eq!(legacy_res.generate_ok, None);
+        assert_eq!(legacy_res.lifecycle_state, EndpointLifecycleState::Ready);
+        server2.abort();
     }
 }

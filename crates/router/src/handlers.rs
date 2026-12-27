@@ -168,6 +168,7 @@ pub async fn proxy_chat_completions(State(st): State<AppState>, req: Request<Bod
             body: Some(forward_body.clone()),
         };
 
+        let inflight_guard = st.router.track_inflight(&ep.model_uid, ep.replica_id);
         match st.upstream.execute(upstream_req).await {
             Ok(mut resp) => {
                 if resp.status().is_server_error() {
@@ -247,6 +248,7 @@ pub async fn proxy_chat_completions(State(st): State<AppState>, req: Request<Bod
                     let metrics = st.metrics.clone();
                     let m_uid = model_uid.clone();
                     tokio::spawn(async move {
+                        let _inflight_guard = inflight_guard;
                         let mut tracker = crate::SseDecodeTracker::default();
                         tracker.feed(&head);
                         if tx.send(Ok(head)).await.is_err() {

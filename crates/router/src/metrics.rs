@@ -143,7 +143,10 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
          nebula_router_circuit_open_total {}\n\
          nebula_router_affinity_hit_total{{kind=\"session\"}} {}\n\
          nebula_router_affinity_hit_total{{kind=\"prefix_hint\"}} {}\n\
-         nebula_router_session_affinity_spillover_total {}\n",
+         nebula_router_session_affinity_spillover_total {}\n\
+         nebula_router_degraded_fallback_total {}\n\
+         nebula_router_render_fingerprint_mismatch_total {}\n\
+         nebula_router_workload_shadow_diverged_total {}\n",
         m.requests_total.load(Ordering::Relaxed),
         m.requests_in_flight.load(Ordering::Relaxed),
         m.status_2xx.load(Ordering::Relaxed),
@@ -159,6 +162,9 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
         r.session_affinity_hit_total(),
         r.prefix_hint_hit_total(),
         r.session_affinity_spillover_total(),
+        r.degraded_fallback_total(),
+        r.render_fingerprint_mismatch_total(),
+        r.workload_shadow_diverged_total(),
     );
     for entry in m.ttft_by_model.iter() {
         let label = format!("model_uid=\"{}\"", entry.key());

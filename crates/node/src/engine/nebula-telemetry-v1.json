@@ -8,6 +8,7 @@
   "kv_usage": 0.5,
   "prefix_hit": null,
   "preemptions": null,
+  "workload": null,
   "trace": {
     "epoch": "a5b0b59fcaac0530f94c6009ea5d4e74000998aa1ca1a64a116ac1185df5a29b",
     "commit": "abcdef12",
