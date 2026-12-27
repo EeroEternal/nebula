@@ -143,7 +143,7 @@ impl LoadObservation {
 /// Extended XEngine workload snapshot scraped from `/metrics` when exposed.
 ///
 /// Every field is optional so older XEngine builds remain fully backward-compatible.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WorkloadSnapshot {
     /// Unscheduled prefill tokens queued in XEngine (`queued_prefill_tokens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +160,18 @@ pub struct WorkloadSnapshot {
     /// Explicit idle indicator exposed by XEngine (`engine_idle`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_idle: Option<bool>,
+
+    /// Cumulative engine busy time in seconds (`engine_busy_seconds_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_busy_seconds_total: Option<f64>,
+
+    /// Cumulative engine idle time in seconds (`engine_idle_seconds_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_idle_seconds_total: Option<f64>,
+
+    /// Cumulative engine draining time in seconds (`engine_draining_seconds_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_draining_seconds_total: Option<f64>,
 
     /// Cumulative Triton recompilation count (`triton_recompilations`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +192,9 @@ impl WorkloadSnapshot {
             && self.queued_decode_kv_tokens.is_none()
             && self.scheduled_decode_kv_tokens.is_none()
             && self.engine_idle.is_none()
+            && self.engine_busy_seconds_total.is_none()
+            && self.engine_idle_seconds_total.is_none()
+            && self.engine_draining_seconds_total.is_none()
             && self.triton_recompilations.is_none()
             && self.render_fingerprint.is_none()
             && self.kv_ledger_quarantined_pages.is_none()

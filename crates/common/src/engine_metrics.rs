@@ -34,23 +34,61 @@ fn extract_ns_labeled_metric(
     extract_ns_metric(line, namespace, metric_suffix)
 }
 
+/// Maximum accepted length for a canonical `render_fingerprint` (`rf1:...`) value.
+pub const MAX_RENDER_FINGERPRINT_LEN: usize = 256;
+
+/// Validate a canonical XEngine render fingerprint (`rf1:...`) string.
+///
+/// Accepts 1..=256 ASCII printable characters from `[A-Za-z0-9:_\-./;=]`, matching
+/// XEngine's format `rf1:<64-hex>:xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21`,
+/// while rejecting empty strings, control characters, quotes, whitespace, or oversized values.
+pub fn is_valid_render_fingerprint(fp: &str) -> bool {
+    !fp.is_empty()
+        && fp.len() <= MAX_RENDER_FINGERPRINT_LEN
+        && fp.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-' | b'.' | b'/' | b';' | b'=')
+        })
+}
+
 fn extract_label_value(labels: &str, key: &str) -> Option<String> {
-    for part in labels.split(',') {
-        let trimmed = part.trim();
-        let Some((k, raw_v)) = trimmed.split_once('=') else {
-            continue;
+    let mut rest = labels.trim();
+    while !rest.is_empty() {
+        let (k, after_eq) = rest.split_once('=')?;
+        let k = k.trim();
+        let after_eq = after_eq.trim_start();
+        let (val, next_rest) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            let bytes = quoted.as_bytes();
+            let mut end = None;
+            let mut escaped = false;
+            for (i, &b) in bytes.iter().enumerate() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    continue;
+                }
+                if b == b'"' {
+                    end = Some(i);
+                    break;
+                }
+            }
+            let end_idx = end?;
+            let raw = &quoted[..end_idx];
+            let rem = quoted[end_idx + 1..].trim_start();
+            let rem = rem.strip_prefix(',').unwrap_or(rem).trim_start();
+            (raw, rem)
+        } else {
+            match after_eq.split_once(',') {
+                Some((v, rem)) => (v.trim(), rem.trim_start()),
+                None => (after_eq.trim(), ""),
+            }
         };
-        if k.trim() != key {
-            continue;
+        if k == key && !val.is_empty() {
+            return Some(val.to_string());
         }
-        let v = raw_v.trim();
-        let unquoted = v
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(v);
-        if !unquoted.is_empty() {
-            return Some(unquoted.to_string());
-        }
+        rest = next_rest;
     }
     None
 }
@@ -76,9 +114,12 @@ fn extract_render_fingerprint(line: &str, namespace: &str) -> Option<String> {
     let brace_start = line.find('{')?;
     let brace_end = line[brace_start..].find('}')? + brace_start;
     let labels = &line[brace_start + 1..brace_end];
-    for key in ["render_fingerprint", "fingerprint", "rf", "value"] {
+    for key in ["render_fingerprint", "fingerprint", "rf1", "rf", "value"] {
         if let Some(val) = extract_label_value(labels, key) {
-            return Some(val);
+            if is_valid_render_fingerprint(&val) {
+                return Some(val);
+            }
+            return None;
         }
     }
     None
@@ -131,6 +172,20 @@ pub fn parse_xengine_metrics_text(
             workload.scheduled_decode_kv_tokens = Some(f64_to_u64_clamped(val));
         } else if let Some(val) = extract_ns_metric(line, "xengine", "engine_idle") {
             workload.engine_idle = Some(val > 0.5);
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "engine_busy_seconds_total") {
+            if val >= 0.0 {
+                workload.engine_busy_seconds_total = Some(val);
+            }
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "engine_idle_seconds_total") {
+            if val >= 0.0 {
+                workload.engine_idle_seconds_total = Some(val);
+            }
+        } else if let Some(val) =
+            extract_ns_metric(line, "xengine", "engine_draining_seconds_total")
+        {
+            if val >= 0.0 {
+                workload.engine_draining_seconds_total = Some(val);
+            }
         } else if let Some(val) = extract_ns_metric(line, "xengine", "triton_recompilations")
             .or_else(|| extract_ns_metric(line, "xengine", "triton_recompilations_total"))
         {
@@ -387,5 +442,43 @@ xengine:kv_ledger_pages{state=\"quarantined\"} 3\n";
         let diag = parse_engine_scrape_diagnostics(Some("xengine"), text);
         assert_eq!(diag.triton_recompilations, Some(2));
         assert_eq!(diag.kv_ledger_quarantined_pages, Some(3));
+    }
+
+    #[test]
+    fn parses_real_xengine_rf1_and_cumulative_busy_idle_draining_counters() {
+        let rf1 = "rf1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21";
+        let text = format!(
+            "xengine:num_requests_waiting 0\n\
+             xengine:num_requests_running 2\n\
+             xengine:engine_busy_seconds_total 42.5\n\
+             xengine:engine_idle_seconds_total 17.25\n\
+             xengine:engine_draining_seconds_total 0.25\n\
+             xengine:render_fingerprint_info{{model=\"qwen,v4\",render_fingerprint=\"{rf1}\"}} 1\n"
+        );
+        let s = parse_xengine_metrics_text(&text, "qwen", 0, 1000);
+        let wl = s.workload.expect("workload snapshot should be populated");
+        assert_eq!(wl.render_fingerprint.as_deref(), Some(rf1));
+        assert_eq!(wl.engine_busy_seconds_total, Some(42.5));
+        assert_eq!(wl.engine_idle_seconds_total, Some(17.25));
+        assert_eq!(wl.engine_draining_seconds_total, Some(0.25));
+        assert!(is_valid_render_fingerprint(rf1));
+    }
+
+    #[test]
+    fn rejects_malformed_or_control_char_render_fingerprints() {
+        assert!(!is_valid_render_fingerprint(""));
+        assert!(!is_valid_render_fingerprint("rf1:abc def"));
+        assert!(!is_valid_render_fingerprint("rf1:abc\tdef"));
+        assert!(!is_valid_render_fingerprint("rf1:abc\ndef"));
+        assert!(!is_valid_render_fingerprint("rf1:abc\"def"));
+        assert!(!is_valid_render_fingerprint("rf1:abc'def"));
+        assert!(!is_valid_render_fingerprint(&"a".repeat(257)));
+        assert!(is_valid_render_fingerprint(&"a".repeat(256)));
+
+        let bad_metrics = "\
+xengine:render_fingerprint_info{render_fingerprint=\"rf1:bad value\"} 1\n\
+xengine:render_fingerprint_info{render_fingerprint=\"rf1:bad\\nvalue\"} 1\n";
+        let s = parse_xengine_metrics_text(bad_metrics, "qwen", 0, 1000);
+        assert!(s.workload.is_none());
     }
 }

@@ -400,17 +400,29 @@ async fn proxy_chat_as_responses(
                                                 if let Some(tpot_val) = tpot {
                                                     metrics.observe_tpot(&model_for_metrics, tpot_val);
                                                 }
+                                                let e2el = started_at.elapsed().as_secs_f64();
                                                 metrics.observe_e2e_latency(
                                                     &model_for_metrics,
-                                                    started_at.elapsed().as_secs_f64(),
+                                                    e2el,
                                                 );
-                                                metrics.record_goodput(
+                                                let total_output_tokens = u64::from(decode_tracker.total_output_tokens());
+                                                let mode = if total_output_tokens == 1 {
+                                                    crate::metrics::RequestTimingMode::SingleToken
+                                                } else {
+                                                    crate::metrics::RequestTimingMode::Streaming
+                                                };
+                                                metrics.record_goodput_observation(
                                                     &model_for_metrics,
-                                                    true,
-                                                    observed_ttft,
-                                                    tpot,
-                                                    decode_tracker.max_chunk_gap_secs(),
-                                                    u64::from(decode_tracker.total_output_tokens()),
+                                                    crate::metrics::GoodputObservation {
+                                                        completed_ok: true,
+                                                        mode,
+                                                        ttft_secs: observed_ttft,
+                                                        tpot_secs: tpot,
+                                                        e2el_secs: Some(e2el),
+                                                        p99_sse_chunk_gap_secs: decode_tracker.p99_sse_chunk_gap_secs(),
+                                                        max_sse_chunk_gap_secs: decode_tracker.max_sse_chunk_gap_secs(),
+                                                        output_tokens: total_output_tokens,
+                                                    },
                                                 );
                                                 return;
                                             }
@@ -696,17 +708,29 @@ async fn proxy_chat_as_anthropic(
                                             if let Some(tpot_val) = tpot {
                                                 metrics.observe_tpot(&model_for_metrics, tpot_val);
                                             }
+                                            let e2el = started_at.elapsed().as_secs_f64();
                                             metrics.observe_e2e_latency(
                                                 &model_for_metrics,
-                                                started_at.elapsed().as_secs_f64(),
+                                                e2el,
                                             );
-                                            metrics.record_goodput(
+                                            let total_output_tokens = u64::from(decode_tracker.total_output_tokens());
+                                            let mode = if total_output_tokens == 1 {
+                                                crate::metrics::RequestTimingMode::SingleToken
+                                            } else {
+                                                crate::metrics::RequestTimingMode::Streaming
+                                            };
+                                            metrics.record_goodput_observation(
                                                 &model_for_metrics,
-                                                true,
-                                                observed_ttft,
-                                                tpot,
-                                                decode_tracker.max_chunk_gap_secs(),
-                                                u64::from(decode_tracker.total_output_tokens()),
+                                                crate::metrics::GoodputObservation {
+                                                    completed_ok: true,
+                                                    mode,
+                                                    ttft_secs: observed_ttft,
+                                                    tpot_secs: tpot,
+                                                    e2el_secs: Some(e2el),
+                                                    p99_sse_chunk_gap_secs: decode_tracker.p99_sse_chunk_gap_secs(),
+                                                    max_sse_chunk_gap_secs: decode_tracker.max_sse_chunk_gap_secs(),
+                                                    output_tokens: total_output_tokens,
+                                                },
                                             );
                                             return;
                                         }

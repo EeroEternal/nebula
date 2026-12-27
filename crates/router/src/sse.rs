@@ -124,8 +124,13 @@ impl SseDecodeTracker {
     }
 
     /// Maximum inter-token SSE chunk gap observed on this stream in seconds.
-    pub fn max_chunk_gap_secs(&self) -> Option<f64> {
+    pub fn max_sse_chunk_gap_secs(&self) -> Option<f64> {
         self.max_chunk_gap_secs
+    }
+
+    /// Alias for `max_sse_chunk_gap_secs`.
+    pub fn max_chunk_gap_secs(&self) -> Option<f64> {
+        self.max_sse_chunk_gap_secs()
     }
 
     /// Recorded inter-token SSE chunk gaps in seconds (capped at 4096 samples).
@@ -133,17 +138,15 @@ impl SseDecodeTracker {
         &self.chunk_gaps_secs
     }
 
-    /// Nearest-rank P99 inter-token SSE chunk gap for this stream in seconds.
+    /// Per-request linear-interpolated P99 inter-token SSE chunk gap in seconds
+    /// (matches Evalith's `percentile(sse_gap_ms, 99.0)` definition).
+    pub fn p99_sse_chunk_gap_secs(&self) -> Option<f64> {
+        linear_percentile(&self.chunk_gaps_secs, 99.0)
+    }
+
+    /// Alias for `p99_sse_chunk_gap_secs`.
     pub fn p99_chunk_gap_secs(&self) -> Option<f64> {
-        if self.chunk_gaps_secs.is_empty() {
-            return None;
-        }
-        let mut sorted = self.chunk_gaps_secs.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1);
-        Some(sorted[idx])
+        self.p99_sse_chunk_gap_secs()
     }
 
     pub fn finish_tpot(&self) -> Option<f64> {
@@ -202,6 +205,25 @@ fn sse_frame_token_events(val: &serde_json::Value) -> u32 {
         }
     }
     emitted
+}
+
+/// Linear-interpolated percentile matching Evalith's `percentile(values, pct)`.
+pub fn linear_percentile(values: &[f64], pct: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut ordered = values.to_vec();
+    ordered.sort_by(|a, b| a.total_cmp(b));
+    if ordered.len() == 1 {
+        return Some(ordered[0]);
+    }
+    let rank = (pct / 100.0) * (ordered.len() - 1) as f64;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    if lo == hi {
+        return Some(ordered[lo]);
+    }
+    Some(ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo as f64))
 }
 
 /// OpenAI-shaped SSE error frame emitted when a stream ends before `[DONE]`.

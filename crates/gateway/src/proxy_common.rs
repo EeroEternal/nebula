@@ -498,9 +498,11 @@ pub async fn forward_upstream_response(
                 }
             }
             if let Some((ref m, _)) = routed_for_stream {
+                let total_output_tokens = u64::from(decode_tracker.total_output_tokens());
+                let e2el = req_start.map(|req_t0| req_t0.elapsed().as_secs_f64());
                 let tpot = if !aborted {
-                    if let Some(req_t0) = req_start {
-                        metrics.observe_e2e_latency(m, req_t0.elapsed().as_secs_f64());
+                    if let Some(secs) = e2el {
+                        metrics.observe_e2e_latency(m, secs);
                     }
                     let t = decode_tracker.finish_tpot();
                     if let Some(tpot_val) = t {
@@ -510,13 +512,23 @@ pub async fn forward_upstream_response(
                 } else {
                     None
                 };
-                metrics.record_goodput(
+                let mode = if total_output_tokens == 1 {
+                    crate::metrics::RequestTimingMode::SingleToken
+                } else {
+                    crate::metrics::RequestTimingMode::Streaming
+                };
+                metrics.record_goodput_observation(
                     m,
-                    !aborted && status.is_success(),
-                    observed_ttft,
-                    tpot,
-                    decode_tracker.max_chunk_gap_secs(),
-                    u64::from(decode_tracker.total_output_tokens()),
+                    crate::metrics::GoodputObservation {
+                        completed_ok: !aborted && status.is_success(),
+                        mode,
+                        ttft_secs: observed_ttft,
+                        tpot_secs: tpot,
+                        e2el_secs: e2el,
+                        p99_sse_chunk_gap_secs: decode_tracker.p99_sse_chunk_gap_secs(),
+                        max_sse_chunk_gap_secs: decode_tracker.max_sse_chunk_gap_secs(),
+                        output_tokens: total_output_tokens,
+                    },
                 );
             }
         });
@@ -550,8 +562,20 @@ pub async fn forward_upstream_response(
         if let Some(secs) = elapsed {
             st.metrics.observe_e2e_latency(m, secs);
         }
-        st.metrics
-            .record_goodput(m, status.is_success(), elapsed, None, None, 0);
+        let output_tokens = extract_non_streaming_output_tokens(&bytes);
+        st.metrics.record_goodput_observation(
+            m,
+            crate::metrics::GoodputObservation {
+                completed_ok: status.is_success(),
+                mode: crate::metrics::RequestTimingMode::NonStreaming,
+                ttft_secs: None,
+                tpot_secs: None,
+                e2el_secs: elapsed,
+                p99_sse_chunk_gap_secs: None,
+                max_sse_chunk_gap_secs: None,
+                output_tokens,
+            },
+        );
     }
     let _ = (tenant_id, session_id);
     if let Some(normalized) = maybe_normalize_router_error(status, &bytes) {
@@ -565,6 +589,19 @@ pub async fn forward_upstream_response(
     inject_nebula_echo_headers(&mut out, request_id);
     inject_ttft_split(&mut out, queue_wait_ms, upstream_ttft_ms);
     out
+}
+
+fn extract_non_streaming_output_tokens(body: &[u8]) -> u64 {
+    let Ok(val) = serde_json::from_slice::<Value>(body) else {
+        return 0;
+    };
+    val.get("usage")
+        .and_then(|u| {
+            u.get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+        })
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
 }
 
 fn inject_nebula_echo_headers(out: &mut Response, request_id: Option<&str>) {
@@ -934,5 +971,243 @@ mod tests {
             Some("5")
         );
         assert!(outbound.get(common::HEADER_INTERNAL_AUTH).is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_embedded_shadow_routing_and_non_streaming_goodput_semantics() {
+        use axum::{routing::post, Router as AxumRouter};
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        };
+
+        let hits_a = Arc::new(AtomicU64::new(0));
+        let hits_b = Arc::new(AtomicU64::new(0));
+
+        let hits_a_srv = hits_a.clone();
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let app = AxumRouter::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let c = hits_a_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        axum::Json(serde_json::json!({
+                            "id": "gw-a",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok-a"}}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 7}
+                        }))
+                    }
+                }),
+            );
+            axum::serve(listener_a, app).await.unwrap();
+        });
+
+        let hits_b_srv = hits_b.clone();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let app = AxumRouter::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let c = hits_b_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        axum::Json(serde_json::json!({
+                            "id": "gw-b",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok-b"}}]
+                        }))
+                    }
+                }),
+            );
+            axum::serve(listener_b, app).await.unwrap();
+        });
+
+        let embedded = router::Router::new();
+        embedded.set_shadow_workload_routing(true);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for (rid, addr, pending, queued_prefill) in [
+            (0u32, addr_a, 2u64, 240_000u64),
+            (1u32, addr_b, 8u64, 4_000u64),
+        ] {
+            embedded.upsert_endpoint(common::EndpointInfo {
+                model_uid: "qwen".into(),
+                replica_id: rid,
+                plan_version: 1,
+                node_id: "node-1".into(),
+                endpoint_kind: common::EndpointKind::NativeHttp,
+                api_flavor: "openai".into(),
+                status: common::EndpointStatus::Ready,
+                last_heartbeat_ms: now,
+                status_detail: None,
+                grpc_target: None,
+                base_url: Some(format!("http://{addr}")),
+                engine_type: Some("xengine".into()),
+                role: common::ReplicaRole::Mixed,
+                lifecycle_state: Some(common::EndpointLifecycleState::Ready),
+                render_fingerprint: None,
+            });
+            embedded.upsert_stats(common::EndpointStats {
+                model_uid: "qwen".into(),
+                replica_id: rid,
+                last_updated_ms: now,
+                pending_requests: Some(pending),
+                load_observation: common::LoadObservation::Fresh,
+                waiting_requests: Some(pending),
+                running_requests: Some(0),
+                kv_cache_usage: Some(0.25),
+                workload: Some(common::WorkloadSnapshot {
+                    queued_prefill_tokens: Some(queued_prefill),
+                    scheduled_decode_kv_tokens: Some(4_096),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+
+        let build_state = |slo: crate::metrics::GoodputSloConfig| -> AppState {
+            let store = Arc::new(meta::MetaStoreHandle::in_memory());
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            AppState {
+                _noop: Arc::new(()),
+                router_base_url: String::new(),
+                router: Some(embedded.clone()),
+                retry_max: 0,
+                retry_backoff_ms: 10,
+                stage_timing: false,
+                queues: None,
+                http: http.clone(),
+                upstream: Arc::new(common::ReqwestTransport::new(http)),
+                store: store.clone(),
+                auth: crate::platform_auth::build_gateway_auth(store),
+                metrics: Arc::new(crate::metrics::Metrics::with_goodput_slo(slo)),
+                max_request_body_bytes: 1024 * 1024,
+                log_path: String::new(),
+                audit: None,
+                bff_url: String::new(),
+                tenant_admission: common::TenantAdmission::new(),
+                meta_snapshot: crate::sync::GatewayMetaSnapshot::new(),
+                response_state: Arc::new(crate::responses::ResponseStateStore::default()),
+                member_registry: None,
+                session_extract: common::SessionExtractConfig::default(),
+            }
+        };
+
+        let body = br#"{"model":"qwen","messages":[{"role":"user","content":"hi"}]}"#;
+        let auth = AuthContext {
+            tenant_id: None,
+            role: common::auth::Role::Viewer,
+            principal: "test-user".into(),
+        };
+
+        // 1. Streaming-only SLOs: non-streaming request MUST report InsufficientEvidence (NOT Met)
+        //    and MUST NOT record TTFT, while shadow routing diverges and primary still hits Replica A.
+        let st_stream_only = build_state(crate::metrics::GoodputSloConfig {
+            ttft_slo_secs: Some(1.0),
+            tpot_slo_secs: Some(0.05),
+            e2el_slo_secs: None,
+            max_sse_gap_p99_secs: Some(0.25),
+        });
+        let prepared =
+            prepare_upstream(&st_stream_only, &auth, &HeaderMap::new(), body, None, None)
+                .await
+                .unwrap();
+        let req_start = std::time::Instant::now();
+        let (resp, prefetched) = forward_embedded(
+            &st_stream_only,
+            &prepared,
+            reqwest::Method::POST,
+            "/v1/chat/completions",
+            "",
+            body,
+        )
+        .await
+        .unwrap();
+        let routed = prepared.routed_endpoint.lock().unwrap().clone();
+        assert_eq!(routed, Some(("qwen".to_string(), 0)));
+        let out = forward_upstream_response(
+            &st_stream_only,
+            resp,
+            Some(&prepared.request_id),
+            Some(req_start),
+            None,
+            0,
+            0,
+            None,
+            None,
+            routed,
+            prefetched,
+            None,
+        )
+        .await;
+        assert_eq!(out.status(), StatusCode::OK);
+        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 0);
+        assert_eq!(embedded.local_inflight("qwen", 0), 0);
+        assert_eq!(embedded.workload_shadow_diverged_total(), 1);
+
+        let gw_metrics = crate::metrics::render_metrics(&st_stream_only.metrics);
+        let router_metrics = crate::metrics::render_router_metrics(&embedded);
+        assert!(router_metrics.contains("nebula_router_workload_shadow_diverged_total 1\n"));
+        assert!(gw_metrics.contains(
+            "nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"insufficient_evidence\"} 1"
+        ));
+        assert!(gw_metrics.contains(
+            "nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"met\"} 0"
+        ));
+        assert!(!gw_metrics.contains("nebula_route_ttft_seconds_count"));
+
+        // 2. With e2el_slo_secs configured: non-streaming request evaluates against e2el_slo_secs -> Met!
+        let st_e2el = build_state(crate::metrics::GoodputSloConfig {
+            ttft_slo_secs: Some(1.0),
+            tpot_slo_secs: Some(0.05),
+            e2el_slo_secs: Some(5.0),
+            max_sse_gap_p99_secs: Some(0.25),
+        });
+        let prepared2 = prepare_upstream(&st_e2el, &auth, &HeaderMap::new(), body, None, None)
+            .await
+            .unwrap();
+        let req_start2 = std::time::Instant::now();
+        let (resp2, prefetched2) = forward_embedded(
+            &st_e2el,
+            &prepared2,
+            reqwest::Method::POST,
+            "/v1/chat/completions",
+            "",
+            body,
+        )
+        .await
+        .unwrap();
+        let routed2 = prepared2.routed_endpoint.lock().unwrap().clone();
+        let out2 = forward_upstream_response(
+            &st_e2el,
+            resp2,
+            Some(&prepared2.request_id),
+            Some(req_start2),
+            None,
+            0,
+            0,
+            None,
+            None,
+            routed2,
+            prefetched2,
+            None,
+        )
+        .await;
+        assert_eq!(out2.status(), StatusCode::OK);
+        let gw_metrics2 = crate::metrics::render_metrics(&st_e2el.metrics);
+        assert!(gw_metrics2.contains(
+            "nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"met\"} 1"
+        ));
+        assert!(gw_metrics2
+            .contains("nebula_gateway_goodput_output_tokens_total{model_uid=\"qwen\"} 7"));
+
+        srv_a.abort();
+        srv_b.abort();
     }
 }

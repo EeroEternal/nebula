@@ -25,12 +25,43 @@ const TPOT_BOUNDS: &[f64] = &[0.005, 0.01, 0.02, 0.035, 0.05, 0.075, 0.1, 0.2, 0
 const SSE_GAP_BOUNDS: &[f64] = &[0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0];
 const SSE_GAP_WINDOW_CAP: usize = 1024;
 
+/// Timing semantics for a request when evaluating service-side goodput SLOs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestTimingMode {
+    /// Multi-token SSE stream (`output_tokens > 1`): TTFT, TPOT, E2EL, and per-request
+    /// P99 SSE inter-frame gap are all applicable.
+    Streaming,
+    /// Single-token SSE stream (`output_tokens == 1`): TTFT and E2EL are valid while
+    /// inter-token TPOT and inter-frame SSE gaps are inherently absent (`None`).
+    SingleToken,
+    /// Non-streaming HTTP response: only E2EL is measurable; TTFT/TPOT/SSE gaps are
+    /// never fabricated from total response latency.
+    NonStreaming,
+}
+
+/// Measured timing evidence for a single request evaluated against `GoodputSloConfig`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoodputObservation {
+    pub completed_ok: bool,
+    pub mode: RequestTimingMode,
+    pub ttft_secs: Option<f64>,
+    pub tpot_secs: Option<f64>,
+    pub e2el_secs: Option<f64>,
+    pub p99_sse_chunk_gap_secs: Option<f64>,
+    pub max_sse_chunk_gap_secs: Option<f64>,
+    pub output_tokens: u64,
+}
+
 /// Service-side goodput SLO thresholds (in seconds).
-#[derive(Debug, Clone, Copy)]
+///
+/// `None` disables an individual threshold; `Some(limit)` requires the corresponding
+/// metric to be measured (where applicable for `RequestTimingMode`) and `<= limit`.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GoodputSloConfig {
-    pub max_ttft_secs: f64,
-    pub max_tpot_secs: f64,
-    pub max_sse_gap_secs: f64,
+    pub ttft_slo_secs: Option<f64>,
+    pub tpot_slo_secs: Option<f64>,
+    pub e2el_slo_secs: Option<f64>,
+    pub max_sse_gap_p99_secs: Option<f64>,
 }
 
 impl Default for GoodputSloConfig {
@@ -41,41 +72,146 @@ impl Default for GoodputSloConfig {
 
 impl GoodputSloConfig {
     pub fn from_env() -> Self {
-        let env_ms = |k: &str, default_ms: u64| -> f64 {
-            std::env::var(k)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|&v| v > 0)
-                .unwrap_or(default_ms) as f64
-                / 1000.0
+        let env_opt_ms = |keys: &[&str], default_ms: Option<u64>| -> Option<f64> {
+            for key in keys {
+                if let Ok(raw) = std::env::var(key) {
+                    let trimmed = raw.trim();
+                    if trimmed.eq_ignore_ascii_case("none")
+                        || trimmed.eq_ignore_ascii_case("off")
+                        || trimmed == "0"
+                    {
+                        return None;
+                    }
+                    if let Ok(ms) = trimmed.parse::<u64>() {
+                        if ms > 0 {
+                            return Some(ms as f64 / 1000.0);
+                        }
+                    }
+                }
+            }
+            default_ms.map(|ms| ms as f64 / 1000.0)
         };
         Self {
-            max_ttft_secs: env_ms("NEBULA_GOODPUT_TTFT_SLO_MS", 2_000),
-            max_tpot_secs: env_ms("NEBULA_GOODPUT_TPOT_SLO_MS", 50),
-            max_sse_gap_secs: env_ms("NEBULA_GOODPUT_SSE_GAP_SLO_MS", 500),
+            ttft_slo_secs: env_opt_ms(&["NEBULA_GOODPUT_TTFT_SLO_MS"], Some(2_000)),
+            tpot_slo_secs: env_opt_ms(&["NEBULA_GOODPUT_TPOT_SLO_MS"], Some(50)),
+            e2el_slo_secs: env_opt_ms(&["NEBULA_GOODPUT_E2EL_SLO_MS"], None),
+            max_sse_gap_p99_secs: env_opt_ms(
+                &[
+                    "NEBULA_GOODPUT_SSE_GAP_P99_SLO_MS",
+                    "NEBULA_GOODPUT_SSE_GAP_SLO_MS",
+                ],
+                Some(500),
+            ),
         }
+    }
+
+    pub fn classify_observation(&self, obs: &GoodputObservation) -> GoodputOutcome {
+        self.classify(
+            obs.completed_ok,
+            obs.mode,
+            obs.ttft_secs,
+            obs.tpot_secs,
+            obs.e2el_secs,
+            obs.p99_sse_chunk_gap_secs,
+        )
     }
 
     pub fn classify(
         &self,
         completed_ok: bool,
+        mode: RequestTimingMode,
         ttft_secs: Option<f64>,
         tpot_secs: Option<f64>,
-        max_sse_gap_secs: Option<f64>,
+        e2el_secs: Option<f64>,
+        p99_sse_chunk_gap_secs: Option<f64>,
     ) -> GoodputOutcome {
         if !completed_ok {
             return GoodputOutcome::Failed;
         }
-        if ttft_secs.is_some_and(|t| t > self.max_ttft_secs) {
-            return GoodputOutcome::MissedTtft;
+        match mode {
+            RequestTimingMode::Streaming => {
+                let any_configured = self.ttft_slo_secs.is_some()
+                    || self.tpot_slo_secs.is_some()
+                    || self.e2el_slo_secs.is_some()
+                    || self.max_sse_gap_p99_secs.is_some();
+                if !any_configured {
+                    return GoodputOutcome::InsufficientEvidence;
+                }
+                // Check known violations first (fail-closed).
+                if let (Some(limit), Some(val)) = (self.ttft_slo_secs, ttft_secs) {
+                    if val > limit {
+                        return GoodputOutcome::MissedTtft;
+                    }
+                }
+                if let (Some(limit), Some(val)) = (self.tpot_slo_secs, tpot_secs) {
+                    if val > limit {
+                        return GoodputOutcome::MissedTpot;
+                    }
+                }
+                if let (Some(limit), Some(val)) = (self.e2el_slo_secs, e2el_secs) {
+                    if val > limit {
+                        return GoodputOutcome::MissedE2el;
+                    }
+                }
+                if let (Some(limit), Some(val)) =
+                    (self.max_sse_gap_p99_secs, p99_sse_chunk_gap_secs)
+                {
+                    if val > limit {
+                        return GoodputOutcome::MissedSseGap;
+                    }
+                }
+                // Never return Met if any configured SLO lacks its required measured metric.
+                if (self.ttft_slo_secs.is_some() && ttft_secs.is_none())
+                    || (self.tpot_slo_secs.is_some() && tpot_secs.is_none())
+                    || (self.e2el_slo_secs.is_some() && e2el_secs.is_none())
+                    || (self.max_sse_gap_p99_secs.is_some() && p99_sse_chunk_gap_secs.is_none())
+                {
+                    return GoodputOutcome::InsufficientEvidence;
+                }
+                GoodputOutcome::Met
+            }
+            RequestTimingMode::SingleToken => {
+                // Single-token streaming: TTFT and E2EL are valid; inter-token TPOT and
+                // inter-frame SSE gaps are inherently undefined (no false violation, and
+                // no false pass if only decode-phase SLOs are configured).
+                let applicable_configured =
+                    self.ttft_slo_secs.is_some() || self.e2el_slo_secs.is_some();
+                if !applicable_configured {
+                    return GoodputOutcome::InsufficientEvidence;
+                }
+                if let (Some(limit), Some(val)) = (self.ttft_slo_secs, ttft_secs) {
+                    if val > limit {
+                        return GoodputOutcome::MissedTtft;
+                    }
+                }
+                if let (Some(limit), Some(val)) = (self.e2el_slo_secs, e2el_secs) {
+                    if val > limit {
+                        return GoodputOutcome::MissedE2el;
+                    }
+                }
+                if (self.ttft_slo_secs.is_some() && ttft_secs.is_none())
+                    || (self.e2el_slo_secs.is_some() && e2el_secs.is_none())
+                {
+                    return GoodputOutcome::InsufficientEvidence;
+                }
+                GoodputOutcome::Met
+            }
+            RequestTimingMode::NonStreaming => {
+                // Non-streaming requests only measure E2EL; if only streaming SLOs are
+                // configured (e2el_slo_secs is None), report InsufficientEvidence.
+                let Some(limit) = self.e2el_slo_secs else {
+                    return GoodputOutcome::InsufficientEvidence;
+                };
+                let Some(e2el) = e2el_secs else {
+                    return GoodputOutcome::InsufficientEvidence;
+                };
+                if e2el > limit {
+                    GoodputOutcome::MissedE2el
+                } else {
+                    GoodputOutcome::Met
+                }
+            }
         }
-        if tpot_secs.is_some_and(|t| t > self.max_tpot_secs) {
-            return GoodputOutcome::MissedTpot;
-        }
-        if max_sse_gap_secs.is_some_and(|g| g > self.max_sse_gap_secs) {
-            return GoodputOutcome::MissedSseGap;
-        }
-        GoodputOutcome::Met
     }
 }
 
@@ -84,7 +220,9 @@ pub enum GoodputOutcome {
     Met,
     MissedTtft,
     MissedTpot,
+    MissedE2el,
     MissedSseGap,
+    InsufficientEvidence,
     Failed,
 }
 
@@ -93,7 +231,9 @@ pub struct ModelGoodputCounters {
     pub met: AtomicU64,
     pub missed_ttft: AtomicU64,
     pub missed_tpot: AtomicU64,
+    pub missed_e2el: AtomicU64,
     pub missed_sse_gap: AtomicU64,
+    pub insufficient_evidence: AtomicU64,
     pub failed: AtomicU64,
     pub goodput_output_tokens: AtomicU64,
 }
@@ -114,8 +254,14 @@ impl ModelGoodputCounters {
             GoodputOutcome::MissedTpot => {
                 self.missed_tpot.fetch_add(1, Ordering::Relaxed);
             }
+            GoodputOutcome::MissedE2el => {
+                self.missed_e2el.fetch_add(1, Ordering::Relaxed);
+            }
             GoodputOutcome::MissedSseGap => {
                 self.missed_sse_gap.fetch_add(1, Ordering::Relaxed);
+            }
+            GoodputOutcome::InsufficientEvidence => {
+                self.insufficient_evidence.fetch_add(1, Ordering::Relaxed);
             }
             GoodputOutcome::Failed => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
@@ -123,24 +269,30 @@ impl ModelGoodputCounters {
         }
     }
 
-    pub fn total(&self) -> u64 {
+    /// Requests with sufficient evidence to evaluate SLO compliance (plus failed requests).
+    pub fn evaluated_total(&self) -> u64 {
         self.met.load(Ordering::Relaxed)
             + self.missed_ttft.load(Ordering::Relaxed)
             + self.missed_tpot.load(Ordering::Relaxed)
+            + self.missed_e2el.load(Ordering::Relaxed)
             + self.missed_sse_gap.load(Ordering::Relaxed)
             + self.failed.load(Ordering::Relaxed)
     }
 
+    pub fn total(&self) -> u64 {
+        self.evaluated_total() + self.insufficient_evidence.load(Ordering::Relaxed)
+    }
+
     pub fn ratio(&self) -> Option<f64> {
-        let total = self.total();
-        if total == 0 {
+        let evaluated = self.evaluated_total();
+        if evaluated == 0 {
             return None;
         }
-        Some(self.met.load(Ordering::Relaxed) as f64 / total as f64)
+        Some(self.met.load(Ordering::Relaxed) as f64 / evaluated as f64)
     }
 }
 
-/// Bounded sliding window for computing exact rolling P99 SSE inter-chunk gap.
+/// Bounded sliding window for computing rolling P99 and max SSE inter-chunk gap.
 #[derive(Debug, Default)]
 pub struct SseGapWindow {
     samples_us: std::sync::Mutex<std::collections::VecDeque<u64>>,
@@ -162,25 +314,32 @@ impl SseGapWindow {
         if guard.is_empty() {
             return None;
         }
-        let mut sorted: Vec<u64> = guard.iter().copied().collect();
+        let samples_secs: Vec<f64> = guard.iter().map(|&us| us as f64 / 1_000_000.0).collect();
         drop(guard);
-        sorted.sort_unstable();
-        let idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
-            .saturating_sub(1)
-            .min(sorted.len() - 1);
-        Some(sorted[idx] as f64 / 1_000_000.0)
+        router::linear_percentile(&samples_secs, 99.0)
+    }
+
+    pub fn max_secs(&self) -> Option<f64> {
+        let guard = self.samples_us.lock().ok()?;
+        guard
+            .iter()
+            .copied()
+            .max()
+            .map(|us| us as f64 / 1_000_000.0)
     }
 }
 
-/// Structured gateway service-side Goodput & P99 SSE chunk gap summary per model.
+/// Structured gateway service-side Goodput & SSE chunk gap summary per model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelServiceTelemetry {
     pub model_uid: String,
     pub goodput_met: u64,
     pub goodput_total: u64,
+    pub goodput_insufficient_evidence: u64,
     pub goodput_ratio: Option<f64>,
     pub goodput_output_tokens: u64,
     pub sse_chunk_gap_p99_secs: Option<f64>,
+    pub sse_chunk_gap_max_secs: Option<f64>,
 }
 
 type ModelGoodputMap =
@@ -369,21 +528,15 @@ impl Metrics {
     }
 
     /// Classify and record a completed or failed request against service-side goodput SLOs.
-    pub fn record_goodput(
+    pub fn record_goodput_observation(
         &self,
         model_uid: &str,
-        completed_ok: bool,
-        ttft_secs: Option<f64>,
-        tpot_secs: Option<f64>,
-        max_sse_gap_secs: Option<f64>,
-        output_tokens: u64,
+        obs: GoodputObservation,
     ) -> GoodputOutcome {
-        let outcome =
-            self.goodput_slo
-                .classify(completed_ok, ttft_secs, tpot_secs, max_sse_gap_secs);
+        let outcome = self.goodput_slo.classify_observation(&obs);
         if let Ok(guard) = self.goodput_by_model.read() {
             if let Some(c) = guard.get(model_uid) {
-                c.record(outcome, output_tokens);
+                c.record(outcome, obs.output_tokens);
                 return outcome;
             }
         }
@@ -393,12 +546,40 @@ impl Metrics {
                 .or_insert_with(|| std::sync::Arc::new(ModelGoodputCounters::default()))
                 .clone();
             drop(guard);
-            c.record(outcome, output_tokens);
+            c.record(outcome, obs.output_tokens);
         }
         outcome
     }
 
-    /// Snapshot per-model service-side Goodput and rolling P99 SSE chunk gap metrics.
+    /// Convenience wrapper around `record_goodput_observation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_goodput(
+        &self,
+        model_uid: &str,
+        completed_ok: bool,
+        mode: RequestTimingMode,
+        ttft_secs: Option<f64>,
+        tpot_secs: Option<f64>,
+        e2el_secs: Option<f64>,
+        p99_sse_chunk_gap_secs: Option<f64>,
+        output_tokens: u64,
+    ) -> GoodputOutcome {
+        self.record_goodput_observation(
+            model_uid,
+            GoodputObservation {
+                completed_ok,
+                mode,
+                ttft_secs,
+                tpot_secs,
+                e2el_secs,
+                p99_sse_chunk_gap_secs,
+                max_sse_chunk_gap_secs: None,
+                output_tokens,
+            },
+        )
+    }
+
+    /// Snapshot per-model service-side Goodput and rolling P99/max SSE chunk gap metrics.
     pub fn service_telemetry_snapshot(&self) -> Vec<ModelServiceTelemetry> {
         let mut models = std::collections::BTreeSet::new();
         if let Ok(g) = self.goodput_by_model.read() {
@@ -412,29 +593,36 @@ impl Metrics {
         models
             .into_iter()
             .map(|model_uid| {
-                let (met, total, ratio, tokens) = goodput_guard
+                let (met, total, insufficient, ratio, tokens) = goodput_guard
                     .as_ref()
                     .and_then(|g| g.get(&model_uid))
                     .map(|c| {
                         (
                             c.met.load(Ordering::Relaxed),
                             c.total(),
+                            c.insufficient_evidence.load(Ordering::Relaxed),
                             c.ratio(),
                             c.goodput_output_tokens.load(Ordering::Relaxed),
                         )
                     })
-                    .unwrap_or((0, 0, None, 0));
+                    .unwrap_or((0, 0, 0, None, 0));
                 let p99 = gap_guard
                     .as_ref()
                     .and_then(|g| g.get(&model_uid))
                     .and_then(|w| w.p99_secs());
+                let max_gap = gap_guard
+                    .as_ref()
+                    .and_then(|g| g.get(&model_uid))
+                    .and_then(|w| w.max_secs());
                 ModelServiceTelemetry {
                     model_uid,
                     goodput_met: met,
                     goodput_total: total,
+                    goodput_insufficient_evidence: insufficient,
                     goodput_ratio: ratio,
                     goodput_output_tokens: tokens,
                     sse_chunk_gap_p99_secs: p99,
+                    sse_chunk_gap_max_secs: max_gap,
                 }
             })
             .collect()
@@ -765,6 +953,23 @@ pub fn render_metrics(metrics: &Metrics) -> String {
             }
         }
     }
+    if service_snapshot
+        .iter()
+        .any(|s| s.sse_chunk_gap_max_secs.is_some())
+    {
+        body.push_str(
+            "# HELP nebula_gateway_sse_chunk_gap_max_seconds Rolling maximum inter-token SSE chunk gap in seconds.\n\
+             # TYPE nebula_gateway_sse_chunk_gap_max_seconds gauge\n",
+        );
+        for snap in &service_snapshot {
+            if let Some(max_gap) = snap.sse_chunk_gap_max_secs {
+                body.push_str(&format!(
+                    "nebula_gateway_sse_chunk_gap_max_seconds{{model_uid=\"{}\"}} {max_gap:.6}\n",
+                    snap.model_uid
+                ));
+            }
+        }
+    }
 
     if let Ok(guard) = metrics.goodput_by_model.read() {
         if !guard.is_empty() {
@@ -777,12 +982,16 @@ pub fn render_metrics(metrics: &Metrics) -> String {
                     "nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"met\"}} {}\n\
                      nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"missed_ttft\"}} {}\n\
                      nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"missed_tpot\"}} {}\n\
+                     nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"missed_e2el\"}} {}\n\
                      nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"missed_sse_gap\"}} {}\n\
+                     nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"insufficient_evidence\"}} {}\n\
                      nebula_gateway_goodput_requests_total{{model_uid=\"{model_uid}\",outcome=\"failed\"}} {}\n",
                     c.met.load(Ordering::Relaxed),
                     c.missed_ttft.load(Ordering::Relaxed),
                     c.missed_tpot.load(Ordering::Relaxed),
+                    c.missed_e2el.load(Ordering::Relaxed),
                     c.missed_sse_gap.load(Ordering::Relaxed),
+                    c.insufficient_evidence.load(Ordering::Relaxed),
                     c.failed.load(Ordering::Relaxed),
                 ));
             }
@@ -1003,13 +1212,14 @@ mod tests {
     #[test]
     fn goodput_and_p99_sse_chunk_gap_metrics_render_cleanly() {
         let slo = GoodputSloConfig {
-            max_ttft_secs: 1.0,
-            max_tpot_secs: 0.05,
-            max_sse_gap_secs: 0.25,
+            ttft_slo_secs: Some(1.0),
+            tpot_slo_secs: Some(0.05),
+            e2el_slo_secs: None,
+            max_sse_gap_p99_secs: Some(0.25),
         };
         let m = Metrics::with_goodput_slo(slo);
 
-        // Observe 100 gaps: 98 fast (0.02s) and 2 stalls (0.80s) => nearest-rank P99 (rank 99) = 0.80s.
+        // Observe 100 gaps: 98 fast (0.02s) and 2 stalls (0.80s) => P99 = 0.80s, max = 0.80s.
         for _ in 0..98 {
             m.observe_sse_chunk_gap("qwen", 0.02);
         }
@@ -1017,34 +1227,96 @@ mod tests {
         m.observe_sse_chunk_gap("qwen", 0.80);
 
         assert_eq!(
-            m.record_goodput("qwen", true, Some(0.2), Some(0.02), Some(0.05), 120),
+            m.record_goodput(
+                "qwen",
+                true,
+                RequestTimingMode::Streaming,
+                Some(0.2),
+                Some(0.02),
+                Some(2.6),
+                Some(0.05),
+                120
+            ),
             GoodputOutcome::Met
         );
         assert_eq!(
-            m.record_goodput("qwen", true, Some(1.5), Some(0.02), Some(0.05), 80),
+            m.record_goodput(
+                "qwen",
+                true,
+                RequestTimingMode::Streaming,
+                Some(1.5),
+                Some(0.02),
+                Some(3.1),
+                Some(0.05),
+                80
+            ),
             GoodputOutcome::MissedTtft
         );
         assert_eq!(
-            m.record_goodput("qwen", true, Some(0.2), Some(0.08), Some(0.05), 80),
+            m.record_goodput(
+                "qwen",
+                true,
+                RequestTimingMode::Streaming,
+                Some(0.2),
+                Some(0.08),
+                Some(6.6),
+                Some(0.05),
+                80
+            ),
             GoodputOutcome::MissedTpot
         );
         assert_eq!(
-            m.record_goodput("qwen", true, Some(0.2), Some(0.02), Some(0.80), 80),
+            m.record_goodput(
+                "qwen",
+                true,
+                RequestTimingMode::Streaming,
+                Some(0.2),
+                Some(0.02),
+                Some(1.8),
+                Some(0.80),
+                80
+            ),
             GoodputOutcome::MissedSseGap
         );
         assert_eq!(
-            m.record_goodput("qwen", false, None, None, None, 0),
+            m.record_goodput(
+                "qwen",
+                false,
+                RequestTimingMode::Streaming,
+                None,
+                None,
+                None,
+                None,
+                0
+            ),
             GoodputOutcome::Failed
+        );
+        // Missing evidence MUST return InsufficientEvidence and increment its own counter (NOT met).
+        assert_eq!(
+            m.record_goodput(
+                "qwen",
+                true,
+                RequestTimingMode::Streaming,
+                None,
+                None,
+                None,
+                None,
+                0
+            ),
+            GoodputOutcome::InsufficientEvidence
         );
 
         let snap = m.service_telemetry_snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].model_uid, "qwen");
         assert_eq!(snap[0].goodput_met, 1);
-        assert_eq!(snap[0].goodput_total, 5);
+        assert_eq!(snap[0].goodput_insufficient_evidence, 1);
+        assert_eq!(snap[0].goodput_total, 6);
+        // Ratio excludes InsufficientEvidence from denominator: 1 / 5 = 0.2.
         assert!((snap[0].goodput_ratio.unwrap() - 0.2).abs() < 1e-6);
         assert_eq!(snap[0].goodput_output_tokens, 120);
         assert!((snap[0].sse_chunk_gap_p99_secs.unwrap() - 0.80).abs() < 1e-5);
+        assert!((snap[0].sse_chunk_gap_max_secs.unwrap() - 0.80).abs() < 1e-5);
 
         let rendered = render_metrics(&m);
         assert!(
@@ -1052,13 +1324,227 @@ mod tests {
         );
         assert!(rendered
             .contains("nebula_gateway_sse_chunk_gap_p99_seconds{model_uid=\"qwen\"} 0.800000"));
+        assert!(rendered
+            .contains("nebula_gateway_sse_chunk_gap_max_seconds{model_uid=\"qwen\"} 0.800000"));
         assert!(rendered.contains(
             "nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"met\"} 1"
         ));
-        assert!(rendered.contains("nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"missed_sse_gap\"} 1"));
+        assert!(rendered.contains(
+            "nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"missed_sse_gap\"} 1"
+        ));
+        assert!(rendered.contains(
+            "nebula_gateway_goodput_requests_total{model_uid=\"qwen\",outcome=\"insufficient_evidence\"} 1"
+        ));
         assert!(rendered.contains("nebula_gateway_goodput_ratio{model_uid=\"qwen\"} 0.200000"));
         assert!(
             rendered.contains("nebula_gateway_goodput_output_tokens_total{model_uid=\"qwen\"} 120")
+        );
+    }
+
+    #[test]
+    fn goodput_semantics_streaming_single_token_non_streaming_and_insufficient_evidence() {
+        let streaming_only_slo = GoodputSloConfig {
+            ttft_slo_secs: Some(0.5),
+            tpot_slo_secs: Some(0.05),
+            e2el_slo_secs: None,
+            max_sse_gap_p99_secs: Some(0.1),
+        };
+
+        // Never return Met when configured SLOs lack measured metrics!
+        assert_eq!(
+            streaming_only_slo
+                .classify(true, RequestTimingMode::Streaming, None, None, None, None,),
+            GoodputOutcome::InsufficientEvidence
+        );
+        // Missing even one configured metric in Streaming mode => InsufficientEvidence.
+        assert_eq!(
+            streaming_only_slo.classify(
+                true,
+                RequestTimingMode::Streaming,
+                Some(0.2),
+                Some(0.02),
+                Some(1.0),
+                None,
+            ),
+            GoodputOutcome::InsufficientEvidence
+        );
+        // Non-streaming when only streaming SLOs are configured => InsufficientEvidence (NOT Met!).
+        assert_eq!(
+            streaming_only_slo.classify(
+                true,
+                RequestTimingMode::NonStreaming,
+                None,
+                None,
+                Some(0.2),
+                None,
+            ),
+            GoodputOutcome::InsufficientEvidence
+        );
+        // Single-token streaming: TTFT is valid & within SLO while TPOT/SSE gap are None => Met (no false violation).
+        assert_eq!(
+            streaming_only_slo.classify(
+                true,
+                RequestTimingMode::SingleToken,
+                Some(0.2),
+                None,
+                Some(0.2),
+                None,
+            ),
+            GoodputOutcome::Met
+        );
+        // Single-token streaming: TTFT violates SLO => MissedTtft.
+        assert_eq!(
+            streaming_only_slo.classify(
+                true,
+                RequestTimingMode::SingleToken,
+                Some(0.8),
+                None,
+                Some(0.8),
+                None,
+            ),
+            GoodputOutcome::MissedTtft
+        );
+        // Single-token streaming when ONLY decode-phase SLOs are configured => InsufficientEvidence (no false pass).
+        let decode_only_slo = GoodputSloConfig {
+            ttft_slo_secs: None,
+            tpot_slo_secs: Some(0.05),
+            e2el_slo_secs: None,
+            max_sse_gap_p99_secs: Some(0.1),
+        };
+        assert_eq!(
+            decode_only_slo.classify(
+                true,
+                RequestTimingMode::SingleToken,
+                Some(0.2),
+                None,
+                Some(0.2),
+                None,
+            ),
+            GoodputOutcome::InsufficientEvidence
+        );
+
+        // Non-streaming with e2el_slo_secs configured evaluates strictly against e2el_slo_secs.
+        let with_e2el_slo = GoodputSloConfig {
+            ttft_slo_secs: Some(0.5),
+            tpot_slo_secs: Some(0.05),
+            e2el_slo_secs: Some(2.0),
+            max_sse_gap_p99_secs: Some(0.1),
+        };
+        assert_eq!(
+            with_e2el_slo.classify(
+                true,
+                RequestTimingMode::NonStreaming,
+                None,
+                None,
+                Some(1.5),
+                None,
+            ),
+            GoodputOutcome::Met
+        );
+        assert_eq!(
+            with_e2el_slo.classify(
+                true,
+                RequestTimingMode::NonStreaming,
+                None,
+                None,
+                Some(2.5),
+                None,
+            ),
+            GoodputOutcome::MissedE2el
+        );
+        assert_eq!(
+            with_e2el_slo.classify(
+                false,
+                RequestTimingMode::NonStreaming,
+                None,
+                None,
+                Some(0.1),
+                None,
+            ),
+            GoodputOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn golden_timestamped_sse_stream_fixture_matches_evalith_p99_and_goodput() {
+        // Golden fixture: 101 token frames (1 first token + 100 inter-frame gaps).
+        // Arrival gaps: 98 gaps of 20ms, 1 gap of 50ms, 1 single tail spike of 200ms.
+        // Evalith linear-interpolated P99 on 100 sorted gaps [20*98, 50, 200]:
+        //   rank = 0.99 * (100 - 1) = 98.01 -> lo=98 (50ms), hi=99 (200ms)
+        //   sse_gap_p99_ms = 50 + (200 - 50) * 0.01 = 51.5 ms (0.0515 s)
+        //   max_sse_chunk_gap_ms = 200.0 ms (0.200 s)
+        let mut tracker = router::SseDecodeTracker::default();
+        let t0 = std::time::Instant::now();
+        let mut ts = t0 + std::time::Duration::from_millis(120); // TTFT = 120ms
+
+        // First token
+        assert!(tracker
+            .feed_at(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"tok0\"}}]}\n\n",
+                ts
+            )
+            .is_none());
+
+        // 98 gaps of 20ms, 1 gap of 50ms, 1 tail spike of 200ms (total 100 gaps)
+        let mut gaps_ms = vec![20u64; 98];
+        gaps_ms.push(50);
+        gaps_ms.push(200);
+        for (idx, gap_ms) in gaps_ms.iter().enumerate() {
+            ts += std::time::Duration::from_millis(*gap_ms);
+            let frame =
+                format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{idx}\"}}}}]}}\n\n");
+            let observed = tracker.feed_at(frame.as_bytes(), ts).unwrap();
+            assert!((observed * 1000.0 - *gap_ms as f64).abs() < 1e-6);
+        }
+
+        let p99_ms = tracker.p99_sse_chunk_gap_secs().unwrap() * 1000.0;
+        let max_ms = tracker.max_sse_chunk_gap_secs().unwrap() * 1000.0;
+        let tpot_ms = tracker.finish_tpot_at(ts).unwrap() * 1000.0;
+        let ttft_ms = 120.0;
+        let e2el_ms = ts.saturating_duration_since(t0).as_secs_f64() * 1000.0;
+
+        // Exact Evalith formula check:
+        assert!((p99_ms - 51.5).abs() < 1e-6, "p99_ms={p99_ms}");
+        assert!((max_ms - 200.0).abs() < 1e-6, "max_ms={max_ms}");
+        // Total decode time = 98*20 + 50 + 200 = 2210ms over 100 decode tokens => TPOT = 22.1ms.
+        assert!((tpot_ms - 22.1).abs() < 1e-6, "tpot_ms={tpot_ms}");
+
+        // With Evalith-aligned SLO sse_gap_p99_ms = 80ms:
+        // - Old buggy code used max_chunk_gap (200ms > 80ms) and falsely classified MissedSseGap!
+        // - Fixed code uses p99_sse_chunk_gap (51.5ms <= 80ms) and classifies Met (matching Evalith)!
+        let slo_pass = GoodputSloConfig {
+            ttft_slo_secs: Some(0.500),
+            tpot_slo_secs: Some(0.025),
+            e2el_slo_secs: Some(3.000),
+            max_sse_gap_p99_secs: Some(0.080),
+        };
+        assert_eq!(
+            slo_pass.classify(
+                true,
+                RequestTimingMode::Streaming,
+                Some(ttft_ms / 1000.0),
+                Some(tpot_ms / 1000.0),
+                Some(e2el_ms / 1000.0),
+                tracker.p99_sse_chunk_gap_secs(),
+            ),
+            GoodputOutcome::Met
+        );
+
+        // Tightening sse_gap_p99_ms to 50ms => 51.5ms > 50ms => MissedSseGap (matching Evalith)!
+        let slo_fail = GoodputSloConfig {
+            max_sse_gap_p99_secs: Some(0.050),
+            ..slo_pass
+        };
+        assert_eq!(
+            slo_fail.classify(
+                true,
+                RequestTimingMode::Streaming,
+                Some(ttft_ms / 1000.0),
+                Some(tpot_ms / 1000.0),
+                Some(e2el_ms / 1000.0),
+                tracker.p99_sse_chunk_gap_secs(),
+            ),
+            GoodputOutcome::MissedSseGap
         );
     }
 }

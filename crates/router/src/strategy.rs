@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
-use common::{EndpointInfo, EndpointStats, LoadObservation};
+use common::{is_valid_render_fingerprint, EndpointInfo, EndpointStats, LoadObservation};
 
 static P2C_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -62,14 +63,19 @@ impl<'a> Candidate<'a> {
         self.stats.and_then(|s| s.observed_pending())
     }
 
-    /// Canonical render fingerprint (`rf1:...`) advertised by this replica, if any.
+    /// Canonical render fingerprint (`rf1:...`) advertised by this replica, if valid.
     #[inline]
     pub fn render_fingerprint(&self) -> Option<&str> {
-        self.endpoint.render_fingerprint.as_deref().or_else(|| {
-            self.stats
-                .and_then(|s| s.workload.as_ref())
-                .and_then(|w| w.render_fingerprint.as_deref())
-        })
+        self.endpoint
+            .render_fingerprint
+            .as_deref()
+            .filter(|fp| is_valid_render_fingerprint(fp))
+            .or_else(|| {
+                self.stats
+                    .and_then(|s| s.workload.as_ref())
+                    .and_then(|w| w.render_fingerprint.as_deref())
+                    .filter(|fp| is_valid_render_fingerprint(fp))
+            })
     }
 }
 
@@ -316,8 +322,34 @@ impl RoutingStrategy for PrefixAffinity {
     }
 }
 
+/// Policy governing `render_fingerprint (rf1)` enforcement during routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderFingerprintPolicy {
+    /// Require an exact `render_fingerprint` match when an expected `rf1` is configured.
+    /// If zero candidates match (all carry a different `rf1` or lack `rf1`), `select()`
+    /// returns `None` rather than silently routing to an incompatible replica.
+    #[default]
+    Strict,
+    /// Prefer matching replicas and fall back to non-matching replicas only when zero
+    /// matching replicas exist (with explicit metric and warning log).
+    Prefer,
+}
+
+impl RenderFingerprintPolicy {
+    pub fn from_env() -> Self {
+        match std::env::var("NEBULA_RENDER_FINGERPRINT_POLICY")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("prefer") => Self::Prefer,
+            _ => Self::Strict,
+        }
+    }
+}
+
 /// Tuning weights for `WorkloadAware` relative predicted TTFT cost routing.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WorkloadCostConfig {
     /// Relative cost per queued prefill token.
     pub prefill_token_weight: f64,
@@ -331,6 +363,10 @@ pub struct WorkloadCostConfig {
     pub kv_usage_weight: f64,
     /// Rendezvous prefix owner slack (in units of `pending_request_weight`).
     pub owner_load_slack: u64,
+    /// Optional expected `render_fingerprint (rf1)` enforced on candidate replicas.
+    pub expected_render_fingerprint: Option<String>,
+    /// Enforcement mode when an expected `render_fingerprint` is active (default: `Strict`).
+    pub render_fingerprint_policy: RenderFingerprintPolicy,
 }
 
 impl Default for WorkloadCostConfig {
@@ -339,6 +375,10 @@ impl Default for WorkloadCostConfig {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(4);
+        let expected_render_fingerprint = std::env::var("NEBULA_EXPECTED_RENDER_FINGERPRINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         Self {
             prefill_token_weight: 1.0,
             decode_kv_token_weight: 0.05,
@@ -346,6 +386,8 @@ impl Default for WorkloadCostConfig {
             local_inflight_weight: 384.0,
             kv_usage_weight: 2048.0,
             owner_load_slack: slack,
+            expected_render_fingerprint,
+            render_fingerprint_policy: RenderFingerprintPolicy::from_env(),
         }
     }
 }
@@ -383,11 +425,20 @@ pub struct WorkloadShadowDecision {
 #[derive(Debug, Clone, Default)]
 pub struct WorkloadAware {
     pub config: WorkloadCostConfig,
+    render_fingerprint_mismatch_total: Arc<AtomicU64>,
 }
 
 impl WorkloadAware {
     pub fn with_config(config: WorkloadCostConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            render_fingerprint_mismatch_total: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn render_fingerprint_mismatch_total(&self) -> u64 {
+        self.render_fingerprint_mismatch_total
+            .load(Ordering::Relaxed)
     }
 
     /// Estimate relative predicted TTFT cost for a single candidate (lower is faster).
@@ -439,15 +490,28 @@ impl WorkloadAware {
     }
 
     /// Resolve canonical `render_fingerprint` and whether a mismatch exists across candidates.
+    ///
+    /// Returns `(expected_fp, explicit_requirement, mismatch_detected)`.
     fn resolve_fingerprint<'a>(
+        &self,
         candidates: &[Candidate<'a>],
         expected_fingerprint: Option<&str>,
-    ) -> (Option<String>, bool) {
-        if let Some(expected) = expected_fingerprint.filter(|s| !s.is_empty()) {
-            let mismatch = candidates
+    ) -> (Option<String>, bool, bool) {
+        let explicit = expected_fingerprint.filter(|s| !s.is_empty()).or_else(|| {
+            self.config
+                .expected_render_fingerprint
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(expected) = explicit {
+            let has_exact_match = candidates
+                .iter()
+                .any(|c| c.render_fingerprint() == Some(expected));
+            let any_different = candidates
                 .iter()
                 .any(|c| c.render_fingerprint().is_some_and(|fp| fp != expected));
-            return (Some(expected.to_string()), mismatch);
+            let mismatch = any_different || !has_exact_match;
+            return (Some(expected.to_string()), true, mismatch);
         }
 
         // No explicit request fingerprint: inspect fingerprints advertised by candidates.
@@ -468,7 +532,7 @@ impl WorkloadAware {
             }
         }
         if counts.is_empty() {
-            return (None, false);
+            return (None, false, false);
         }
         let mismatch = counts.len() > 1
             || candidates
@@ -485,7 +549,61 @@ impl WorkloadAware {
                     .then_with(|| rid_b.cmp(rid_a))
             })
             .map(|(fp, _)| fp.to_string());
-        (canonical, mismatch)
+        (canonical, false, mismatch)
+    }
+
+    /// Filter eligible candidate indices according to `RenderFingerprintPolicy`.
+    ///
+    /// - In `Strict` mode with an explicit expected `rf1`: ONLY exact matches are eligible;
+    ///   returns an empty `Vec` if zero candidates match so `select()` returns `None`.
+    /// - In `Strict` mode with an inferred cohort `rf1`: excludes explicit mismatches (tier 2).
+    /// - In `Prefer` mode: keeps all candidates ranked by fingerprint compatibility tier,
+    ///   logging an explicit warning if falling back when zero exact matches exist.
+    fn filter_by_render_fingerprint(
+        &self,
+        estimates: &[CandidateCostEstimate],
+        expected_fp: Option<&str>,
+        explicit_requirement: bool,
+    ) -> Vec<usize> {
+        let Some(exp) = expected_fp else {
+            return (0..estimates.len()).collect();
+        };
+
+        let exact_matches: Vec<usize> = estimates
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.render_fingerprint.as_deref() == Some(exp))
+            .map(|(i, _)| i)
+            .collect();
+
+        match self.config.render_fingerprint_policy {
+            RenderFingerprintPolicy::Strict => {
+                if explicit_requirement {
+                    exact_matches
+                } else {
+                    estimates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| {
+                            e.render_fingerprint
+                                .as_deref()
+                                .is_none_or(|actual| actual == exp)
+                        })
+                        .map(|(i, _)| i)
+                        .collect()
+                }
+            }
+            RenderFingerprintPolicy::Prefer => {
+                if exact_matches.is_empty() {
+                    tracing::warn!(
+                        expected_fingerprint = %exp,
+                        candidate_count = estimates.len(),
+                        "render_fingerprint_policy=prefer falling back to non-matching replicas"
+                    );
+                }
+                (0..estimates.len()).collect()
+            }
+        }
     }
 
     /// Evaluate all candidates and return `(selected_idx, estimates, expected_fp, mismatch_detected)`.
@@ -498,7 +616,13 @@ impl WorkloadAware {
         if candidates.is_empty() {
             return None;
         }
-        let (expected_fp, mismatch) = Self::resolve_fingerprint(candidates, expected_fingerprint);
+        let (expected_fp, explicit_requirement, mismatch) =
+            self.resolve_fingerprint(candidates, expected_fingerprint);
+
+        if mismatch {
+            self.render_fingerprint_mismatch_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
 
         let estimates: Vec<CandidateCostEstimate> = candidates
             .iter()
@@ -506,7 +630,8 @@ impl WorkloadAware {
                 let fp = c.render_fingerprint().map(str::to_string);
                 let compatible = match (&expected_fp, fp.as_deref()) {
                     (Some(exp), Some(actual)) => actual == exp,
-                    _ => true,
+                    (Some(_), None) => !explicit_requirement,
+                    (None, _) => true,
                 };
                 CandidateCostEstimate {
                     replica_id: c.endpoint.replica_id,
@@ -519,10 +644,19 @@ impl WorkloadAware {
             })
             .collect();
 
+        let eligible_indices = self.filter_by_render_fingerprint(
+            &estimates,
+            expected_fp.as_deref(),
+            explicit_requirement,
+        );
+        if eligible_indices.is_empty() {
+            return None;
+        }
+
         // Fingerprint compatibility tier:
-        // 0 = exact match with expected_fp (when expected_fp is Some)
-        // 1 = unadvertised (None) or no expected_fp
-        // 2 = explicit mismatch (excluded whenever any tier 0 or 1 exists)
+        // 0 = exact match with expected_fp (or no expected_fp)
+        // 1 = unadvertised (None)
+        // 2 = explicit mismatch (only reachable in Prefer fallback mode)
         let fp_tier = |idx: usize| -> u8 {
             match (&expected_fp, estimates[idx].render_fingerprint.as_deref()) {
                 (Some(exp), Some(actual)) if actual == exp => 0,
@@ -545,10 +679,15 @@ impl WorkloadAware {
             )
         };
 
-        let best_idx = (0..candidates.len()).min_by_key(|&i| rank_key(i))?;
+        let best_idx = eligible_indices
+            .iter()
+            .copied()
+            .min_by_key(|&i| rank_key(i))?;
 
         let selected_idx = if let Some(seed) = prefix_seed {
-            let owner_idx = (0..candidates.len())
+            let owner_idx = eligible_indices
+                .iter()
+                .copied()
                 .max_by_key(|&i| rendezvous_score(seed, candidates[i].endpoint.replica_id))?;
             let best_key = rank_key(best_idx);
             let owner_key = rank_key(owner_idx);
@@ -895,5 +1034,75 @@ mod tests {
                 .replica_id,
             1
         );
+    }
+
+    #[test]
+    fn render_fingerprint_strict_and_prefer_policies_with_real_xengine_rf1() {
+        let rf_a = "rf1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21";
+        let rf_b = "rf1:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:xengine-rs/1.7.7;renderer=qwen3;tokenizer=tokenizers/0.20";
+
+        let mut ep0 = make_ep(0);
+        ep0.render_fingerprint = Some(rf_b.into());
+        let mut ep1 = make_ep(1);
+        ep1.render_fingerprint = Some(rf_b.into());
+        let st0 = fresh_stats(0, 0, 0, 0.1);
+        let st1 = fresh_stats(1, 0, 0, 0.1);
+        let all_mismatched = vec![
+            Candidate::with_observation(&ep0, Some(&st0), LoadObservation::Fresh, 0),
+            Candidate::with_observation(&ep1, Some(&st1), LoadObservation::Fresh, 0),
+        ];
+
+        // Strict mode (default) when ALL candidates carry a different rf1 => MUST return None
+        // AND increment render_fingerprint_mismatch_total.
+        let strict = WorkloadAware::with_config(WorkloadCostConfig {
+            expected_render_fingerprint: Some(rf_a.into()),
+            render_fingerprint_policy: RenderFingerprintPolicy::Strict,
+            ..Default::default()
+        });
+        assert!(strict.select(&all_mismatched, None).is_none());
+        assert_eq!(strict.render_fingerprint_mismatch_total(), 1);
+
+        // Missing rf1 under Strict mode => MUST return None and increment mismatch counter.
+        let ep_missing = make_ep(2);
+        let st_missing = fresh_stats(2, 0, 0, 0.1);
+        let missing_cands = vec![Candidate::with_observation(
+            &ep_missing,
+            Some(&st_missing),
+            LoadObservation::Fresh,
+            0,
+        )];
+        assert!(strict.select(&missing_cands, None).is_none());
+        assert_eq!(strict.render_fingerprint_mismatch_total(), 2);
+
+        // Malformed / control-char rf1 on candidate is rejected by Candidate::render_fingerprint()
+        // and cannot match under Strict mode.
+        let mut ep_bad = make_ep(3);
+        ep_bad.render_fingerprint = Some("rf1:bad\ncontrol".into());
+        let bad_cand = Candidate::with_observation(&ep_bad, Some(&st0), LoadObservation::Fresh, 0);
+        assert!(bad_cand.render_fingerprint().is_none());
+        assert!(strict.select(&[bad_cand], None).is_none());
+        assert_eq!(strict.render_fingerprint_mismatch_total(), 3);
+
+        // Exact XEngine rf1 with '/', ';', '=' matches cleanly under Strict mode.
+        let mut ep_match = make_ep(4);
+        ep_match.render_fingerprint = Some(rf_a.into());
+        let st_match = fresh_stats(4, 2, 2, 0.3);
+        let mixed = vec![
+            Candidate::with_observation(&ep0, Some(&st0), LoadObservation::Fresh, 0),
+            Candidate::with_observation(&ep_match, Some(&st_match), LoadObservation::Fresh, 0),
+        ];
+        assert_eq!(strict.select(&mixed, None).unwrap().replica_id, 4);
+
+        // Prefer mode falls back to non-matching replica when zero match (with mismatch counted).
+        let prefer = WorkloadAware::with_config(WorkloadCostConfig {
+            expected_render_fingerprint: Some(rf_a.into()),
+            render_fingerprint_policy: RenderFingerprintPolicy::Prefer,
+            ..Default::default()
+        });
+        assert_eq!(prefer.select(&all_mismatched, None).unwrap().replica_id, 0);
+        assert_eq!(prefer.render_fingerprint_mismatch_total(), 1);
+
+        // Prefer mode still prefers exact match over idle non-matching replica.
+        assert_eq!(prefer.select(&mixed, None).unwrap().replica_id, 4);
     }
 }

@@ -8,14 +8,15 @@ pub mod state;
 pub mod strategy;
 pub mod sync;
 
-pub use sse::{sse_error_frame, SseDecodeTracker};
+pub use sse::{linear_percentile, sse_error_frame, SseDecodeTracker};
 pub use strategy::{
-    Candidate, CandidateCostEstimate, WorkloadAware, WorkloadCostConfig, WorkloadShadowDecision,
+    Candidate, CandidateCostEstimate, RenderFingerprintPolicy, WorkloadAware, WorkloadCostConfig,
+    WorkloadShadowDecision,
 };
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::{EndpointInfo, EndpointStats, ExecutionContext, LoadObservation};
@@ -79,6 +80,8 @@ pub struct Router {
     circuit_open_ms: u64,
     session_ttl_ms: u64,
     session_spillover_slack: u64,
+    shadow_workload_routing: AtomicBool,
+    expected_render_fingerprint: RwLock<Option<(String, RenderFingerprintPolicy)>>,
 
     stale_stats_dropped_total: AtomicU64,
     circuit_skipped_total: AtomicU64,
@@ -105,6 +108,18 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+fn env_bool(key: &str, default: bool) -> bool {
+    match std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("1" | "true" | "yes" | "on") => true,
+        Some("0" | "false" | "no" | "off") => false,
+        _ => default,
+    }
+}
+
 impl Default for Router {
     fn default() -> Self {
         Self::new_inner(Box::new(LeastPending))
@@ -121,6 +136,13 @@ impl Router {
     }
 
     fn new_inner(strategy: Box<dyn RoutingStrategy>) -> Self {
+        let shadow_default = strategy.name() != "workload_aware";
+        let shadow_workload_routing = env_bool("NEBULA_SHADOW_WORKLOAD_ROUTING", shadow_default);
+        let expected_render_fingerprint = std::env::var("NEBULA_EXPECTED_RENDER_FINGERPRINT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|fp| (fp, RenderFingerprintPolicy::from_env()));
         Self {
             endpoints: DashMap::new(),
             stats: DashMap::new(),
@@ -142,6 +164,8 @@ impl Router {
                 "NEBULA_ROUTER_SESSION_SPILLOVER_SLACK",
                 DEFAULT_SESSION_SPILLOVER_SLACK,
             ),
+            shadow_workload_routing: AtomicBool::new(shadow_workload_routing),
+            expected_render_fingerprint: RwLock::new(expected_render_fingerprint),
             stale_stats_dropped_total: AtomicU64::new(0),
             circuit_skipped_total: AtomicU64::new(0),
             circuit_open_total: AtomicU64::new(0),
@@ -156,6 +180,25 @@ impl Router {
 
     pub fn strategy_name(&self) -> &'static str {
         self.strategy.name()
+    }
+
+    pub fn set_shadow_workload_routing(&self, enabled: bool) {
+        self.shadow_workload_routing
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_shadow_workload_routing_enabled(&self) -> bool {
+        self.shadow_workload_routing.load(Ordering::Relaxed)
+    }
+
+    pub fn set_expected_render_fingerprint(
+        &self,
+        expected: Option<String>,
+        policy: RenderFingerprintPolicy,
+    ) {
+        if let Ok(mut guard) = self.expected_render_fingerprint.write() {
+            *guard = expected.filter(|s| !s.is_empty()).map(|fp| (fp, policy));
+        }
     }
 
     // ---- Local in-flight tracking ----
@@ -431,6 +474,45 @@ impl Router {
         Some(decision)
     }
 
+    /// Run read-only `WorkloadAware` shadow evaluation against the live candidate slice
+    /// during `route_inner`. Never mutates the primary routing decision, session state,
+    /// in-flight counters, or retry behavior.
+    fn record_shadow_workload_decision(
+        &self,
+        model_uid: &str,
+        candidates: &[Candidate<'_>],
+        primary_replica_id: u32,
+        prefix_seed: Option<u64>,
+        expected_fingerprint: Option<&str>,
+    ) {
+        if !self.shadow_workload_routing.load(Ordering::Relaxed)
+            || self.strategy.name() == "workload_aware"
+            || candidates.len() < 2
+        {
+            return;
+        }
+        if let Some(decision) = WorkloadAware::default().shadow_decision(
+            candidates,
+            primary_replica_id,
+            prefix_seed,
+            expected_fingerprint,
+        ) {
+            if decision.diverged {
+                self.workload_shadow_diverged_total
+                    .fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    model_uid = %model_uid,
+                    primary_strategy = %self.strategy.name(),
+                    primary_replica_id = decision.primary_replica_id,
+                    shadow_replica_id = decision.shadow_replica_id,
+                    primary_cost = decision.primary_cost,
+                    shadow_cost = decision.shadow_cost,
+                    "workload_aware shadow routing diverged from primary decision"
+                );
+            }
+        }
+    }
+
     fn collect_candidate_state(
         &self,
         raw_endpoints: &[EndpointInfo],
@@ -599,7 +681,9 @@ impl Router {
                 .collect()
         };
 
-        // Detect heterogeneous render_fingerprint (rf1) across active candidates.
+        // Detect heterogeneous or mismatched render_fingerprint (rf1) across active candidates
+        // and apply explicit expected_render_fingerprint policy if configured on the router.
+        let mut mismatch_counted = false;
         let distinct_fps: HashSet<&str> = candidates
             .iter()
             .filter_map(|c| c.render_fingerprint())
@@ -607,7 +691,66 @@ impl Router {
         if distinct_fps.len() > 1 {
             self.render_fingerprint_mismatch_total
                 .fetch_add(1, Ordering::Relaxed);
+            mismatch_counted = true;
         }
+
+        let configured_fp = self
+            .expected_render_fingerprint
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let expected_fp_str = configured_fp.as_ref().map(|(fp, _)| fp.clone());
+        let candidates: Vec<Candidate<'_>> = if let Some((ref exp_fp, policy)) = configured_fp {
+            let matching: Vec<Candidate<'_>> = candidates
+                .iter()
+                .filter(|c| c.render_fingerprint() == Some(exp_fp.as_str()))
+                .map(|c| Candidate {
+                    endpoint: c.endpoint,
+                    stats: c.stats,
+                    observation: c.observation,
+                    local_inflight: c.local_inflight,
+                })
+                .collect();
+            let any_mismatch = matching.len() < candidates.len();
+            if any_mismatch && !mismatch_counted {
+                self.render_fingerprint_mismatch_total
+                    .fetch_add(1, Ordering::Relaxed);
+                mismatch_counted = true;
+            }
+            match policy {
+                RenderFingerprintPolicy::Strict => {
+                    if matching.is_empty() {
+                        return Err(RouteError::NoEndpoint);
+                    }
+                    matching
+                }
+                RenderFingerprintPolicy::Prefer => {
+                    if matching.is_empty() {
+                        tracing::warn!(
+                            model_uid = %model_uid,
+                            expected_fingerprint = %exp_fp,
+                            candidate_count = candidates.len(),
+                            "render_fingerprint_policy=prefer falling back to non-matching replicas"
+                        );
+                        candidates
+                    } else {
+                        matching
+                    }
+                }
+            }
+        } else {
+            candidates
+        };
+
+        let effective_seed = prefix_seed.or_else(|| {
+            ctx.session_id.as_deref().map(|sid| {
+                seed_from_bytes(&[
+                    ctx.tenant_id.as_deref().unwrap_or("").as_bytes(),
+                    model_uid.as_bytes(),
+                    sid.as_bytes(),
+                ])
+            })
+        });
 
         // Sticky session affinity with observation-aware spillover protection.
         let session_key = ctx.session_id.as_deref().map(|sid| {
@@ -665,6 +808,13 @@ impl Router {
                                     expires_at_ms: now.saturating_add(self.session_ttl_ms),
                                 },
                             );
+                            self.record_shadow_workload_decision(
+                                model_uid,
+                                &candidates,
+                                cand.endpoint.replica_id,
+                                effective_seed,
+                                expected_fp_str.as_deref(),
+                            );
                             return Ok(cand.endpoint.clone());
                         }
                         self.session_affinity_spillover_total
@@ -674,26 +824,27 @@ impl Router {
             }
         }
 
-        let effective_seed = prefix_seed.or_else(|| {
-            ctx.session_id.as_deref().map(|sid| {
-                seed_from_bytes(&[
-                    ctx.tenant_id.as_deref().unwrap_or("").as_bytes(),
-                    model_uid.as_bytes(),
-                    sid.as_bytes(),
-                ])
-            })
-        });
         if prefix_seed.is_some()
             && matches!(self.strategy.name(), "prefix_affinity" | "workload_aware")
         {
             self.prefix_hint_hit_total.fetch_add(1, Ordering::Relaxed);
         }
 
-        let chosen = self
-            .strategy
-            .select(&candidates, effective_seed)
-            .ok_or(RouteError::NoEndpoint)?
-            .clone();
+        let Some(chosen) = self.strategy.select(&candidates, effective_seed).cloned() else {
+            if !candidates.is_empty() && !mismatch_counted {
+                self.render_fingerprint_mismatch_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Err(RouteError::NoEndpoint);
+        };
+
+        self.record_shadow_workload_decision(
+            model_uid,
+            &candidates,
+            chosen.replica_id,
+            effective_seed,
+            expected_fp_str.as_deref(),
+        );
 
         if let Some(key) = session_key {
             self.sessions.insert(
@@ -988,13 +1139,268 @@ mod tests {
             .unwrap();
         assert!((gap1 - 0.05).abs() < 1e-6);
         assert!((gap2 - 0.20).abs() < 1e-6);
-        assert!((tracker.max_chunk_gap_secs().unwrap() - 0.20).abs() < 1e-6);
-        assert!((tracker.p99_chunk_gap_secs().unwrap() - 0.20).abs() < 1e-6);
+        assert!((tracker.max_sse_chunk_gap_secs().unwrap() - 0.20).abs() < 1e-6);
+        // Linear-interpolated P99 over [0.05, 0.20]: 0.05 + 0.99 * 0.15 = 0.1985 (matches Evalith).
+        assert!((tracker.p99_sse_chunk_gap_secs().unwrap() - 0.1985).abs() < 1e-6);
         assert_eq!(tracker.decode_tokens(), 2);
         assert_eq!(tracker.total_output_tokens(), 3);
         let tpot = tracker
             .finish_tpot_at(t0 + std::time::Duration::from_millis(350))
             .unwrap();
         assert!((tpot - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn route_inner_wires_shadow_workload_decision_without_changing_primary_or_stickiness() {
+        let router = Router::new();
+        router.set_shadow_workload_routing(true);
+        assert!(router.is_shadow_workload_routing_enabled());
+
+        // Replica 0: 2 pending + 240,000 queued prefill tokens (LeastPending winner, WorkloadAware loser)
+        // Replica 1: 8 pending + 4,000 queued prefill tokens (WorkloadAware winner, LeastPending loser)
+        router.upsert_endpoint(ready_ep("qwen", 0, 8000));
+        router.upsert_endpoint(ready_ep("qwen", 1, 8001));
+
+        let mut st0 = ep_stats("qwen", 0, 2, 0.2);
+        st0.workload = Some(WorkloadSnapshot {
+            queued_prefill_tokens: Some(240_000),
+            scheduled_decode_kv_tokens: Some(8_192),
+            ..Default::default()
+        });
+        let mut st1 = ep_stats("qwen", 1, 8, 0.2);
+        st1.workload = Some(WorkloadSnapshot {
+            queued_prefill_tokens: Some(4_000),
+            scheduled_decode_kv_tokens: Some(4_096),
+            ..Default::default()
+        });
+        router.upsert_stats(st0);
+        router.upsert_stats(st1);
+
+        let ctx = ExecutionContext {
+            session_id: Some("sess-shadow-1".into()),
+            ..Default::default()
+        };
+
+        // Turn 1: primary LeastPending MUST still pick replica 0, while shadow diverges to replica 1.
+        let chosen1 = router.route(&ctx, "qwen", None).unwrap();
+        assert_eq!(chosen1.replica_id, 0);
+        assert_eq!(router.workload_shadow_diverged_total(), 1);
+        assert_eq!(router.local_inflight("qwen", 0), 0);
+        assert_eq!(router.local_inflight("qwen", 1), 0);
+
+        // Turn 2: sticky session STILL sticks to replica 0, shadow still detects divergence.
+        let chosen2 = router.route(&ctx, "qwen", None).unwrap();
+        assert_eq!(chosen2.replica_id, 0);
+        assert_eq!(router.session_affinity_hit_total(), 1);
+        assert_eq!(router.workload_shadow_diverged_total(), 2);
+
+        // Disabling shadow toggle stops further divergence increments without changing selection.
+        router.set_shadow_workload_routing(false);
+        let chosen3 = router.route(&ctx, "qwen", None).unwrap();
+        assert_eq!(chosen3.replica_id, 0);
+        assert_eq!(router.workload_shadow_diverged_total(), 2);
+    }
+
+    #[test]
+    fn router_enforces_strict_and_prefer_render_fingerprint_policies() {
+        let rf_expected = "rf1:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:xengine-rs/1.7.7;renderer=qwen4;tokenizer=tokenizers/0.21";
+        let rf_other = "rf1:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210:xengine-rs/1.7.7;renderer=qwen3;tokenizer=tokenizers/0.20";
+
+        let router = Router::new();
+        let mut ep0 = ready_ep("qwen", 0, 8000);
+        ep0.render_fingerprint = Some(rf_other.into());
+        router.upsert_endpoint(ep0);
+        router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
+
+        // Strict policy with all candidates mismatched => Err(NoEndpoint) + mismatch incremented.
+        router.set_expected_render_fingerprint(
+            Some(rf_expected.into()),
+            RenderFingerprintPolicy::Strict,
+        );
+        assert_eq!(
+            router.route(&ExecutionContext::default(), "qwen", None),
+            Err(RouteError::NoEndpoint)
+        );
+        assert_eq!(router.render_fingerprint_mismatch_total(), 1);
+
+        // Prefer policy falls back to replica 0 while still incrementing mismatch counter.
+        router.set_expected_render_fingerprint(
+            Some(rf_expected.into()),
+            RenderFingerprintPolicy::Prefer,
+        );
+        assert_eq!(
+            router
+                .route(&ExecutionContext::default(), "qwen", None)
+                .unwrap()
+                .replica_id,
+            0
+        );
+        assert_eq!(router.render_fingerprint_mismatch_total(), 2);
+
+        // WorkloadAware with its own Strict config on Router also returns NoEndpoint & increments counter.
+        let wa_router =
+            Router::with_strategy(Box::new(WorkloadAware::with_config(WorkloadCostConfig {
+                expected_render_fingerprint: Some(rf_expected.into()),
+                render_fingerprint_policy: RenderFingerprintPolicy::Strict,
+                ..Default::default()
+            })));
+        let mut ep_bad = ready_ep("qwen", 0, 8000);
+        ep_bad.render_fingerprint = Some(rf_other.into());
+        wa_router.upsert_endpoint(ep_bad);
+        wa_router.upsert_stats(ep_stats("qwen", 0, 0, 0.1));
+        assert_eq!(
+            wa_router.route(&ExecutionContext::default(), "qwen", None),
+            Err(RouteError::NoEndpoint)
+        );
+        assert_eq!(wa_router.render_fingerprint_mismatch_total(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_proxy_routes_to_primary_while_shadow_divergence_increments_metrics() {
+        use axum::{routing::post, Router as AxumRouter};
+
+        let hits_a = Arc::new(AtomicU64::new(0));
+        let hits_b = Arc::new(AtomicU64::new(0));
+
+        let hits_a_srv = hits_a.clone();
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let app = AxumRouter::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let c = hits_a_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        axum::Json(serde_json::json!({
+                            "id": "cmpl-a",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-a"}}]
+                        }))
+                    }
+                }),
+            );
+            axum::serve(listener_a, app).await.unwrap();
+        });
+
+        let hits_b_srv = hits_b.clone();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let app = AxumRouter::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let c = hits_b_srv.clone();
+                    async move {
+                        c.fetch_add(1, Ordering::Relaxed);
+                        axum::Json(serde_json::json!({
+                            "id": "cmpl-b",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-b"}}]
+                        }))
+                    }
+                }),
+            );
+            axum::serve(listener_b, app).await.unwrap();
+        });
+
+        let router = Router::new();
+        router.set_shadow_workload_routing(true);
+        let mut ep_a = ready_ep("qwen", 0, addr_a.port());
+        ep_a.base_url = Some(format!("http://{addr_a}"));
+        let mut ep_b = ready_ep("qwen", 1, addr_b.port());
+        ep_b.base_url = Some(format!("http://{addr_b}"));
+        router.upsert_endpoint(ep_a);
+        router.upsert_endpoint(ep_b);
+
+        // Replica A (0): 2 pending + 240K queued prefill (LeastPending picks A)
+        // Replica B (1): 8 pending + 4K queued prefill (WorkloadAware would pick B)
+        let mut st_a = ep_stats("qwen", 0, 2, 0.25);
+        st_a.workload = Some(WorkloadSnapshot {
+            queued_prefill_tokens: Some(240_000),
+            scheduled_decode_kv_tokens: Some(8_192),
+            ..Default::default()
+        });
+        let mut st_b = ep_stats("qwen", 1, 8, 0.25);
+        st_b.workload = Some(WorkloadSnapshot {
+            queued_prefill_tokens: Some(4_000),
+            scheduled_decode_kv_tokens: Some(4_096),
+            ..Default::default()
+        });
+        router.upsert_stats(st_a);
+        router.upsert_stats(st_b);
+
+        let st = crate::state::AppState {
+            model_uid: "qwen".into(),
+            router: router.clone(),
+            upstream: Arc::new(common::ReqwestTransport::new(
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+            )),
+            metrics: Arc::new(crate::metrics::Metrics::default()),
+            max_request_body_bytes: 1024 * 1024,
+            retry_max: 0,
+            retry_backoff_ms: 10,
+            auth: common::auth::AuthConfig {
+                enabled: false,
+                multi_tenant: false,
+                tokens: Arc::new(std::collections::HashMap::new()),
+                rate_limits: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+                limit_per_minute: 0,
+            },
+            session_extract: common::SessionExtractConfig::default(),
+        };
+
+        let app = AxumRouter::new()
+            .route(
+                "/v1/chat/completions",
+                post(crate::handlers::proxy_chat_completions),
+            )
+            .route(
+                "/metrics",
+                axum::routing::get(crate::metrics::metrics_handler),
+            )
+            .with_state(st);
+
+        let router_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router_addr = router_listener.local_addr().unwrap();
+        let router_srv = tokio::spawn(async move {
+            axum::serve(router_listener, app).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!("http://{router_addr}/v1/chat/completions"))
+            .header("content-type", "application/json")
+            .header("x-session-id", "http-sess-1")
+            .body(r#"{"model":"qwen","messages":[{"role":"user","content":"hello"}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("from-a"), "unexpected body: {body}");
+
+        // Actual upstream request hit Replica A ONLY; Replica B untouched; inflight back to 0.
+        assert_eq!(hits_a.load(Ordering::Relaxed), 1);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 0);
+        assert_eq!(router.local_inflight("qwen", 0), 0);
+        assert_eq!(router.local_inflight("qwen", 1), 0);
+        assert_eq!(router.workload_shadow_diverged_total(), 1);
+
+        // Scrape /metrics and confirm nebula_router_workload_shadow_diverged_total == 1.
+        let metrics_text = client
+            .get(format!("http://{router_addr}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics_text.contains("nebula_router_workload_shadow_diverged_total 1\n"),
+            "unexpected metrics:\n{metrics_text}"
+        );
+
+        router_srv.abort();
+        srv_a.abort();
+        srv_b.abort();
     }
 }
