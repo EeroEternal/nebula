@@ -19,7 +19,14 @@ export LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/z3/lib:/usr/local
 source "$PPU_SDK/envsetup.sh"
 source "$PCCL_PATH/envsetup.sh"
 export PATH=/opt/nebula/bin:/opt/xengine/bin:$PATH
-export PYTHONPATH="$XENGINE_WORKER_ROOT:$XENGINE_WORKER_ROOT/third_party/evokernels-0.2.9-py3-none-any.whl"
+evokernels_whl="evokernels-0.2.10-py3-none-any.whl"
+if [[ -f "$XENGINE_WORKER_ROOT/third_party/evokernels.sha256" ]]; then
+    pinned_whl=$(awk 'NF>=2 {print $2; exit}' "$XENGINE_WORKER_ROOT/third_party/evokernels.sha256")
+    if [[ -n "$pinned_whl" ]]; then
+        evokernels_whl="$pinned_whl"
+    fi
+fi
+export PYTHONPATH="$XENGINE_WORKER_ROOT:$XENGINE_WORKER_ROOT/third_party/$evokernels_whl"
 unset NEBULA_AUTH_DISABLED NEBULA_DEV_AUTH_DISABLED
 # Gateway quotas are per principal. Probes must not consume the client's quota.
 health_token=$(python3 -c 'import secrets; print(secrets.token_hex(32))')

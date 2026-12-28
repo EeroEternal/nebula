@@ -2,10 +2,11 @@ FROM debian:bookworm-slim
 ARG NEBULA_REV
 ARG XENGINE_REV
 ARG XENGINE_DIGEST
+ARG XENGINE_VERSION=1.7.9
 LABEL org.opencontainers.image.title="Nebula + XEngine for ZW810E" \
       org.opencontainers.image.revision="${NEBULA_REV}" \
       org.opencontainers.image.version="3.0.0" \
-      xengine.revision="${XENGINE_REV}" xengine.version="1.7.7" \
+      xengine.revision="${XENGINE_REV}" xengine.version="${XENGINE_VERSION}" \
       xengine.backend="sail" xengine.source_digest="${XENGINE_DIGEST}" \
       nebula.runtime="licensed SAIL 2.2.1 /usr volume"
 COPY --from=gateway /nebula /opt/nebula/bin/nebula
