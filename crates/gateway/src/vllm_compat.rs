@@ -12,14 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Query, State},
+    extract::{Extension, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use common::auth::{AuthContext, Role};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::platform_auth::VllmInferenceAuth;
 use crate::state::AppState;
 
 /// Gateway-level configuration and lightweight runtime state for vLLM compatibility.
@@ -607,8 +609,31 @@ pub struct SleepQuery {
     pub level: Option<u32>,
 }
 
+/// Reject engine-state mutations (`/sleep`, `/wake_up`, `/pause`, `/resume`,
+/// `/reset_prefix_cache`) unless the caller holds `Operator`/`Admin` role OR authenticated with
+/// an explicit vLLM API key (`VllmInferenceAuth::ApiKeys`). Native read-only `Role::Viewer`
+/// tokens and unauthenticated `vllm-open` callers are denied with `403 Forbidden`.
+fn require_vllm_control_permission(st: &AppState, auth: &AuthContext) -> Option<Response> {
+    if auth.role.allows(Role::Operator) {
+        return None;
+    }
+    if matches!(st.auth.vllm_inference_auth, VllmInferenceAuth::ApiKeys(_))
+        && auth.principal == "vllm-api-key"
+    {
+        return None;
+    }
+    crate::auth::require_role(&st.metrics, auth, Role::Operator)
+}
+
 /// `POST /sleep?level=1` → XEngine `POST /admin/sleep`.
-pub async fn vllm_sleep(State(st): State<AppState>, Query(query): Query<SleepQuery>) -> Response {
+pub async fn vllm_sleep(
+    State(st): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<SleepQuery>,
+) -> Response {
+    if let Some(resp) = require_vllm_control_permission(&st, &auth) {
+        return resp;
+    }
     if !st.vllm_compat.sleep_mode_enabled {
         return (
             StatusCode::FORBIDDEN,
@@ -655,7 +680,13 @@ pub async fn vllm_sleep(State(st): State<AppState>, Query(query): Query<SleepQue
 }
 
 /// `POST /wake_up` → XEngine `POST /admin/wake`.
-pub async fn vllm_wake_up(State(st): State<AppState>) -> Response {
+pub async fn vllm_wake_up(
+    State(st): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(resp) = require_vllm_control_permission(&st, &auth) {
+        return resp;
+    }
     if !st.vllm_compat.sleep_mode_enabled {
         return (
             StatusCode::FORBIDDEN,
@@ -725,7 +756,13 @@ pub async fn vllm_is_sleeping(State(st): State<AppState>) -> Response {
 }
 
 /// `POST /reset_prefix_cache` → XEngine `POST /admin/reset-prefix-cache`.
-pub async fn vllm_reset_prefix_cache(State(st): State<AppState>) -> Response {
+pub async fn vllm_reset_prefix_cache(
+    State(st): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(resp) = require_vllm_control_permission(&st, &auth) {
+        return resp;
+    }
     let Some(base) = resolve_control_engine_url(&st, false) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -756,14 +793,26 @@ pub async fn vllm_reset_prefix_cache(State(st): State<AppState>) -> Response {
 }
 
 /// `POST /pause`, `POST /resume`, `GET /is_paused`.
-pub async fn vllm_pause(State(st): State<AppState>) -> impl IntoResponse {
+pub async fn vllm_pause(
+    State(st): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(resp) = require_vllm_control_permission(&st, &auth) {
+        return resp;
+    }
     st.vllm_compat.set_paused(true);
-    (StatusCode::OK, Json(json!({ "is_paused": true })))
+    (StatusCode::OK, Json(json!({ "is_paused": true }))).into_response()
 }
 
-pub async fn vllm_resume(State(st): State<AppState>) -> impl IntoResponse {
+pub async fn vllm_resume(
+    State(st): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+) -> Response {
+    if let Some(resp) = require_vllm_control_permission(&st, &auth) {
+        return resp;
+    }
     st.vllm_compat.set_paused(false);
-    (StatusCode::OK, Json(json!({ "is_paused": false })))
+    (StatusCode::OK, Json(json!({ "is_paused": false }))).into_response()
 }
 
 pub async fn vllm_is_paused(State(st): State<AppState>) -> impl IntoResponse {
@@ -963,6 +1012,13 @@ mod tests {
                 },
             );
         }
+        tokens.insert(
+            "native-viewer".to_owned(),
+            TokenBinding {
+                role: Role::Viewer,
+                tenant_id: None,
+            },
+        );
         let auth = GatewayAuth {
             env: AuthConfig {
                 enabled: true,
@@ -1559,12 +1615,7 @@ mod tests {
             sleep_mode_enabled: true,
             ..VllmCompatState::default()
         };
-        let st = test_gateway_state(
-            embedded,
-            compat,
-            VllmInferenceAuth::Open,
-            Some("ops-admin"),
-        );
+        let st = test_gateway_state(embedded, compat, VllmInferenceAuth::Open, Some("ops-admin"));
         let app = crate::build_app(st);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -1586,8 +1637,15 @@ mod tests {
                 .status(),
             200
         );
-        // Mutating vLLM controls and /platform/v1/* MUST reject unauthenticated callers.
-        for path in ["/sleep", "/wake_up", "/pause", "/resume", "/reset_prefix_cache"] {
+        // Mutating vLLM controls and /platform/v1/* MUST reject unauthenticated callers (401)
+        // AND native read-only Role::Viewer tokens (403).
+        for path in [
+            "/sleep",
+            "/wake_up",
+            "/pause",
+            "/resume",
+            "/reset_prefix_cache",
+        ] {
             assert_eq!(
                 client
                     .post(format!("{base}{path}"))
@@ -1597,6 +1655,17 @@ mod tests {
                     .status(),
                 401,
                 "{path} must require auth in Open mode"
+            );
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .bearer_auth("native-viewer")
+                    .send()
+                    .await
+                    .expect("viewer mut")
+                    .status(),
+                403,
+                "{path} must reject native Role::Viewer token"
             );
         }
         assert_eq!(
