@@ -1034,12 +1034,29 @@ pub async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
                 }),
         );
     }
+    models.extend(st.vllm_compat.model_aliases.iter().cloned());
     models.sort();
     models.dedup();
 
+    let owned_by = if st.vllm_compat.compat_enabled {
+        "vllm"
+    } else {
+        "nebula"
+    };
+    let created = st.vllm_compat.created_unix_secs;
     let data: Vec<serde_json::Value> = models
         .into_iter()
-        .map(|id| json!({"id": id, "object": "model", "owned_by": "nebula"}))
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": created,
+                "owned_by": owned_by,
+                "root": id,
+                "parent": null,
+                "permission": [],
+            })
+        })
         .collect();
 
     (

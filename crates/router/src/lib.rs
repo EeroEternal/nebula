@@ -256,6 +256,14 @@ impl Router {
             .collect()
     }
 
+    pub fn all_endpoints_snapshot(&self) -> Vec<EndpointInfo> {
+        self.endpoints.iter().map(|e| e.value().clone()).collect()
+    }
+
+    pub fn all_stats_snapshot(&self) -> Vec<EndpointStats> {
+        self.stats.iter().map(|e| e.value().clone()).collect()
+    }
+
     pub fn replace_all_endpoints(&self, items: Vec<EndpointInfo>) {
         let keep: HashSet<(String, u32)> = items
             .iter()

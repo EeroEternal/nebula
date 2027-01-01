@@ -16,6 +16,7 @@ mod responses;
 mod state;
 mod sync;
 mod util;
+pub mod vllm_compat;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -316,6 +317,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         response_state: Arc::new(responses::ResponseStateStore::default()),
         member_registry,
         session_extract: common::SessionExtractConfig::from_env(),
+        vllm_compat: vllm_compat::VllmCompatState::from_env(),
     };
 
     // Engine queue capacity is a cluster budget too: keep it divided by the live
@@ -420,6 +422,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .route("/v1/rerank", post(proxy_post))
         .route("/v1/score", post(proxy_post))
         .route("/v1/models", get(list_models))
+        .route("/tokenize", post(vllm_compat::vllm_tokenize))
+        .route("/detokenize", post(vllm_compat::vllm_detokenize))
+        .route("/sleep", post(vllm_compat::vllm_sleep))
+        .route("/wake_up", post(vllm_compat::vllm_wake_up))
+        .route("/is_sleeping", get(vllm_compat::vllm_is_sleeping))
+        .route(
+            "/reset_prefix_cache",
+            post(vllm_compat::vllm_reset_prefix_cache),
+        )
+        .route("/pause", post(vllm_compat::vllm_pause))
+        .route("/resume", post(vllm_compat::vllm_resume))
+        .route("/is_paused", get(vllm_compat::vllm_is_paused))
         .nest("/platform/v1", platform_routes)
         .layer(middleware::from_fn_with_state(
             st.clone(),
@@ -435,7 +449,17 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
     let public_routes = Router::new()
         .route("/healthz", get(healthz))
-        .route("/health", get(healthz))
+        .route("/health", get(vllm_compat::vllm_health))
+        .route("/health_generate", get(vllm_compat::vllm_health_generate))
+        .route("/ready", get(vllm_compat::vllm_ready))
+        .route("/readyz", get(vllm_compat::vllm_ready))
+        .route(
+            "/ping",
+            get(vllm_compat::vllm_ready).post(vllm_compat::vllm_ready),
+        )
+        .route("/version", get(vllm_compat::vllm_version))
+        .route("/load", get(vllm_compat::vllm_load))
+        .route("/get_world_size", get(vllm_compat::vllm_get_world_size))
         .route("/metrics", get(metrics_handler));
 
     let app = public_routes

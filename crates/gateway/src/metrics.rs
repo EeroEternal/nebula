@@ -458,6 +458,32 @@ impl Histogram {
         let _ = writeln!(out, "{name}_sum{{model_uid=\"{model_uid}\"}} {sum_secs:.6}");
         let _ = writeln!(out, "{name}_count{{model_uid=\"{model_uid}\"}} {count}");
     }
+
+    fn render_for_vllm_model(&self, name: &str, escaped_model_name: &str, out: &mut String) {
+        use std::fmt::Write;
+        for (i, &b) in self.bounds.iter().enumerate() {
+            let c = self.counts[i].load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "{name}_bucket{{model_name=\"{escaped_model_name}\",engine=\"0\",le=\"{b}\"}} {c}"
+            );
+        }
+        let inf = self.counts[self.bounds.len()].load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "{name}_bucket{{model_name=\"{escaped_model_name}\",engine=\"0\",le=\"+Inf\"}} {inf}"
+        );
+        let sum_secs = self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let count = self.total_count.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "{name}_sum{{model_name=\"{escaped_model_name}\",engine=\"0\"}} {sum_secs:.6}"
+        );
+        let _ = writeln!(
+            out,
+            "{name}_count{{model_name=\"{escaped_model_name}\",engine=\"0\"}} {count}"
+        );
+    }
 }
 
 type ModelHistograms =
@@ -497,6 +523,51 @@ fn render_model_histograms(map: &ModelHistograms, name: &str, help: &str, out: &
     let _ = writeln!(out, "# TYPE {name} histogram");
     for (model_uid, hist) in guard.iter() {
         hist.render_for_model(name, model_uid, out);
+    }
+}
+
+pub(crate) fn render_vllm_latency_histograms(
+    metrics: &Metrics,
+    resolve_name: &dyn Fn(&str) -> String,
+    out: &mut String,
+) {
+    let pairs: [(&ModelHistograms, &str, &str); 4] = [
+        (
+            &metrics.e2e_latency,
+            "vllm:e2e_request_latency_seconds",
+            "Histogram of e2e request latency in seconds.",
+        ),
+        (
+            &metrics.ttft,
+            "vllm:time_to_first_token_seconds",
+            "Histogram of time to first token in seconds.",
+        ),
+        (
+            &metrics.tpot,
+            "vllm:request_time_per_output_token_seconds",
+            "Histogram of time per output token in seconds.",
+        ),
+        (
+            &metrics.sse_chunk_gap,
+            "vllm:inter_token_latency_seconds",
+            "Histogram of inter-token latency in seconds.",
+        ),
+    ];
+    use std::fmt::Write;
+    for (map, name, help) in pairs {
+        let Ok(guard) = map.read() else {
+            continue;
+        };
+        if guard.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        for (model_uid, hist) in guard.iter() {
+            let model_name = resolve_name(model_uid);
+            let escaped = crate::vllm_compat::escape_prom_label(&model_name);
+            hist.render_for_vllm_model(name, &escaped, out);
+        }
     }
 }
 
@@ -1214,6 +1285,9 @@ pub async fn metrics_handler(State(st): State<AppState>) -> impl IntoResponse {
     // Engine data-plane transport counters. Fields the transport cannot measure are
     // omitted, never reported as 0 (a fake zero would hide "not measured").
     st.upstream.stats().render_prometheus(&mut body);
+    // vLLM-compatible Prometheus metrics (`vllm:*` with `model_name` label) for drop-in
+    // integration with external serving platforms (llm-d, AIBrix, KEDA, vLLM Production Stack).
+    crate::vllm_compat::render_vllm_compat_metrics(&st, &mut body);
     (
         axum::http::StatusCode::OK,
         [(
