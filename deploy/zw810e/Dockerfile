@@ -10,6 +10,8 @@ LABEL org.opencontainers.image.title="Nebula + XEngine for ZW810E" \
       xengine.backend="sail" xengine.source_digest="${XENGINE_DIGEST}" \
       nebula.runtime="licensed SAIL 2.2.1 /usr volume"
 COPY --from=gateway /nebula /opt/nebula/bin/nebula
+RUN ln -s /opt/nebula/bin/nebula /opt/nebula/bin/vllm
+COPY deploy/vllm_shim /opt/nebula/vllm_shim
 COPY --from=xe /opt/xengine /opt/xengine
 COPY --from=xe /etc/xengine /etc/xengine
 COPY LICENSE /opt/nebula/LICENSE

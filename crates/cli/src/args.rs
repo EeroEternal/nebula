@@ -134,6 +134,12 @@ pub enum Command {
         #[arg(long, requires = "engine_source")]
         xengine_model: Option<String>,
     },
+    /// vLLM-compatible drop-in CLI wrapper (`nebula vllm serve <model> ...` or via `vllm` symlink)
+    Vllm {
+        /// Arguments passed through in vLLM CLI syntax (e.g. `serve /weights --tensor-parallel-size 8`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
         /// Target shell

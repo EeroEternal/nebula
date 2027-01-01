@@ -16,7 +16,19 @@ pub async fn run_local(
     startup_limit: Option<std::num::NonZeroU32>,
     stack: impl std::future::Future<Output = CliResult>,
 ) -> CliResult {
-    derive_model_uid(model)?;
+    run_local_on_port(8000, model, args, startup_limit, false, stack).await
+}
+
+pub async fn run_local_on_port(
+    engine_port: u16,
+    model: &str,
+    args: &[String],
+    startup_limit: Option<std::num::NonZeroU32>,
+    allow_slash_model_name: bool,
+    stack: impl std::future::Future<Output = CliResult>,
+) -> CliResult {
+    derive_model_uid_inner(model, allow_slash_model_name)?;
+    let port_str = engine_port.to_string();
     let mut engine = tokio::process::Command::new("xe-server");
     engine
         .args([
@@ -24,7 +36,7 @@ pub async fn run_local(
             "--host",
             "127.0.0.1",
             "--port",
-            "8000",
+            &port_str,
             "--served-model-name",
             model,
         ])
@@ -35,9 +47,11 @@ pub async fn run_local(
             engine.env_remove(name);
         }
     }
+    let engine_origin = format!("http://127.0.0.1:{engine_port}");
     let qualification = startup_limit
         .map(|limit| {
-            Attachment::new("http://127.0.0.1:8000", model.to_owned()).map(|probe| (limit, probe))
+            Attachment::new_with_options(&engine_origin, model.to_owned(), allow_slash_model_name)
+                .map(|probe| (limit, probe))
         })
         .transpose()?;
     let mut child = engine.spawn()?;
@@ -119,13 +133,21 @@ pub struct Attachment {
     client: reqwest::Client,
 }
 
-fn derive_model_uid(model: &str) -> CliResult<String> {
+fn derive_model_uid_inner(model: &str, allow_slash: bool) -> CliResult<String> {
+    let slash_ok = !allow_slash
+        || (!model.starts_with('/')
+            && !model.ends_with('/')
+            && !model.contains("//")
+            && !model.contains(".."));
     let valid_served_name = !model.is_empty()
         && model.len() <= 128
         && model.as_bytes()[0].is_ascii_alphanumeric()
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        && slash_ok
+        && model.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.')
+                || (allow_slash && b == b'/')
+        });
     if !valid_served_name {
         return Err(CliError::general(
             "expected a non-trial served model name of 1-128 ASCII letters, digits, '.', '_' or '-', starting with a letter or digit",
@@ -164,6 +186,14 @@ fn derive_model_uid(model: &str) -> CliResult<String> {
 
 impl Attachment {
     pub fn new(url: &str, model: String) -> CliResult<Self> {
+        Self::new_with_options(url, model, false)
+    }
+
+    pub fn new_with_options(
+        url: &str,
+        model: String,
+        allow_slash_model_name: bool,
+    ) -> CliResult<Self> {
         let url =
             reqwest::Url::parse(url).map_err(|_| CliError::general("invalid --xengine-url"))?;
         if !matches!(url.scheme(), "http" | "https")
@@ -177,7 +207,7 @@ impl Attachment {
                 "expected XEngine HTTP origin without credentials or path",
             ));
         }
-        let model_uid = derive_model_uid(&model)?;
+        let model_uid = derive_model_uid_inner(&model, allow_slash_model_name)?;
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(2))
@@ -524,6 +554,11 @@ mod tests {
         let store =
             meta::LocalMetaStore::with_storage(Arc::new(meta::NullStorage), Default::default())?;
         assert!(Attachment::new(&base, "foo/bar".into()).is_err());
+        let slash_ok = Attachment::new_with_options(&base, "Qwen/Qwen3-32B".into(), true)
+            .expect("vllm compat allows HuggingFace org/model names");
+        assert_eq!(slash_ok.model_uid, "qwen-qwen3-32b");
+        assert_eq!(slash_ok.model_name, "Qwen/Qwen3-32B");
+        assert!(Attachment::new_with_options(&base, "Qwen/../bad".into(), true).is_err());
         let engine = Attachment::new(&base, "chat".into())?;
         assert!(!engine.refresh(&store).await?);
         ready.store(true, Ordering::SeqCst);
@@ -573,6 +608,11 @@ mod tests {
             meta::LocalMetaStore::with_storage(Arc::new(meta::NullStorage), Default::default())?;
 
         assert!(Attachment::new(&base, "foo/bar".into()).is_err());
+        let slash_ok = Attachment::new_with_options(&base, "Qwen/Qwen3-32B".into(), true)
+            .expect("vllm compat allows HuggingFace org/model names");
+        assert_eq!(slash_ok.model_uid, "qwen-qwen3-32b");
+        assert_eq!(slash_ok.model_name, "Qwen/Qwen3-32B");
+        assert!(Attachment::new_with_options(&base, "Qwen/../bad".into(), true).is_err());
         assert!(Attachment::new(&base, "".into()).is_err());
         assert!(Attachment::new(&base, "-bad".into()).is_err());
         assert!(Attachment::new(&base, "bad space".into()).is_err());

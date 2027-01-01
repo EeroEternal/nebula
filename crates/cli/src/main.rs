@@ -9,6 +9,7 @@ mod node_cmd;
 mod observe;
 mod output;
 mod serve_cmd;
+mod vllm;
 mod xengine;
 
 use std::time::Duration;
@@ -45,6 +46,15 @@ fn with_idempotency(req: reqwest::RequestBuilder, key: Option<&str>) -> reqwest:
 
 #[tokio::main]
 async fn main() {
+    let raw_argv: Vec<String> = std::env::args().collect();
+    if let Some(argv0) = raw_argv.first() {
+        if vllm::is_vllm_invoked(argv0) {
+            if let Err(err) = vllm::dispatch_vllm_argv(&raw_argv[1..]).await {
+                err.emit_and_exit(OutputFormat::Table);
+            }
+            return;
+        }
+    }
     let args = Args::parse();
     let output = args.effective_output();
     if let Err(err) = run(args, output).await {
@@ -93,6 +103,9 @@ async fn run(args: Args, output: OutputFormat) -> CliResult {
                 xengine::run_local(&model, &launch_xengine, startup_max_us_per_token, stack)
                     .await?;
             }
+        }
+        Command::Vllm { args: vllm_args } => {
+            vllm::dispatch_vllm_argv(&vllm_args).await?;
         }
         Command::Completions { shell } => {
             use std::io::Write;

@@ -140,6 +140,18 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
     }
 }
 
+/// Configuration for starting a local Nebula stack via `nebula up` or `vllm serve`.
+pub struct UpOptions {
+    pub data_dir: Option<PathBuf>,
+    pub meta_port: u16,
+    pub scheduler_port: u16,
+    pub gateway_host: String,
+    pub gateway_port: u16,
+    pub auth_disabled: bool,
+    pub xengine: Option<(String, String)>,
+    pub allow_slash_model_name: bool,
+}
+
 /// One-command local/single-host stack (`nebula up`):
 /// in-process WAL/memory MetaStore + `scheduler` + `gateway` (with embedded router).
 pub async fn run_up_command(
@@ -150,8 +162,49 @@ pub async fn run_up_command(
     auth_disabled: bool,
     xengine: Option<(String, String)>,
 ) -> CliResult {
+    run_up_with_options(UpOptions {
+        data_dir,
+        meta_port,
+        scheduler_port,
+        gateway_host: "0.0.0.0".to_owned(),
+        gateway_port,
+        auth_disabled,
+        xengine,
+        allow_slash_model_name: false,
+    })
+    .await
+}
+
+pub(crate) fn probe_host_for_bind(bind_host: &str) -> String {
+    let trimmed = bind_host.trim();
+    match trimmed {
+        "" | "0.0.0.0" => "127.0.0.1".to_owned(),
+        "::" | "[::]" => "[::1]".to_owned(),
+        host if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
+        host => host.to_owned(),
+    }
+}
+
+/// One-command local/single-host stack bound to an explicit [`UpOptions`].
+pub async fn run_up_with_options(opts: UpOptions) -> CliResult {
+    let UpOptions {
+        data_dir,
+        meta_port,
+        scheduler_port,
+        gateway_host,
+        gateway_port,
+        auth_disabled,
+        xengine,
+        allow_slash_model_name,
+    } = opts;
     let attached = xengine
-        .map(|(url, model)| crate::xengine::Attachment::new(&url, model))
+        .map(|(url, model)| {
+            if allow_slash_model_name {
+                crate::xengine::Attachment::new_with_options(&url, model, true)
+            } else {
+                crate::xengine::Attachment::new(&url, model)
+            }
+        })
         .transpose()?;
     let meta_addr: SocketAddr = format!("127.0.0.1:{meta_port}")
         .parse()
@@ -192,9 +245,14 @@ pub async fn run_up_command(
     ];
     let mut sched_task = tokio::spawn(async move { scheduler::run_from_args(sched_args).await });
 
+    let gw_listen = if gateway_host.contains(':') && !gateway_host.starts_with('[') {
+        format!("[{gateway_host}]:{gateway_port}")
+    } else {
+        format!("{gateway_host}:{gateway_port}")
+    };
     let gw_args = vec![
         "--listen-addr".to_string(),
-        format!("0.0.0.0:{gateway_port}"),
+        gw_listen,
         "--meta-endpoint".to_string(),
         meta_uri.clone(),
         "--router-mode".to_string(),
@@ -205,8 +263,9 @@ pub async fn run_up_command(
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
+    let probe_host = probe_host_for_bind(&gateway_host);
     let sched_health = format!("http://127.0.0.1:{scheduler_port}/healthz");
-    let gw_health = format!("http://127.0.0.1:{gateway_port}/healthz");
+    let gw_health = format!("http://{probe_host}:{gateway_port}/healthz");
 
     let mut ready = false;
     for _ in 0..40 {
@@ -236,13 +295,13 @@ pub async fn run_up_command(
             .unwrap_or_else(|| "in-memory".into())
     );
     println!("  Scheduler:  http://127.0.0.1:{scheduler_port}");
-    println!("  Gateway:    http://127.0.0.1:{gateway_port} (router embedded)");
+    println!("  Gateway:    http://{probe_host}:{gateway_port} (router embedded)");
     if !ready {
         eprintln!("  WARN: one or more components did not pass /healthz within 10s");
     }
     println!("\nExport for CLI:");
     println!("  export NEBULA_META_ENDPOINT=\"{meta_uri}\"");
-    println!("  export NEBULA_GATEWAY_URL=\"http://127.0.0.1:{gateway_port}\"");
+    println!("  export NEBULA_GATEWAY_URL=\"http://{probe_host}:{gateway_port}\"");
     println!("  export NEBULA_SCHEDULER_URL=\"http://127.0.0.1:{scheduler_port}\"");
     println!("\nPress Ctrl-C to stop all services...\n");
 
@@ -274,4 +333,21 @@ pub async fn run_up_command(
     gw_task.abort();
     meta_task.abort();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::probe_host_for_bind;
+
+    #[test]
+    fn probe_host_handles_ipv4_ipv6_and_wildcards() {
+        assert_eq!(probe_host_for_bind("0.0.0.0"), "127.0.0.1");
+        assert_eq!(probe_host_for_bind(""), "127.0.0.1");
+        assert_eq!(probe_host_for_bind("::"), "[::1]");
+        assert_eq!(probe_host_for_bind("[::]"), "[::1]");
+        assert_eq!(probe_host_for_bind("::1"), "[::1]");
+        assert_eq!(probe_host_for_bind("[::1]"), "[::1]");
+        assert_eq!(probe_host_for_bind("127.0.0.2"), "127.0.0.2");
+        assert_eq!(probe_host_for_bind("2001:db8::1"), "[2001:db8::1]");
+    }
 }
