@@ -531,7 +531,10 @@ pub(crate) fn render_vllm_latency_histograms(
     resolve_name: &dyn Fn(&str) -> String,
     out: &mut String,
 ) {
-    let pairs: [(&ModelHistograms, &str, &str); 4] = [
+    // Only emit histograms with true matching semantics. `sse_chunk_gap` is intentionally NOT
+    // mapped to `vllm:inter_token_latency_seconds` because SSE frames may bundle multiple tokens
+    // or carry usage-only trailers.
+    let pairs: [(&ModelHistograms, &str, &str); 3] = [
         (
             &metrics.e2e_latency,
             "vllm:e2e_request_latency_seconds",
@@ -546,11 +549,6 @@ pub(crate) fn render_vllm_latency_histograms(
             &metrics.tpot,
             "vllm:request_time_per_output_token_seconds",
             "Histogram of time per output token in seconds.",
-        ),
-        (
-            &metrics.sse_chunk_gap,
-            "vllm:inter_token_latency_seconds",
-            "Histogram of inter-token latency in seconds.",
         ),
     ];
     use std::fmt::Write;

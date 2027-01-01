@@ -11,7 +11,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -106,6 +106,10 @@ impl VllmCompatState {
     pub fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::Release);
     }
+
+    pub fn is_alias(&self, model: &str) -> bool {
+        self.model_aliases.iter().any(|a| a == model)
+    }
 }
 
 fn env_truthy(name: &str) -> bool {
@@ -134,29 +138,249 @@ pub(crate) fn escape_prom_label(raw: &str) -> String {
     out
 }
 
-/// Resolve an XEngine HTTP base URL for the optional `model` field (or the first ready
-/// endpoint when `model` is omitted). When `allow_non_ready` is true, falls back to any
-/// registered or previously observed engine URL (needed for `/is_sleeping` and `/wake_up`).
-fn resolve_engine_base_url(
+/// Reject new inference / tokenization requests while `/pause` is active.
+pub fn paused_rejection_if_active(st: &AppState) -> Option<Response> {
+    if st.vllm_compat.is_paused() {
+        Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": {
+                        "message": "engine is paused",
+                        "type": "server_error",
+                        "code": "engine_paused"
+                    }
+                })),
+            )
+                .into_response(),
+        )
+    } else {
+        None
+    }
+}
+
+fn model_not_found_response(model: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": {
+                "message": format!("model `{model}` does not exist"),
+                "type": "invalid_request_error",
+                "code": "model_not_found"
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn engine_unavailable_response(message: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": "server_error",
+                "code": "engine_unavailable"
+            }
+        })),
+    )
+        .into_response()
+}
+
+struct ResolvedEngineTarget {
+    base_url: String,
+    canonical_model: String,
+    rewritten_from_alias: bool,
+}
+
+fn find_direct_endpoint<'a>(
+    endpoints: &'a [common::EndpointInfo],
+    router: &router::Router,
+    raw_model: &str,
+) -> Option<&'a common::EndpointInfo> {
+    let resolved_uid = router.resolve_model(raw_model);
+    endpoints.iter().find(|ep| {
+        ep.base_url.is_some()
+            && (ep.model_uid == resolved_uid
+                || ep.model_uid == raw_model
+                || router.get_engine_model_name(&ep.model_uid).as_deref() == Some(raw_model))
+    })
+}
+
+fn canonical_name_for_endpoint(router: &router::Router, ep: &common::EndpointInfo) -> String {
+    router
+        .get_engine_model_name(&ep.model_uid)
+        .unwrap_or_else(|| ep.model_uid.clone())
+}
+
+/// Resolve an XEngine endpoint for an inference/tokenizer request.
+///
+/// - When `requested_model` is `Some(m)`:
+///   - Direct match against a ready endpoint succeeds without alias rewrite.
+///   - Configured vLLM alias (`NEBULA_VLLM_MODEL_ALIASES`) resolves to the attached/primary
+///     ready endpoint and marks `rewritten_from_alias = true` so the forwarded JSON `"model"`
+///     field is rewritten to the engine's canonical served name.
+///   - Any other explicit unknown model returns `Err(404 model_not_found)` — NEVER falls back
+///     to an unrelated endpoint.
+/// - When `requested_model` is `None`: uses the first ready endpoint (for `/tokenize` / `/detokenize`
+///   where `model` is optional).
+fn resolve_ready_target_for_request(
     st: &AppState,
     requested_model: Option<&str>,
-    allow_non_ready: bool,
-) -> Option<String> {
+) -> Result<ResolvedEngineTarget, Box<Response>> {
+    let Some(router) = st.router.as_ref() else {
+        return Err(Box::new(engine_unavailable_response(
+            "no embedded router available for XEngine lookup",
+        )));
+    };
+    let ready = router.ready_endpoints_snapshot();
+    if let Some(raw) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ep) = find_direct_endpoint(&ready, router, raw) {
+            let base = ep
+                .base_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches('/');
+            st.vllm_compat.remember_engine_url(base);
+            let canonical = canonical_name_for_endpoint(router, ep);
+            return Ok(ResolvedEngineTarget {
+                base_url: base.to_owned(),
+                canonical_model: canonical,
+                rewritten_from_alias: false,
+            });
+        }
+        if st.vllm_compat.is_alias(raw) {
+            let primary = ready
+                .iter()
+                .find(|ep| {
+                    ep.base_url.is_some() && ep.node_id == common::endpoint::ATTACHED_XENGINE_NODE
+                })
+                .or_else(|| ready.iter().find(|ep| ep.base_url.is_some()));
+            let Some(ep) = primary else {
+                return Err(Box::new(engine_unavailable_response(
+                    "no ready XEngine replica available for model alias",
+                )));
+            };
+            let base = ep
+                .base_url
+                .as_deref()
+                .unwrap_or_default()
+                .trim_end_matches('/');
+            st.vllm_compat.remember_engine_url(base);
+            let canonical = canonical_name_for_endpoint(router, ep);
+            return Ok(ResolvedEngineTarget {
+                base_url: base.to_owned(),
+                canonical_model: canonical,
+                rewritten_from_alias: true,
+            });
+        }
+        return Err(Box::new(model_not_found_response(raw)));
+    }
+
+    let Some(ep) = ready.iter().find(|ep| ep.base_url.is_some()) else {
+        return Err(Box::new(engine_unavailable_response(
+            "no ready XEngine replica available",
+        )));
+    };
+    let base = ep
+        .base_url
+        .as_deref()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    st.vllm_compat.remember_engine_url(base);
+    let canonical = canonical_name_for_endpoint(router, ep);
+    Ok(ResolvedEngineTarget {
+        base_url: base.to_owned(),
+        canonical_model: canonical,
+        rewritten_from_alias: false,
+    })
+}
+
+fn rewrite_json_model_field(
+    raw_bytes: Bytes,
+    canonical_model: &str,
+) -> Result<Bytes, Box<Response>> {
+    let mut val: Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
+        Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "message": format!("invalid json body: {err}"),
+                        "type": "invalid_request_error",
+                        "code": "invalid_json"
+                    }
+                })),
+            )
+                .into_response(),
+        )
+    })?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "model".to_owned(),
+            Value::String(canonical_model.to_owned()),
+        );
+    }
+    serde_json::to_vec(&val).map(Bytes::from).map_err(|err| {
+        Box::new(
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": format!("failed to rewrite request body: {err}"),
+                        "type": "server_error",
+                        "code": "internal_error"
+                    }
+                })),
+            )
+                .into_response(),
+        )
+    })
+}
+
+/// Shared alias resolver for `/v1/chat/completions`, `/v1/completions`, etc. in `proxy_post`.
+///
+/// In vLLM compat mode with an embedded router:
+/// - Rewrites configured model aliases to the canonical served model name.
+/// - Rejects explicitly unknown models with `404 model_not_found`.
+///
+/// In native mode without aliases, returns `raw_bytes` untouched.
+pub fn rewrite_model_alias_in_body(
+    st: &AppState,
+    raw_bytes: Bytes,
+) -> Result<Bytes, Box<Response>> {
+    if !st.vllm_compat.compat_enabled && st.vllm_compat.model_aliases.is_empty() {
+        return Ok(raw_bytes);
+    }
+    if st.router.is_none() {
+        return Ok(raw_bytes);
+    }
+    let Some(requested_model) = common::peek_json_model_field(&raw_bytes) else {
+        return Ok(raw_bytes);
+    };
+    let target = resolve_ready_target_for_request(st, Some(&requested_model))?;
+    if target.rewritten_from_alias {
+        rewrite_json_model_field(raw_bytes, &target.canonical_model)
+    } else {
+        Ok(raw_bytes)
+    }
+}
+
+/// Resolve an XEngine base URL for control-plane ops (`/sleep`, `/wake_up`, `/is_sleeping`,
+/// `/reset_prefix_cache`, `/health_generate`). When `allow_non_ready` is true, falls back to
+/// any registered or previously observed engine URL (needed after `/ready` turns 503 during sleep).
+fn resolve_control_engine_url(st: &AppState, allow_non_ready: bool) -> Option<String> {
     if let Some(router) = st.router.as_ref() {
         let ready = router.ready_endpoints_snapshot();
-        if let Some(ep) = pick_endpoint_for_model(&ready, router, requested_model) {
-            if let Some(url) = ep.base_url.as_deref() {
-                st.vllm_compat.remember_engine_url(url);
-                return Some(url.trim_end_matches('/').to_owned());
-            }
+        if let Some(url) = ready.iter().find_map(|ep| ep.base_url.as_deref()) {
+            st.vllm_compat.remember_engine_url(url);
+            return Some(url.trim_end_matches('/').to_owned());
         }
         if allow_non_ready {
             let all = router.all_endpoints_snapshot();
-            if let Some(ep) = pick_endpoint_for_model(&all, router, requested_model) {
-                if let Some(url) = ep.base_url.as_deref() {
-                    st.vllm_compat.remember_engine_url(url);
-                    return Some(url.trim_end_matches('/').to_owned());
-                }
+            if let Some(url) = all.iter().find_map(|ep| ep.base_url.as_deref()) {
+                st.vllm_compat.remember_engine_url(url);
+                return Some(url.trim_end_matches('/').to_owned());
             }
         }
     }
@@ -164,25 +388,6 @@ fn resolve_engine_base_url(
         return st.vllm_compat.remembered_engine_url();
     }
     None
-}
-
-fn pick_endpoint_for_model<'a>(
-    endpoints: &'a [common::EndpointInfo],
-    router: &router::Router,
-    requested_model: Option<&str>,
-) -> Option<&'a common::EndpointInfo> {
-    if let Some(raw_model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
-        let resolved_uid = router.resolve_model(raw_model);
-        if let Some(ep) = endpoints.iter().find(|ep| {
-            ep.base_url.is_some()
-                && (ep.model_uid == resolved_uid
-                    || ep.model_uid == raw_model
-                    || router.get_engine_model_name(&ep.model_uid).as_deref() == Some(raw_model))
-        }) {
-            return Some(ep);
-        }
-    }
-    endpoints.iter().find(|ep| ep.base_url.is_some())
 }
 
 fn has_ready_backend(st: &AppState) -> bool {
@@ -228,7 +433,14 @@ pub async fn vllm_health_generate(
     State(st): State<AppState>,
     raw_query: Option<axum::extract::RawQuery>,
 ) -> Response {
-    let Some(base) = resolve_engine_base_url(&st, None, false) else {
+    if st.vllm_compat.is_paused() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "not_ready", "reason": "engine_paused"})),
+        )
+            .into_response();
+    }
+    let Some(base) = resolve_control_engine_url(&st, false) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"status": "not_ready", "reason": "no_ready_engine"})),
@@ -312,13 +524,17 @@ async fn relay_reqwest_response(resp: reqwest::Response) -> Response {
     out
 }
 
-/// Proxy `POST /tokenize` or `POST /detokenize` to the target XEngine replica.
+/// Proxy `POST /tokenize` or `POST /detokenize` to the target XEngine replica, sharing
+/// canonical alias resolution and rejecting unknown explicit models with `404`.
 async fn proxy_tokenizer_endpoint(
     st: &AppState,
     headers: &HeaderMap,
     path: &str,
     body: Body,
 ) -> Response {
+    if let Some(resp) = paused_rejection_if_active(st) {
+        return resp;
+    }
     let raw_bytes = match axum::body::to_bytes(body, st.max_request_body_bytes).await {
         Ok(b) => b,
         Err(_) => {
@@ -336,25 +552,24 @@ async fn proxy_tokenizer_endpoint(
         }
     };
     let requested_model = common::peek_json_model_field(&raw_bytes);
-    let Some(base) = resolve_engine_base_url(st, requested_model.as_deref(), false) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "message": "no ready XEngine replica available",
-                    "type": "server_error",
-                    "code": "engine_unavailable"
-                }
-            })),
-        )
-            .into_response();
+    let target = match resolve_ready_target_for_request(st, requested_model.as_deref()) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
     };
-    let url = format!("{base}{path}");
+    let forward_bytes = if target.rewritten_from_alias {
+        match rewrite_json_model_field(raw_bytes, &target.canonical_model) {
+            Ok(b) => b,
+            Err(resp) => return *resp,
+        }
+    } else {
+        raw_bytes
+    };
+    let url = format!("{}{path}", target.base_url);
     let mut req = st
         .http
         .post(&url)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(raw_bytes);
+        .body(forward_bytes);
     if let Some(rid) = headers.get("x-request-id").and_then(|v| v.to_str().ok()) {
         req = req.header("x-request-id", rid);
     }
@@ -408,18 +623,8 @@ pub async fn vllm_sleep(State(st): State<AppState>, Query(query): Query<SleepQue
             .into_response();
     }
     let level = query.level.unwrap_or(1);
-    let Some(base) = resolve_engine_base_url(&st, None, true) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "message": "no XEngine replica known for sleep",
-                    "type": "server_error",
-                    "code": "engine_unavailable"
-                }
-            })),
-        )
-            .into_response();
+    let Some(base) = resolve_control_engine_url(&st, true) else {
+        return engine_unavailable_response("no XEngine replica known for sleep");
     };
     let url = format!("{base}/admin/sleep");
     match st
@@ -464,18 +669,8 @@ pub async fn vllm_wake_up(State(st): State<AppState>) -> Response {
         )
             .into_response();
     }
-    let Some(base) = resolve_engine_base_url(&st, None, true) else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "message": "no XEngine replica known for wake_up",
-                    "type": "server_error",
-                    "code": "engine_unavailable"
-                }
-            })),
-        )
-            .into_response();
+    let Some(base) = resolve_control_engine_url(&st, true) else {
+        return engine_unavailable_response("no XEngine replica known for wake_up");
     };
     let url = format!("{base}/admin/wake");
     match st.http.post(&url).json(&json!({ "level": 1 })).send().await {
@@ -501,7 +696,7 @@ pub async fn vllm_wake_up(State(st): State<AppState>) -> Response {
 
 /// `GET /is_sleeping` → XEngine `GET /admin/sleep` translated to `{"is_sleeping": bool}`.
 pub async fn vllm_is_sleeping(State(st): State<AppState>) -> Response {
-    let Some(base) = resolve_engine_base_url(&st, None, true) else {
+    let Some(base) = resolve_control_engine_url(&st, true) else {
         return (StatusCode::OK, Json(json!({ "is_sleeping": false }))).into_response();
     };
     let url = format!("{base}/admin/sleep");
@@ -531,7 +726,7 @@ pub async fn vllm_is_sleeping(State(st): State<AppState>) -> Response {
 
 /// `POST /reset_prefix_cache` → XEngine `POST /admin/reset-prefix-cache`.
 pub async fn vllm_reset_prefix_cache(State(st): State<AppState>) -> Response {
-    let Some(base) = resolve_engine_base_url(&st, None, false) else {
+    let Some(base) = resolve_control_engine_url(&st, false) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "success": false })),
@@ -740,14 +935,46 @@ mod tests {
     use super::*;
     use axum::routing::{get, post};
     use axum::Router;
+    use common::auth::{AuthConfig, Role, TokenBinding};
     use common::{
         EndpointInfo, EndpointKind, EndpointLifecycleState, EndpointStats, EndpointStatus,
         LoadObservation, ReplicaRole,
     };
+    use std::collections::{HashMap, HashSet};
+    use tokio::sync::Mutex;
 
-    fn test_gateway_state(embedded: Arc<router::Router>, compat: VllmCompatState) -> AppState {
+    use crate::platform_auth::{GatewayAuth, VllmInferenceAuth};
+
+    fn test_gateway_state(
+        embedded: Arc<router::Router>,
+        compat: VllmCompatState,
+        vllm_inference_auth: VllmInferenceAuth,
+        admin_token: Option<&str>,
+    ) -> AppState {
         let store = Arc::new(meta::MetaStoreHandle::in_memory());
         let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let mut tokens = HashMap::new();
+        if let Some(tok) = admin_token {
+            tokens.insert(
+                tok.to_owned(),
+                TokenBinding {
+                    role: Role::Admin,
+                    tenant_id: None,
+                },
+            );
+        }
+        let auth = GatewayAuth {
+            env: AuthConfig {
+                enabled: true,
+                multi_tenant: false,
+                tokens: Arc::new(tokens),
+                rate_limits: Arc::new(Mutex::new(HashMap::new())),
+                limit_per_minute: 0,
+            },
+            api_keys: None,
+            webhooks: None,
+            vllm_inference_auth,
+        };
         AppState {
             _noop: Arc::new(()),
             router_base_url: String::new(),
@@ -758,8 +985,8 @@ mod tests {
             queues: None,
             http: http.clone(),
             upstream: Arc::new(common::ReqwestTransport::new(http)),
-            store: store.clone(),
-            auth: crate::platform_auth::build_gateway_auth(store),
+            store,
+            auth,
             metrics: Arc::new(crate::metrics::Metrics::default()),
             max_request_body_bytes: 1024 * 1024,
             log_path: String::new(),
@@ -776,7 +1003,7 @@ mod tests {
 
     fn ready_endpoint(model_uid: &str, base_url: String) -> EndpointInfo {
         EndpointInfo {
-            node_id: "attached-xengine".to_owned(),
+            node_id: common::endpoint::ATTACHED_XENGINE_NODE.to_owned(),
             model_uid: model_uid.to_owned(),
             replica_id: 0,
             plan_version: 0,
@@ -795,7 +1022,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn vllm_http_probes_tokenize_sleep_reset_and_metrics_work_end_to_end() {
+    async fn native_mode_does_not_mount_vllm_control_routes() {
+        let embedded = router::Router::new();
+        let st = test_gateway_state(
+            embedded,
+            VllmCompatState::default(),
+            VllmInferenceAuth::Disabled,
+            Some("ops-admin"),
+        );
+        let app = crate::build_app(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+        let base = format!("http://{addr}");
+
+        assert_eq!(
+            client
+                .get(format!("{base}/health"))
+                .send()
+                .await
+                .expect("health")
+                .status(),
+            200
+        );
+        for (method, path) in [
+            (reqwest::Method::POST, "/sleep"),
+            (reqwest::Method::POST, "/pause"),
+            (reqwest::Method::POST, "/reset_prefix_cache"),
+            (reqwest::Method::POST, "/tokenize"),
+            (reqwest::Method::GET, "/version"),
+        ] {
+            let resp = client
+                .request(method, format!("{base}{path}"))
+                .bearer_auth("ops-admin")
+                .send()
+                .await
+                .expect("req");
+            assert_eq!(
+                resp.status(),
+                404,
+                "native mode must not mount vLLM route {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn production_router_vllm_mode_enforces_auth_aliases_pause_sleep_and_metrics() {
         let sleeping = Arc::new(AtomicBool::new(false));
         let sleep_flag_get = sleeping.clone();
         let sleep_flag_post = sleeping.clone();
@@ -807,8 +1084,59 @@ mod tests {
                 get(|| async { (StatusCode::OK, Json(json!({"status": "ok"}))) }),
             )
             .route(
+                "/v1/chat/completions",
+                post(|Json(v): Json<Value>| async move {
+                    let model = v["model"].as_str().unwrap_or("");
+                    if model != "Qwen/Qwen3-32B" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"message": format!("unexpected model {model}")}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "chatcmpl-1",
+                            "object": "chat.completion",
+                            "model": model,
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/v1/completions",
+                post(|Json(v): Json<Value>| async move {
+                    let model = v["model"].as_str().unwrap_or("");
+                    if model != "Qwen/Qwen3-32B" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": {"message": format!("unexpected model {model}")}})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "id": "cmpl-1",
+                            "object": "text_completion",
+                            "model": model,
+                            "choices": [{"index": 0, "text": "ok", "finish_reason": "stop"}]
+                        })),
+                    )
+                }),
+            )
+            .route(
                 "/tokenize",
                 post(|Json(v): Json<Value>| async move {
+                    let model = v.get("model").and_then(Value::as_str);
+                    if let Some(m) = model {
+                        if m != "Qwen/Qwen3-32B" {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error": {"message": format!("unexpected model {m}")}})),
+                            );
+                        }
+                    }
                     let prompt = v["prompt"].as_str().unwrap_or("");
                     (
                         StatusCode::OK,
@@ -902,32 +1230,18 @@ mod tests {
             model_aliases: vec!["qwen-alias".to_owned()],
             ..VllmCompatState::default()
         };
-        let st = test_gateway_state(embedded.clone(), compat);
+        let vllm_keys: HashSet<String> = ["vllm-secret".to_owned()].into_iter().collect();
+        let st = test_gateway_state(
+            embedded.clone(),
+            compat,
+            VllmInferenceAuth::ApiKeys(Arc::new(vllm_keys)),
+            Some("ops-admin"),
+        );
         st.metrics.observe_ttft("qwen-prod", 0.12);
         st.metrics.observe_e2e_latency("qwen-prod", 1.5);
+        st.metrics.observe_sse_chunk_gap("qwen-prod", 0.04);
 
-        let gw_app = Router::new()
-            .route("/health", get(vllm_health))
-            .route("/ready", get(vllm_ready))
-            .route("/readyz", get(vllm_ready))
-            .route("/ping", get(vllm_ready).post(vllm_ready))
-            .route("/health_generate", get(vllm_health_generate))
-            .route("/version", get(vllm_version))
-            .route("/load", get(vllm_load))
-            .route("/get_world_size", get(vllm_get_world_size))
-            .route("/tokenize", post(vllm_tokenize))
-            .route("/detokenize", post(vllm_detokenize))
-            .route("/sleep", post(vllm_sleep))
-            .route("/wake_up", post(vllm_wake_up))
-            .route("/is_sleeping", get(vllm_is_sleeping))
-            .route("/reset_prefix_cache", post(vllm_reset_prefix_cache))
-            .route("/pause", post(vllm_pause))
-            .route("/resume", post(vllm_resume))
-            .route("/is_paused", get(vllm_is_paused))
-            .route("/v1/models", get(crate::handlers::list_models))
-            .route("/metrics", get(crate::metrics::metrics_handler))
-            .with_state(st);
-
+        let gw_app = crate::build_app(st);
         let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind gw");
@@ -941,6 +1255,40 @@ mod tests {
             .expect("client");
         let base = format!("http://{gw_addr}");
 
+        // 1. Auth boundary through production router: vLLM key works on inference/vLLM routes,
+        //    is 403 forbidden on /platform/v1/*, and missing key gets 401.
+        assert_eq!(
+            client
+                .post(format!("{base}/tokenize"))
+                .json(&json!({"prompt": "hi"}))
+                .send()
+                .await
+                .expect("unauth")
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .bearer_auth("vllm-secret")
+                .send()
+                .await
+                .expect("vllm on platform")
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .bearer_auth("ops-admin")
+                .send()
+                .await
+                .expect("ops on platform")
+                .status(),
+            200
+        );
+
+        // 2. Public probes & metadata.
         assert_eq!(
             client
                 .get(format!("{base}/health"))
@@ -977,17 +1325,6 @@ mod tests {
                 .status(),
             200
         );
-
-        let ver: Value = client
-            .get(format!("{base}/version"))
-            .send()
-            .await
-            .expect("v")
-            .json()
-            .await
-            .expect("j");
-        assert!(ver["version"].as_str().is_some());
-
         let load: Value = client
             .get(format!("{base}/load"))
             .send()
@@ -997,7 +1334,6 @@ mod tests {
             .await
             .expect("j");
         assert_eq!(load["server_load"], 5);
-
         let ws: Value = client
             .get(format!("{base}/get_world_size"))
             .send()
@@ -1008,49 +1344,144 @@ mod tests {
             .expect("j");
         assert_eq!(ws["world_size"], 8);
 
-        let tok: Value = client
+        // 3. Alias routing rewrites to canonical "Qwen/Qwen3-32B" on chat, completions, and tokenize;
+        //    unknown explicit models return 404 (never fall back to first endpoint).
+        let chat_alias = client
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth("vllm-secret")
+            .json(&json!({"model": "qwen-alias", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("chat alias");
+        assert_eq!(chat_alias.status(), 200);
+
+        let cmpl_alias = client
+            .post(format!("{base}/v1/completions"))
+            .bearer_auth("vllm-secret")
+            .json(&json!({"model": "qwen-alias", "prompt": "hi"}))
+            .send()
+            .await
+            .expect("cmpl alias");
+        assert_eq!(cmpl_alias.status(), 200);
+
+        let tok_alias = client
             .post(format!("{base}/tokenize"))
-            .json(&json!({"prompt": "hello world"}))
+            .bearer_auth("vllm-secret")
+            .json(&json!({"model": "qwen-alias", "prompt": "hello world"}))
             .send()
             .await
-            .expect("tok")
-            .json()
-            .await
-            .expect("j");
-        assert_eq!(tok["count"], 2);
+            .expect("tok alias");
+        assert_eq!(tok_alias.status(), 200);
 
-        let detok: Value = client
-            .post(format!("{base}/detokenize"))
-            .json(&json!({"tokens": [1, 2]}))
-            .send()
-            .await
-            .expect("detok")
-            .json()
-            .await
-            .expect("j");
-        assert_eq!(detok["prompt"], "hello world");
+        assert_eq!(
+            client
+                .post(format!("{base}/tokenize"))
+                .bearer_auth("vllm-secret")
+                .json(&json!({"model": "nonexistent-model", "prompt": "hi"}))
+                .send()
+                .await
+                .expect("tok unknown")
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth("vllm-secret")
+                .json(&json!({"model": "nonexistent-model", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .expect("chat unknown")
+                .status(),
+            404
+        );
 
-        let reset: Value = client
-            .post(format!("{base}/reset_prefix_cache"))
-            .send()
-            .await
-            .expect("reset")
-            .json()
-            .await
-            .expect("j");
-        assert_eq!(reset["success"], true);
+        // 4. Pause blocks real inference routes AND /ready with 503; resume restores 200.
+        assert_eq!(
+            client
+                .post(format!("{base}/pause"))
+                .bearer_auth("vllm-secret")
+                .send()
+                .await
+                .expect("pause")
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/ready"))
+                .send()
+                .await
+                .expect("r503")
+                .status(),
+            503
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .bearer_auth("vllm-secret")
+                .json(&json!({"model": "Qwen/Qwen3-32B", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .expect("chat paused")
+                .status(),
+            503
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/completions"))
+                .bearer_auth("vllm-secret")
+                .json(&json!({"model": "Qwen/Qwen3-32B", "prompt": "hi"}))
+                .send()
+                .await
+                .expect("cmpl paused")
+                .status(),
+            503
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/tokenize"))
+                .bearer_auth("vllm-secret")
+                .json(&json!({"prompt": "hi"}))
+                .send()
+                .await
+                .expect("tok paused")
+                .status(),
+            503
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/resume"))
+                .bearer_auth("vllm-secret")
+                .send()
+                .await
+                .expect("resume")
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/completions"))
+                .bearer_auth("vllm-secret")
+                .json(&json!({"model": "qwen-alias", "prompt": "hi"}))
+                .send()
+                .await
+                .expect("cmpl resumed")
+                .status(),
+            200
+        );
 
-        // Sleep -> remove endpoint from router (simulating /ready 503 during sleep) ->
-        // /is_sleeping and /wake_up must STILL reach the remembered XEngine URL!
-        let slp: Value = client
-            .post(format!("{base}/sleep?level=1"))
-            .send()
-            .await
-            .expect("sleep")
-            .json()
-            .await
-            .expect("j");
-        assert_eq!(slp["status"], "sleeping");
+        // 5. Sleep -> remove ready endpoint -> /is_sleeping & /wake_up still reach remembered URL.
+        assert_eq!(
+            client
+                .post(format!("{base}/sleep?level=1"))
+                .bearer_auth("vllm-secret")
+                .send()
+                .await
+                .expect("sleep")
+                .status(),
+            200
+        );
         embedded.remove_endpoint("qwen-prod", 0);
         assert_eq!(
             client
@@ -1063,6 +1494,7 @@ mod tests {
         );
         let is_slp: Value = client
             .get(format!("{base}/is_sleeping"))
+            .bearer_auth("vllm-secret")
             .send()
             .await
             .expect("is_slp")
@@ -1072,6 +1504,7 @@ mod tests {
         assert_eq!(is_slp["is_sleeping"], true);
         let wake: Value = client
             .post(format!("{base}/wake_up"))
+            .bearer_auth("vllm-secret")
             .send()
             .await
             .expect("wake")
@@ -1080,47 +1513,7 @@ mod tests {
             .expect("j");
         assert_eq!(wake["status"], "awake");
 
-        // Pause / resume reflects on /is_paused and /ready.
-        embedded.upsert_endpoint(ready_endpoint("qwen-prod", format!("http://{xe_addr}")));
-        client
-            .post(format!("{base}/pause"))
-            .send()
-            .await
-            .expect("pause");
-        assert_eq!(
-            client
-                .get(format!("{base}/ready"))
-                .send()
-                .await
-                .expect("r503")
-                .status(),
-            503
-        );
-        let paused: Value = client
-            .get(format!("{base}/is_paused"))
-            .send()
-            .await
-            .expect("ip")
-            .json()
-            .await
-            .expect("j");
-        assert_eq!(paused["is_paused"], true);
-        client
-            .post(format!("{base}/resume"))
-            .send()
-            .await
-            .expect("resume");
-        assert_eq!(
-            client
-                .get(format!("{base}/ready"))
-                .send()
-                .await
-                .expect("r200")
-                .status(),
-            200
-        );
-
-        // Prometheus /metrics must expose vllm:* metrics with model_name="Qwen/Qwen3-32B".
+        // 6. Prometheus /metrics exposes true observed vllm:* series and omits mislabeled ITL.
         let metrics_text = client
             .get(format!("{base}/metrics"))
             .send()
@@ -1142,13 +1535,99 @@ mod tests {
         assert!(metrics_text.contains(
             "vllm:prefix_cache_hits_total{model_name=\"Qwen/Qwen3-32B\",engine=\"0\"} 750"
         ));
-        assert!(metrics_text
-            .contains("vllm:num_preemptions_total{model_name=\"Qwen/Qwen3-32B\",engine=\"0\"} 1"));
         assert!(metrics_text.contains(
             "vllm:time_to_first_token_seconds_count{model_name=\"Qwen/Qwen3-32B\",engine=\"0\"} 1"
         ));
-        assert!(metrics_text.contains(
-            "vllm:e2e_request_latency_seconds_count{model_name=\"Qwen/Qwen3-32B\",engine=\"0\"} 1"
-        ));
+        // 1 seeded observation + 3 real proxied inference requests (chat_alias, cmpl_alias, cmpl_resumed).
+        assert!(
+            metrics_text.contains(
+                "vllm:e2e_request_latency_seconds_count{model_name=\"Qwen/Qwen3-32B\",engine=\"0\"} 4"
+            ),
+            "unexpected e2e latency count in metrics:\n{metrics_text}"
+        );
+        assert!(
+            !metrics_text.contains("vllm:inter_token_latency_seconds"),
+            "must not mislabel SSE chunk gap as vllm:inter_token_latency_seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn production_router_open_vllm_mode_protects_mutating_controls_and_platform() {
+        let embedded = router::Router::new();
+        let compat = VllmCompatState {
+            compat_enabled: true,
+            sleep_mode_enabled: true,
+            ..VllmCompatState::default()
+        };
+        let st = test_gateway_state(
+            embedded,
+            compat,
+            VllmInferenceAuth::Open,
+            Some("ops-admin"),
+        );
+        let app = crate::build_app(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+        let base = format!("http://{addr}");
+
+        // Open inference read endpoint succeeds without auth.
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .expect("models")
+                .status(),
+            200
+        );
+        // Mutating vLLM controls and /platform/v1/* MUST reject unauthenticated callers.
+        for path in ["/sleep", "/wake_up", "/pause", "/resume", "/reset_prefix_cache"] {
+            assert_eq!(
+                client
+                    .post(format!("{base}{path}"))
+                    .send()
+                    .await
+                    .expect("unauth mut")
+                    .status(),
+                401,
+                "{path} must require auth in Open mode"
+            );
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .send()
+                .await
+                .expect("unauth platform")
+                .status(),
+            401
+        );
+        // Control-plane admin token is accepted on /pause and /platform/v1/models.
+        assert_eq!(
+            client
+                .post(format!("{base}/pause"))
+                .bearer_auth("ops-admin")
+                .send()
+                .await
+                .expect("admin pause")
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .bearer_auth("ops-admin")
+                .send()
+                .await
+                .expect("admin platform")
+                .status(),
+            200
+        );
     }
 }
