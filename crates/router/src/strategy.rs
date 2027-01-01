@@ -486,7 +486,16 @@ impl WorkloadAware {
         };
         let kv_cost = kv * cfg.kv_usage_weight + kv_tail;
 
-        prefill_cost + decode_cost + kv_cost + inflight_cost
+        // Multi-pool capacity bottleneck penalty: a replica with zero free sequence slots or
+        // zero allocatable cold tokens cannot immediately admit a new sequence even if its
+        // aggregate KV usage percentage looks low.
+        let capacity_penalty = match wl {
+            Some(w) if w.is_slot_exhausted() => cfg.kv_usage_weight * 8.0,
+            Some(w) if w.kv_allocatable_tokens == Some(0) => cfg.kv_usage_weight * 4.0,
+            _ => 0.0,
+        };
+
+        prefill_cost + decode_cost + kv_cost + inflight_cost + capacity_penalty
     }
 
     /// Resolve canonical `render_fingerprint` and whether a mismatch exists across candidates.

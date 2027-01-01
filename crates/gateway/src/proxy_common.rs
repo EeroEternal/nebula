@@ -7,9 +7,10 @@ use axum::{
 };
 use bytes::Bytes;
 use common::{
-    build_execution_context, inject_execution_context, parse_and_sanitize_inference_hint,
-    peek_json_model_field, reqwest_error_kind, Tenant, TenantDenyCode, UpstreamError,
-    UpstreamRequest, UpstreamResponse, HEADER_HINT_TRUSTED, HEADER_INFERENCE_HINT,
+    build_gateway_execution_context, inject_execution_context, parse_and_sanitize_inference_hint,
+    peek_json_model_field, reqwest_error_kind, sign_trusted_tenant_header, Tenant, TenantDenyCode,
+    UpstreamError, UpstreamRequest, UpstreamResponse, ENV_TRUSTED_PROXY_SECRET,
+    HEADER_HINT_TRUSTED, HEADER_INFERENCE_HINT, HEADER_TENANT_ID, HEADER_TENANT_SIG,
 };
 use meta::MetaStore;
 use serde_json::Value;
@@ -47,7 +48,14 @@ pub async fn prepare_upstream(
             .hint_received_total
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let mut ctx = build_execution_context(headers, auth.tenant_id.as_deref(), None);
+    let mut ctx = build_gateway_execution_context(headers, auth.tenant_id.as_deref(), None);
+    if st.auth.env.multi_tenant && ctx.tenant_id.is_none() {
+        st.metrics.record_tenant_deny("tenant_identity_missing");
+        return Err(common::auth::tenant_denied(
+            "tenant_identity_missing",
+            "multi-tenant mode requires an authenticated tenant identity",
+        ));
+    }
     if ctx.session_id.is_some() {
         st.metrics
             .record_session_extracted(common::SessionIdSource::PrimaryHeader);
@@ -191,6 +199,12 @@ pub async fn prepare_upstream(
         }
     }
     inject_execution_context(&mut outbound, &ctx);
+    let proxy_secret = std::env::var(ENV_TRUSTED_PROXY_SECRET).ok();
+    inject_trusted_tenant_signature(
+        &mut outbound,
+        ctx.tenant_id.as_deref(),
+        proxy_secret.as_deref(),
+    );
     common::telemetry::inject_trace_context(&mut outbound);
     let req_headers = to_reqwest_headers(&outbound);
 
@@ -868,7 +882,7 @@ pub async fn forward_embedded(
 }
 
 /// Enforce Gateway trust boundary on outbound headers and ExecutionContext:
-/// - Always strip client-supplied `x-nebula-internal-auth`
+/// - Always strip client-supplied `x-nebula-internal-auth`, `x-nebula-tenant-id`, and `x-nebula-tenant-sig`
 /// - Override `ctx.hint_trusted` with the authenticated `hint_trusted` role decision
 /// - Strip untrusted `x-nebula-inference-hint` and `x-nebula-priority` when `!hint_trusted`
 fn sanitize_outbound_trust_boundary(
@@ -877,6 +891,8 @@ fn sanitize_outbound_trust_boundary(
     hint_trusted: bool,
 ) {
     outbound.remove(HeaderName::from_static(common::HEADER_INTERNAL_AUTH));
+    outbound.remove(HeaderName::from_static(HEADER_TENANT_ID));
+    outbound.remove(HeaderName::from_static(HEADER_TENANT_SIG));
     ctx.hint_trusted = hint_trusted;
     if !hint_trusted {
         ctx.inference_hint = None;
@@ -890,6 +906,26 @@ fn sanitize_outbound_trust_boundary(
         HeaderName::from_static(HEADER_HINT_TRUSTED),
         HeaderValue::from_static(if hint_trusted { "1" } else { "0" }),
     );
+}
+
+fn inject_trusted_tenant_signature(
+    outbound: &mut HeaderMap,
+    tenant_id: Option<&str>,
+    proxy_secret: Option<&str>,
+) {
+    outbound.remove(HeaderName::from_static(HEADER_TENANT_SIG));
+    let (Some(tenant), Some(secret)) = (tenant_id, proxy_secret) else {
+        return;
+    };
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return;
+    }
+    if let Some(sig) = sign_trusted_tenant_header(secret.as_bytes(), tenant) {
+        if let Ok(val) = HeaderValue::from_str(&sig) {
+            outbound.insert(HeaderName::from_static(HEADER_TENANT_SIG), val);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -910,7 +946,7 @@ mod tests {
             HeaderValue::from_static("forged-secret"),
         );
 
-        let mut ctx = build_execution_context(&inbound, Some("tenant-a"), None);
+        let mut ctx = build_gateway_execution_context(&inbound, Some("tenant-a"), None);
         let mut outbound = inbound.clone();
         sanitize_outbound_trust_boundary(&mut outbound, &mut ctx, false);
         inject_execution_context(&mut outbound, &ctx);
@@ -943,7 +979,7 @@ mod tests {
             HeaderValue::from_static("forged-secret"),
         );
 
-        let mut ctx = build_execution_context(&inbound, Some("tenant-a"), None);
+        let mut ctx = build_gateway_execution_context(&inbound, Some("tenant-a"), None);
         let mut outbound = inbound.clone();
         sanitize_outbound_trust_boundary(&mut outbound, &mut ctx, true);
         inject_execution_context(&mut outbound, &ctx);
@@ -1365,5 +1401,76 @@ mod tests {
         run_case("/stop_no_done", 0, 1).await;
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_gateway_rejects_missing_identity_and_strips_spoofed_headers() {
+        use std::sync::Arc;
+
+        let store = Arc::new(meta::MetaStoreHandle::in_memory());
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut auth_cfg = crate::platform_auth::build_gateway_auth(store.clone());
+        auth_cfg.env.multi_tenant = true;
+        let st = AppState {
+            _noop: Arc::new(()),
+            router_base_url: String::new(),
+            router: None,
+            retry_max: 0,
+            retry_backoff_ms: 10,
+            stage_timing: false,
+            queues: None,
+            http: http.clone(),
+            upstream: Arc::new(common::ReqwestTransport::new(http)),
+            store,
+            auth: auth_cfg,
+            metrics: Arc::new(crate::metrics::Metrics::default()),
+            max_request_body_bytes: 1024 * 1024,
+            log_path: String::new(),
+            audit: None,
+            bff_url: String::new(),
+            tenant_admission: common::TenantAdmission::new(),
+            meta_snapshot: crate::sync::GatewayMetaSnapshot::new(),
+            response_state: Arc::new(crate::responses::ResponseStateStore::default()),
+            member_registry: None,
+            session_extract: common::SessionExtractConfig::default(),
+            vllm_compat: crate::vllm_compat::VllmCompatState::default(),
+        };
+
+        let mut spoofed = HeaderMap::new();
+        spoofed.insert(HEADER_TENANT_ID, HeaderValue::from_static("victim"));
+        spoofed.insert(HEADER_TENANT_SIG, HeaderValue::from_static("v1=forged"));
+        let unauth_tenant = AuthContext {
+            role: common::auth::Role::Viewer,
+            tenant_id: None,
+            principal: "unbound-token".into(),
+        };
+        let body = serde_json::json!({"model": "ds41", "messages": []});
+        let err = prepare_upstream_from_json(&st, &unauth_tenant, &spoofed, &body, None, None)
+            .await
+            .err()
+            .expect("multi-tenant mode must fail closed when auth.tenant_id is None");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Trust boundary strips spoofed headers and signs authenticated tenant_id.
+        let mut outbound = spoofed.clone();
+        let mut ctx = build_gateway_execution_context(&spoofed, Some("acme"), None);
+        sanitize_outbound_trust_boundary(&mut outbound, &mut ctx, false);
+        assert!(outbound.get(HEADER_TENANT_ID).is_none());
+        assert!(outbound.get(HEADER_TENANT_SIG).is_none());
+        inject_execution_context(&mut outbound, &ctx);
+        inject_trusted_tenant_signature(&mut outbound, ctx.tenant_id.as_deref(), Some("secret-1"));
+        assert_eq!(
+            outbound.get(HEADER_TENANT_ID).and_then(|v| v.to_str().ok()),
+            Some("acme")
+        );
+        let sig = outbound
+            .get(HEADER_TENANT_SIG)
+            .and_then(|v| v.to_str().ok())
+            .expect("signed header");
+        assert!(common::verify_trusted_tenant_header(
+            b"secret-1",
+            "acme",
+            sig
+        ));
     }
 }

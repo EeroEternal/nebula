@@ -16,6 +16,14 @@ pub struct ModelCapacityRow {
     pub pending_total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avg_kv_usage: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_kv_allocatable_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_sequence_slots_free: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_kv_pages_evictable: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_dram_kv_blocks_occupied: Option<u64>,
     pub replica_gap: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
@@ -116,6 +124,34 @@ pub fn build_capacity_snapshot(
             ));
         }
 
+        let sum_opt = |f: fn(&crate::endpoint::WorkloadSnapshot) -> Option<u64>| -> Option<u64> {
+            let vals: Vec<u64> = model_stats
+                .iter()
+                .filter_map(|s| s.workload.as_ref().and_then(f))
+                .collect();
+            (!vals.is_empty()).then(|| vals.into_iter().fold(0u64, u64::saturating_add))
+        };
+        let total_kv_allocatable_tokens = sum_opt(|w| w.kv_allocatable_tokens);
+        let total_sequence_slots_free = sum_opt(|w| w.sequence_slots_free);
+        let total_kv_pages_evictable = sum_opt(|w| w.kv_pages_evictable);
+        let total_dram_kv_blocks_occupied = sum_opt(|w| w.dram_kv_blocks_occupied);
+        let total_restore_errors = sum_opt(|w| w.kv_restore_errors_total).unwrap_or(0);
+        if total_sequence_slots_free == Some(0) {
+            hints.push(
+                "sequence_slots_exhausted: total_sequence_slots_free=0 — new sequences will queue even if KV usage appears low".into(),
+            );
+        }
+        if total_kv_allocatable_tokens == Some(0) {
+            hints.push(
+                "kv_allocatable_tokens_exhausted: total_kv_allocatable_tokens=0 — cold requests cannot be admitted without eviction or more replicas".into(),
+            );
+        }
+        if total_restore_errors > 0 {
+            hints.push(format!(
+                "kv_restore_errors_detected: total_restore_errors={total_restore_errors} — inspect DRAM/Shared L2 backend health"
+            ));
+        }
+
         models.push(ModelCapacityRow {
             model_uid: dep.model_uid.clone(),
             desired_state: desired_state.into(),
@@ -124,6 +160,10 @@ pub fn build_capacity_snapshot(
             unhealthy_replicas: unhealthy,
             pending_total,
             avg_kv_usage,
+            total_kv_allocatable_tokens,
+            total_sequence_slots_free,
+            total_kv_pages_evictable,
+            total_dram_kv_blocks_occupied,
             replica_gap,
             hints,
         });
@@ -204,5 +244,46 @@ mod tests {
             .hints
             .iter()
             .any(|h| h.contains("avg_kv_usage=0.92")));
+    }
+
+    #[test]
+    fn capacity_snapshot_surfaces_slot_exhaustion_and_restore_errors() {
+        let wl = crate::endpoint::WorkloadSnapshot {
+            kv_allocatable_tokens: Some(32768),
+            sequence_slots_free: Some(0),
+            kv_pages_evictable: Some(120),
+            dram_kv_blocks_occupied: Some(42),
+            kv_restore_errors_total: Some(2),
+            ..Default::default()
+        };
+        let stats = vec![EndpointStats {
+            model_uid: "m1".into(),
+            replica_id: 0,
+            last_updated_ms: 100,
+            pending_requests: Some(2),
+            load_observation: crate::endpoint::LoadObservation::Fresh,
+            waiting_requests: Some(0),
+            running_requests: Some(2),
+            prefix_cache_hit_rate: None,
+            prompt_cache_hit_rate: None,
+            kv_cache_usage: Some(0.35),
+            prefix_cache_queries_total: None,
+            num_preemptions_total: None,
+            workload: Some(wl),
+        }];
+        let snap = build_capacity_snapshot(&[dep("m1", 1)], &[], &stats, &[], 1, 0, 100);
+        let row = &snap.models[0];
+        assert_eq!(row.total_kv_allocatable_tokens, Some(32768));
+        assert_eq!(row.total_sequence_slots_free, Some(0));
+        assert_eq!(row.total_kv_pages_evictable, Some(120));
+        assert_eq!(row.total_dram_kv_blocks_occupied, Some(42));
+        assert!(row
+            .hints
+            .iter()
+            .any(|h| h.contains("sequence_slots_exhausted")));
+        assert!(row
+            .hints
+            .iter()
+            .any(|h| h.contains("kv_restore_errors_detected")));
     }
 }

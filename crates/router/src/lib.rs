@@ -772,7 +772,23 @@ impl Router {
                         .iter()
                         .find(|c| c.endpoint.replica_id == anchor.replica_id)
                     {
-                        let anchor_can_stick = if cand.observation.is_trustworthy() {
+                        let anchor_slot_exhausted = cand
+                            .stats
+                            .and_then(|s| s.workload.as_ref())
+                            .is_some_and(|w| w.is_slot_exhausted())
+                            && candidates.iter().any(|other| {
+                                other.endpoint.replica_id != cand.endpoint.replica_id
+                                    && other.observation.is_trustworthy()
+                                    && other
+                                        .stats
+                                        .and_then(|s| s.workload.as_ref())
+                                        .and_then(|w| w.sequence_slots_free)
+                                        .is_some_and(|free| free > 0)
+                            });
+
+                        let anchor_can_stick = if anchor_slot_exhausted {
+                            false
+                        } else if cand.observation.is_trustworthy() {
                             let min_pending = candidates
                                 .iter()
                                 .filter_map(|c| {
@@ -1410,5 +1426,85 @@ mod tests {
         router_srv.abort();
         srv_a.abort();
         srv_b.abort();
+    }
+
+    #[test]
+    fn workload_aware_and_session_affinity_avoid_slot_exhausted_replica() {
+        let router = Router::with_strategy(Box::new(crate::strategy::WorkloadAware::with_config(
+            crate::strategy::WorkloadCostConfig::default(),
+        )));
+        router.upsert_endpoint(ready_ep("m1", 0, 8000));
+        router.upsert_endpoint(ready_ep("m1", 1, 8001));
+
+        let now = now_ms();
+        // Replica 0 has low KV usage (0.35) but zero free sequence slots;
+        // Replica 1 has higher KV usage (0.75) but 32 free sequence slots.
+        router.upsert_stats(EndpointStats {
+            model_uid: "m1".into(),
+            replica_id: 0,
+            last_updated_ms: now,
+            pending_requests: Some(2),
+            load_observation: LoadObservation::Fresh,
+            waiting_requests: Some(0),
+            running_requests: Some(2),
+            prefix_cache_hit_rate: None,
+            prompt_cache_hit_rate: None,
+            kv_cache_usage: Some(0.35),
+            prefix_cache_queries_total: None,
+            num_preemptions_total: None,
+            workload: Some(WorkloadSnapshot {
+                sequence_slots_capacity: Some(64),
+                sequence_slots_free: Some(0),
+                kv_allocatable_tokens: Some(65536),
+                ..Default::default()
+            }),
+        });
+        router.upsert_stats(EndpointStats {
+            model_uid: "m1".into(),
+            replica_id: 1,
+            last_updated_ms: now,
+            pending_requests: Some(2),
+            load_observation: LoadObservation::Fresh,
+            waiting_requests: Some(0),
+            running_requests: Some(2),
+            prefix_cache_hit_rate: None,
+            prompt_cache_hit_rate: None,
+            kv_cache_usage: Some(0.75),
+            prefix_cache_queries_total: None,
+            num_preemptions_total: None,
+            workload: Some(WorkloadSnapshot {
+                sequence_slots_capacity: Some(64),
+                sequence_slots_free: Some(32),
+                kv_allocatable_tokens: Some(65536),
+                ..Default::default()
+            }),
+        });
+
+        let ctx = ExecutionContext {
+            request_id: "req-cap-1".into(),
+            session_id: Some("sess-cap".into()),
+            tenant_id: Some("tenant-a".into()),
+            priority: None,
+            deadline_ms: None,
+            budget_tokens: None,
+            pinned_replica_id: None,
+            inference_hint: None,
+            hint_trusted: false,
+        };
+        // WorkloadAware must pick Replica 1 even though Replica 0 has lower KV usage.
+        let picked = router.route(&ctx, "m1", None).expect("route");
+        assert_eq!(picked.replica_id, 1);
+
+        // Even if a session anchor was pinned on Replica 0, slot exhaustion triggers spillover to Replica 1.
+        router.sessions.insert(
+            "tenant-a:m1:sess-cap".into(),
+            SessionAnchor {
+                replica_id: 0,
+                expires_at_ms: now + 60_000,
+            },
+        );
+        let spilled = router.route(&ctx, "m1", None).expect("spillover route");
+        assert_eq!(spilled.replica_id, 1);
+        assert!(router.session_affinity_spillover_total() >= 1);
     }
 }
