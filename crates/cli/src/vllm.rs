@@ -582,14 +582,42 @@ enum XEngineArgAction {
     ClearFlag { canonical_key: String },
 }
 
-fn merge_xengine_args(model_dir: &str, layers: &[&[XEngineArgAction]]) -> Vec<String> {
+const SPECULATIVE_ALL_DEPENDENT_FLAGS: &[&str] = &[
+    "--num-speculative-tokens",
+    "--max-spec-batch-size",
+    "--spec-high-batch-threshold",
+    "--spec-high-batch-tokens",
+    "--spec-adaptive-policy",
+    "--spec-adaptive-approval-registry",
+    "--spec-adaptive-actual-wheel",
+    "--prompt-lookup-max",
+    "--prompt-lookup-min",
+    "--spec-greedy-only",
+    "--spec-mixed-prefill",
+];
+
+const SPECULATIVE_NGRAM_ONLY_FLAGS: &[&str] = &["--prompt-lookup-max", "--prompt-lookup-min"];
+
+fn merge_xengine_args(model_dir: &str, layers: &[&ParsedLayer]) -> Vec<String> {
     let mut entries: Vec<(String, Vec<String>)> = vec![(
         "--model-dir".to_owned(),
         vec!["--model-dir".to_owned(), model_dir.to_owned()],
     )];
 
     for layer in layers {
-        for action in *layer {
+        if let Some(ref method) = layer.speculative_method {
+            if method == "none" {
+                entries.retain(|(existing, _)| {
+                    !SPECULATIVE_ALL_DEPENDENT_FLAGS.contains(&existing.as_str())
+                });
+            } else if method != "ngram" {
+                entries.retain(|(existing, _)| {
+                    !SPECULATIVE_NGRAM_ONLY_FLAGS.contains(&existing.as_str())
+                });
+            }
+        }
+
+        for action in &layer.xengine_args {
             match action {
                 XEngineArgAction::SetValue { flag, value } => {
                     let key = flag.clone();
@@ -666,6 +694,12 @@ fn parse_kv_events_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Result<
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
     if !enabled {
+        out.push(XEngineArgAction::ClearFlag {
+            canonical_key: "--kv-events-endpoint".to_owned(),
+        });
+        out.push(XEngineArgAction::ClearFlag {
+            canonical_key: "--kv-events-topic".to_owned(),
+        });
         return Ok(());
     }
     if let Some(endpoint) = obj.get("endpoint").and_then(serde_json::Value::as_str) {
@@ -681,7 +715,11 @@ fn parse_kv_events_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Result<
     Ok(())
 }
 
-fn parse_speculative_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Result<(), String> {
+fn parse_speculative_config(
+    raw: &str,
+    out: &mut Vec<XEngineArgAction>,
+    speculative_method: &mut Option<String>,
+) -> Result<(), String> {
     let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid JSON for --speculative-config: {e}"))?;
     let Some(obj) = val.as_object() else {
@@ -698,6 +736,7 @@ fn parse_speculative_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Resul
                 ));
             }
         };
+        *speculative_method = Some(mapped.to_owned());
         push_kv_flag(out, "--speculative-method", mapped.to_owned());
     }
     if let Some(n) = obj
@@ -717,6 +756,49 @@ fn parse_speculative_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Resul
         .and_then(serde_json::Value::as_u64)
     {
         push_kv_flag(out, "--prompt-lookup-min", min_k.to_string());
+    }
+    Ok(())
+}
+
+fn validate_layer_speculative_consistency(layer: &ParsedLayer) -> Result<(), String> {
+    let Some(ref method) = layer.speculative_method else {
+        return Ok(());
+    };
+    let forbidden: &[&str] = if method == "none" {
+        SPECULATIVE_ALL_DEPENDENT_FLAGS
+    } else if method != "ngram" {
+        SPECULATIVE_NGRAM_ONLY_FLAGS
+    } else {
+        return Ok(());
+    };
+
+    // Track net active flags set within this layer (so a later ClearFlag in the same layer clears an earlier Set).
+    let mut active: Vec<String> = Vec::new();
+    for action in &layer.xengine_args {
+        match action {
+            XEngineArgAction::SetValue { flag, .. } => {
+                if !active.contains(flag) {
+                    active.push(flag.clone());
+                }
+            }
+            XEngineArgAction::SetBool { flag } => {
+                let key = canonical_xengine_flag_key(flag).to_owned();
+                if !active.contains(&key) {
+                    active.push(key);
+                }
+            }
+            XEngineArgAction::ClearFlag { canonical_key } => {
+                active.retain(|existing| existing != canonical_key);
+            }
+        }
+    }
+
+    for flag in &active {
+        if forbidden.contains(&flag.as_str()) {
+            return Err(format!(
+                "`{flag}` is incompatible with `--speculative-method {method}` in the same configuration layer"
+            ));
+        }
     }
     Ok(())
 }
@@ -785,6 +867,7 @@ struct ParsedLayer {
     enable_sleep_mode: Option<bool>,
     world_size: Option<u32>,
     xengine_backend: Option<String>,
+    speculative_method: Option<String>,
     xengine_args: Vec<XEngineArgAction>,
     ignored_flags: Vec<String>,
 }
@@ -939,7 +1022,17 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
             }
             "--speculative-config" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
-                parse_speculative_config(&raw, &mut layer.xengine_args)?;
+                parse_speculative_config(
+                    &raw,
+                    &mut layer.xengine_args,
+                    &mut layer.speculative_method,
+                )?;
+            }
+            "--speculative-method" => {
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                let normalized = raw.trim().to_ascii_lowercase();
+                layer.speculative_method = Some(normalized.clone());
+                push_kv_flag(&mut layer.xengine_args, "--speculative-method", normalized);
             }
             "--enable-lora" | "--headless" | "--grpc" => {
                 let enabled = parse_optional_bool_inline(flag, inline)?;
@@ -995,6 +1088,7 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
         }
         idx += 1;
     }
+    validate_layer_speculative_consistency(&layer)?;
     Ok(layer)
 }
 
@@ -1096,15 +1190,7 @@ pub fn parse_vllm_serve_args_with_env(
         Vec::new()
     };
 
-    let final_xengine_args = merge_xengine_args(
-        &model_dir,
-        &[
-            &env_yaml.xengine_args,
-            &env_extra.xengine_args,
-            &cli_yaml.xengine_args,
-            &cli.xengine_args,
-        ],
-    );
+    let final_xengine_args = merge_xengine_args(&model_dir, &layers);
 
     let mut ignored_flags = Vec::new();
     for layer in &layers {
@@ -1667,6 +1753,141 @@ mod tests {
             assert!(
                 parse_vllm_serve_args(&bad, None).is_err(),
                 "expected fail-closed error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn higher_layer_kv_events_disable_and_speculative_method_changes_clear_lower_layer_deps() {
+        // 1. Disabling kv events in a higher layer clears both endpoint and topic from lower layers.
+        let kv_disabled = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/m",
+                "--kv-events-config",
+                r#"{"enable_kv_cache_events":false}"#,
+            ]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--kv-events-endpoint tcp://127.0.0.1:5557 --kv-events-topic old",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("disabling kv events should clear lower-layer endpoint/topic");
+        assert!(!kv_disabled
+            .xengine_args
+            .iter()
+            .any(|a| a == "--kv-events-endpoint" || a == "--kv-events-topic"));
+
+        // 2. Disabling speculative decoding (`method: none`) in a higher layer clears all lower-layer
+        //    speculative-dependent flags so xe-server never rejects startup.
+        let spec_disabled = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--speculative-config", r#"{"method":"none"}"#]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--speculative-method ngram --num-speculative-tokens 2 \
+                     --prompt-lookup-max 4 --prompt-lookup-min 2 \
+                     --max-spec-batch-size 16 --spec-high-batch-threshold 8 \
+                     --spec-high-batch-tokens 1 --spec-adaptive-policy /opt/p.json \
+                     --spec-greedy-only --spec-mixed-prefill",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("speculative method=none should clear all lower-layer dependent flags");
+        assert!(spec_disabled
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--speculative-method", "none"]));
+        for dep in SPECULATIVE_ALL_DEPENDENT_FLAGS {
+            assert!(
+                !spec_disabled.xengine_args.iter().any(|a| a == dep),
+                "stale dependent flag `{dep}` remained after method=none"
+            );
+        }
+
+        // 3. Switching from ngram (lower layer) to mtp (higher layer) clears ngram-only lookup flags
+        //    while applying the higher layer's mtp token width.
+        let spec_switched = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/m",
+                "--speculative-config",
+                r#"{"method":"mtp","num_speculative_tokens":3}"#,
+            ]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--speculative-method ngram --num-speculative-tokens 2 \
+                     --prompt-lookup-max 5 --prompt-lookup-min 2 --spec-greedy-only",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("switching ngram -> mtp should clear ngram-only lookup flags");
+        assert!(spec_switched
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--speculative-method", "mtp"]));
+        assert!(spec_switched
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--num-speculative-tokens", "3"]));
+        assert!(!spec_switched
+            .xengine_args
+            .iter()
+            .any(|a| a == "--prompt-lookup-max" || a == "--prompt-lookup-min"));
+        assert!(spec_switched
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+
+        // 4. Native `--speculative-method none` on CLI also clears lower-layer speculative deps.
+        let native_disabled = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--speculative-method", "none"]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("--speculative-method mtp --num-speculative-tokens 3"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("native --speculative-method none should clear lower-layer deps");
+        assert!(native_disabled
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--speculative-method", "none"]));
+        assert!(!native_disabled
+            .xengine_args
+            .iter()
+            .any(|a| a == "--num-speculative-tokens"));
+
+        // 5. Same-layer contradictions fail closed rather than silently dropping flags.
+        for bad in [
+            s(&[
+                "/m",
+                "--speculative-config",
+                r#"{"method":"none","num_speculative_tokens":2}"#,
+            ]),
+            s(&[
+                "/m",
+                "--speculative-config",
+                r#"{"method":"mtp","prompt_lookup_max":4}"#,
+            ]),
+            s(&[
+                "/m",
+                "--speculative-method",
+                "none",
+                "--num-speculative-tokens",
+                "2",
+            ]),
+            s(&[
+                "/m",
+                "--speculative-method",
+                "mtp",
+                "--prompt-lookup-max",
+                "4",
+            ]),
+        ] {
+            assert!(
+                parse_vllm_serve_args(&bad, None).is_err(),
+                "expected same-layer conflict error for {bad:?}"
             );
         }
     }
