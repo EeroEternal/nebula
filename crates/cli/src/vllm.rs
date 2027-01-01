@@ -17,7 +17,7 @@ Common options:\n\
   --served-model-name NAME [...]    Exposed model name(s) on /v1/models\n\
   --host IP                         Gateway bind address (default: 0.0.0.0)\n\
   --port PORT                       Gateway bind port (default: 8000)\n\
-  --api-key KEY                     Optional Bearer token (or VLLM_API_KEY)\n\
+  --api-key KEY                     Optional Bearer token for vLLM inference paths (or VLLM_API_KEY)\n\
   -tp, --tensor-parallel-size N     Mapped to XEngine --world-size\n\
   -dp, --data-parallel-size N       Mapped to XEngine --attention-dp-width\n\
   --gpu-memory-utilization F        KV page calibration factor\n\
@@ -72,17 +72,7 @@ pub async fn dispatch_vllm_argv(args: &[String]) -> CliResult {
             println!("{VLLM_COMPAT_VERSION}");
             Ok(())
         }
-        "serve" => {
-            let rest = &args[1..];
-            if rest.iter().any(|a| a == "-h" || a == "--help") {
-                print!("{VLLM_USAGE}");
-                return Ok(());
-            }
-            let plan = parse_vllm_serve_args(rest, std::env::var("VLLM_API_KEY").ok().as_deref())
-                .map_err(CliError::general)?;
-            run_vllm_serve(plan).await
-        }
-        "api-server" => {
+        "serve" | "api-server" => {
             let rest = &args[1..];
             if rest.iter().any(|a| a == "-h" || a == "--help") {
                 print!("{VLLM_USAGE}");
@@ -103,6 +93,39 @@ fn find_ephemeral_loopback_port() -> CliResult<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+fn write_vllm_health_descriptor(
+    health_path: &Path,
+    gateway_url: &str,
+    engine_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+) -> CliResult {
+    let payload = serde_json::json!({
+        "gateway_url": gateway_url,
+        "engine_url": engine_url,
+        "model": model,
+        "api_key": api_key,
+    });
+    let serialized = serde_json::to_vec(&payload)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(health_path)?;
+        f.write_all(&serialized)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(health_path, serialized)?;
+    }
+    Ok(())
+}
+
 async fn run_vllm_serve(plan: VllmServePlan) -> CliResult {
     for flag in &plan.ignored_flags {
         tracing::info!(flag = %flag, "accepted vLLM compatibility flag as no-op for XEngine");
@@ -112,26 +135,18 @@ async fn run_vllm_serve(plan: VllmServePlan) -> CliResult {
     let scheduler_port = find_ephemeral_loopback_port()?;
     let engine_port = find_ephemeral_loopback_port()?;
 
-    // Configure Gateway auth to match vLLM semantics:
-    // - explicit --api-key / VLLM_API_KEY => Bearer auth enabled
-    // - omitted => unauthenticated open access (matching upstream vllm serve)
-    let auth_disabled = plan.api_keys.is_empty();
-    if !auth_disabled {
-        let mut entries = Vec::with_capacity(plan.api_keys.len());
-        for key in &plan.api_keys {
-            if key.contains(':') || key.contains(',') {
-                return Err(CliError::general(
-                    "vLLM --api-key values containing ':' or ',' are not supported by Nebula token format",
-                ));
-            }
-            entries.push(format!("{key}:admin"));
-        }
-        std::env::set_var("NEBULA_AUTH_TOKENS", entries.join(","));
-        std::env::remove_var("NEBULA_AUTH_DISABLED");
-        std::env::remove_var("NEBULA_DEV_AUTH_DISABLED");
+    // Isolate vLLM inference auth from Nebula `/platform/v1/*` control-plane auth:
+    // NEVER set `NEBULA_AUTH_DISABLED=1` and NEVER write admin keys into `NEBULA_AUTH_TOKENS`.
+    // Gateway reads `NEBULA_VLLM_COMPAT=1` + `NEBULA_VLLM_API_KEYS` strictly for vLLM facade paths,
+    // leaving `/platform/v1/*` protected by existing `NEBULA_AUTH_TOKENS` / MetaStore API keys.
+    std::env::set_var("NEBULA_VLLM_COMPAT", "1");
+    if plan.api_keys.is_empty() {
+        std::env::remove_var("NEBULA_VLLM_API_KEYS");
+    } else {
+        let encoded = serde_json::to_string(&plan.api_keys)?;
+        std::env::set_var("NEBULA_VLLM_API_KEYS", encoded);
     }
 
-    std::env::set_var("NEBULA_VLLM_COMPAT", "1");
     if plan.enable_sleep_mode {
         std::env::set_var("NEBULA_VLLM_ENABLE_SLEEP_MODE", "1");
     } else {
@@ -148,17 +163,35 @@ async fn run_vllm_serve(plan: VllmServePlan) -> CliResult {
     }
 
     let engine_url = format!("http://127.0.0.1:{engine_port}");
+    std::env::set_var("NEBULA_VLLM_ENGINE_URL", &engine_url);
+
+    let health_file_path = std::env::var("NEBULA_VLLM_HEALTH_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(ref path) = health_file_path {
+        let probe_host = serve_cmd::probe_host_for_bind(&plan.host);
+        let gateway_url = format!("http://{probe_host}:{}", plan.port);
+        write_vllm_health_descriptor(
+            path,
+            &gateway_url,
+            &engine_url,
+            &plan.served_model_name,
+            plan.api_keys.first().map(String::as_str),
+        )?;
+    }
+
     let stack = serve_cmd::run_up_with_options(serve_cmd::UpOptions {
         data_dir: None,
         meta_port,
         scheduler_port,
         gateway_host: plan.host.clone(),
         gateway_port: plan.port,
-        auth_disabled,
+        auth_disabled: false,
         xengine: Some((engine_url, plan.served_model_name.clone())),
         allow_slash_model_name: true,
     });
-    xengine::run_local_on_port(
+    let res = xengine::run_local_on_port(
         engine_port,
         &plan.served_model_name,
         &plan.xengine_args,
@@ -166,10 +199,14 @@ async fn run_vllm_serve(plan: VllmServePlan) -> CliResult {
         true,
         stack,
     )
-    .await
+    .await;
+    if let Some(ref path) = health_file_path {
+        let _ = std::fs::remove_file(path);
+    }
+    res
 }
 
-/// Flags from upstream vLLM that carry no separate value and are safe no-ops on XEngine.
+/// Flags from upstream vLLM that carry no separate value and are genuinely harmless no-ops on XEngine.
 const IGNORED_BOOL_FLAGS: &[&str] = &[
     "--trust-remote-code",
     "--no-trust-remote-code",
@@ -194,51 +231,60 @@ const IGNORED_BOOL_FLAGS: &[&str] = &[
     "--use-v2-block-manager",
 ];
 
-/// Flags from upstream vLLM that take one argument and are safe no-ops on XEngine.
+/// Flags from upstream vLLM that take one value and are harmless operational no-ops on XEngine.
+/// Security-sensitive (TLS) and output/template/tokenizer-altering flags are intentionally
+/// NOT listed here and fail closed in `parse_layer`.
 const IGNORED_VALUE_FLAGS: &[&str] = &[
-    "--dtype",
-    "--quantization",
-    "-q",
-    "--load-format",
-    "--tool-call-parser",
-    "--reasoning-parser",
-    "--chat-template",
-    "--chat-template-content-format",
     "--uvicorn-log-level",
-    "--generation-config",
-    "--override-generation-config",
     "--download-dir",
-    "--revision",
-    "--code-revision",
-    "--tokenizer",
-    "--tokenizer-revision",
-    "--seed",
     "--swap-space",
     "--cpu-offload-gb",
     "--distributed-executor-backend",
     "--scheduling-policy",
     "--preemption-mode",
     "--num-scheduler-steps",
-    "--max-logprobs",
-    "--limit-mm-per-prompt",
-    "--mm-processor-kwargs",
     "--compilation-config",
     "-O",
     "--attention-backend",
     "--api-server-count",
     "-asc",
+    "--max-num-partial-prefills",
+    "--long-prefill-token-threshold",
+    "--enable-metrics",
+    "--dtype",
+    "--quantization",
+    "-q",
+    "--load-format",
+    "--tool-call-parser",
+    "--reasoning-parser",
+    "--max-logprobs",
+    "--limit-mm-per-prompt",
+    "--mm-processor-kwargs",
+    "--seed",
+];
+
+/// Flags that alter transport security (TLS) or model tokenization/templating/output semantics
+/// and MUST fail closed rather than being silently ignored.
+const UNSUPPORTED_SECURITY_OR_SEMANTIC_VALUE_FLAGS: &[&str] = &[
+    "--ssl-keyfile",
+    "--ssl-certfile",
+    "--ssl-ca-certs",
+    "--ssl-cert-reqs",
+    "--tokenizer",
+    "--tokenizer-revision",
+    "--chat-template",
+    "--chat-template-content-format",
+    "--default-chat-template-kwargs",
+    "--override-generation-config",
+    "--generation-config",
+    "--hf-overrides",
+    "--revision",
+    "--code-revision",
     "--response-role",
     "--root-path",
     "--allowed-origins",
     "--allowed-methods",
     "--allowed-headers",
-    "--ssl-keyfile",
-    "--ssl-certfile",
-    "--max-num-partial-prefills",
-    "--long-prefill-token-threshold",
-    "--enable-metrics",
-    "--hf-overrides",
-    "--default-chat-template-kwargs",
 ];
 
 /// Native XEngine value flags allowed through unchanged for mixed/power-user launches.
@@ -467,46 +513,27 @@ fn append_api_keys(raw: &str, target: &mut Vec<String>) {
     }
 }
 
-/// Parse vLLM `serve` / `api_server` CLI arguments into a concrete [`VllmServePlan`].
-pub fn parse_vllm_serve_args(
-    raw_args: &[String],
-    env_api_key: Option<&str>,
-) -> Result<VllmServePlan, String> {
-    // Expand `--config <yaml>` first so explicit CLI args override YAML defaults.
-    let mut expanded: Vec<String> = Vec::new();
-    let mut cli_tail: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < raw_args.len() {
-        let (flag, inline) = split_flag_and_inline_value(&raw_args[i]);
-        if flag == "--config" {
-            let cfg_path = take_value(flag, inline, raw_args, &mut i)?;
-            expanded.extend(expand_yaml_config_args(&PathBuf::from(cfg_path))?);
-        } else {
-            cli_tail.push(raw_args[i].clone());
-        }
-        i += 1;
-    }
-    expanded.extend(cli_tail);
+#[derive(Default)]
+struct ParsedLayer {
+    host: Option<String>,
+    port: Option<u16>,
+    model_dir: Option<String>,
+    served_names: Vec<String>,
+    api_keys: Vec<String>,
+    enable_sleep_mode: Option<bool>,
+    world_size: Option<u32>,
+    xengine_args: Vec<String>,
+    ignored_flags: Vec<String>,
+}
 
-    let mut host = "0.0.0.0".to_owned();
-    let mut port: u16 = 8000;
-    let mut model_dir: Option<String> = None;
-    let mut served_names: Vec<String> = Vec::new();
-    let mut api_keys: Vec<String> = Vec::new();
-    let mut enable_sleep_mode = false;
-    let mut world_size: Option<u32> = None;
-    let mut xengine_args: Vec<String> = Vec::new();
-    let mut ignored_flags: Vec<String> = Vec::new();
-    let ignore_unknown = std::env::var("NEBULA_VLLM_IGNORE_UNKNOWN_ARGS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-
+fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, String> {
+    let mut layer = ParsedLayer::default();
     let mut idx = 0;
-    while idx < expanded.len() {
-        let token = &expanded[idx];
+    while idx < tokens.len() {
+        let token = &tokens[idx];
         if !token.starts_with('-') {
-            if model_dir.is_none() {
-                model_dir = Some(token.clone());
+            if layer.model_dir.is_none() {
+                layer.model_dir = Some(token.clone());
                 idx += 1;
                 continue;
             }
@@ -516,27 +543,28 @@ pub fn parse_vllm_serve_args(
         let (flag, inline) = split_flag_and_inline_value(token);
         match flag {
             "--model" | "-m" | "--model-dir" => {
-                model_dir = Some(take_value(flag, inline, &expanded, &mut idx)?);
+                layer.model_dir = Some(take_value(flag, inline, tokens, &mut idx)?);
             }
             "--host" => {
-                host = take_value(flag, inline, &expanded, &mut idx)?;
+                layer.host = Some(take_value(flag, inline, tokens, &mut idx)?);
             }
             "--port" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                port = raw
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                let parsed = raw
                     .parse::<u16>()
                     .map_err(|_| format!("invalid --port `{raw}`"))?;
+                layer.port = Some(parsed);
             }
             "--served-model-name" => {
-                let first = take_value(flag, inline, &expanded, &mut idx)?;
+                let first = take_value(flag, inline, tokens, &mut idx)?;
                 for part in first.split(',') {
                     let trimmed = part.trim();
                     if !trimmed.is_empty() {
-                        served_names.push(trimmed.to_owned());
+                        layer.served_names.push(trimmed.to_owned());
                     }
                 }
                 if inline.is_none() {
-                    while let Some(next) = expanded.get(idx + 1) {
+                    while let Some(next) = tokens.get(idx + 1) {
                         if next.starts_with('-') {
                             break;
                         }
@@ -544,118 +572,132 @@ pub fn parse_vllm_serve_args(
                         for part in next.split(',') {
                             let trimmed = part.trim();
                             if !trimmed.is_empty() {
-                                served_names.push(trimmed.to_owned());
+                                layer.served_names.push(trimmed.to_owned());
                             }
                         }
                     }
                 }
             }
             "--api-key" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                append_api_keys(&raw, &mut api_keys);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                append_api_keys(&raw, &mut layer.api_keys);
             }
             "--tensor-parallel-size" | "-tp" | "--world-size" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
                 let n: u32 = raw.parse().map_err(|_| format!("invalid {flag} `{raw}`"))?;
                 if n == 0 {
                     return Err(format!("{flag} must be >= 1"));
                 }
-                world_size = Some(n);
-                push_kv_flag(&mut xengine_args, "--world-size", n.to_string());
+                layer.world_size = Some(n);
+                push_kv_flag(&mut layer.xengine_args, "--world-size", n.to_string());
             }
             "--data-parallel-size" | "-dp" | "--attention-dp-width" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
                 let n: u32 = raw.parse().map_err(|_| format!("invalid {flag} `{raw}`"))?;
                 if n == 0 {
                     return Err(format!("{flag} must be >= 1"));
                 }
-                push_kv_flag(&mut xengine_args, "--attention-dp-width", n.to_string());
+                push_kv_flag(
+                    &mut layer.xengine_args,
+                    "--attention-dp-width",
+                    n.to_string(),
+                );
             }
             "--pipeline-parallel-size" | "-pp" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
                 let n: u32 = raw.parse().map_err(|_| format!("invalid {flag} `{raw}`"))?;
                 if n != 1 {
                     return Err(format!(
                         "--pipeline-parallel-size={n} is not supported by XEngine (only 1 is supported)"
                     ));
                 }
-                ignored_flags.push(format!("{flag}={n}"));
+                layer.ignored_flags.push(format!("{flag}={n}"));
             }
             "--gpu-memory-utilization" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, "--gpu-memory-utilization", raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, "--gpu-memory-utilization", raw);
             }
             "--max-model-len" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, "--max-model-len", raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, "--max-model-len", raw);
             }
             "--max-num-seqs" | "--max-seqs" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, "--max-seqs", raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, "--max-seqs", raw);
             }
             "--max-num-batched-tokens" | "--max-step-tokens" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, "--max-step-tokens", raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, "--max-step-tokens", raw);
             }
             "--block-size" | "--page-block-tokens" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, "--page-block-tokens", raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, "--page-block-tokens", raw);
             }
             "--kv-cache-dtype" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
                 let normalized = normalize_kv_cache_dtype(&raw)?;
-                push_kv_flag(&mut xengine_args, "--kv-cache-dtype", normalized);
+                push_kv_flag(&mut layer.xengine_args, "--kv-cache-dtype", normalized);
             }
             "--enable-prefix-caching" => {
-                xengine_args.push("--enable-prefix-caching".to_owned());
+                layer
+                    .xengine_args
+                    .push("--enable-prefix-caching".to_owned());
             }
             "--no-enable-prefix-caching" => {
-                xengine_args.push("--no-enable-prefix-caching".to_owned());
+                layer
+                    .xengine_args
+                    .push("--no-enable-prefix-caching".to_owned());
             }
             "--enable-sleep-mode" => {
-                enable_sleep_mode = true;
-                xengine_args.push("--enable-sleep-mode".to_owned());
+                layer.enable_sleep_mode = Some(true);
+                layer.xengine_args.push("--enable-sleep-mode".to_owned());
             }
             "--no-enable-sleep-mode" => {
-                enable_sleep_mode = false;
-                xengine_args.push("--no-enable-sleep-mode".to_owned());
+                layer.enable_sleep_mode = Some(false);
+                layer.xengine_args.push("--no-enable-sleep-mode".to_owned());
             }
             "--otlp-traces-endpoint" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, "--otlp-traces-endpoint", raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, "--otlp-traces-endpoint", raw);
             }
             "--kv-events-config" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                parse_kv_events_config(&raw, &mut xengine_args)?;
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                parse_kv_events_config(&raw, &mut layer.xengine_args)?;
             }
             "--speculative-config" => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                parse_speculative_config(&raw, &mut xengine_args)?;
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                parse_speculative_config(&raw, &mut layer.xengine_args)?;
             }
             "--enable-lora" | "--headless" | "--grpc" => {
                 return Err(format!(
                     "`{flag}` is not supported by the Nebula + XEngine vLLM wrapper"
                 ));
             }
+            f if UNSUPPORTED_SECURITY_OR_SEMANTIC_VALUE_FLAGS.contains(&f) => {
+                let _ = take_value(flag, inline, tokens, &mut idx)?;
+                return Err(format!(
+                    "`{f}` is not supported by the Nebula + XEngine vLLM wrapper (refusing to silently ignore TLS or output-altering option)"
+                ));
+            }
             f if NATIVE_XENGINE_VALUE_FLAGS.contains(&f) => {
-                let raw = take_value(flag, inline, &expanded, &mut idx)?;
-                push_kv_flag(&mut xengine_args, f, raw);
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                push_kv_flag(&mut layer.xengine_args, f, raw);
             }
             f if NATIVE_XENGINE_BOOL_FLAGS.contains(&f) => {
-                xengine_args.push(f.to_owned());
+                layer.xengine_args.push(f.to_owned());
             }
             f if IGNORED_BOOL_FLAGS.contains(&f) => {
-                ignored_flags.push(f.to_owned());
+                layer.ignored_flags.push(f.to_owned());
             }
             f if IGNORED_VALUE_FLAGS.contains(&f) => {
-                let _ = take_value(flag, inline, &expanded, &mut idx)?;
-                ignored_flags.push(f.to_owned());
+                let _ = take_value(flag, inline, tokens, &mut idx)?;
+                layer.ignored_flags.push(f.to_owned());
             }
             unknown => {
                 if ignore_unknown {
-                    ignored_flags.push(unknown.to_owned());
+                    layer.ignored_flags.push(unknown.to_owned());
                     if inline.is_none()
-                        && expanded
+                        && tokens
                             .get(idx + 1)
                             .is_some_and(|next| !next.starts_with('-'))
                     {
@@ -670,16 +712,64 @@ pub fn parse_vllm_serve_args(
         }
         idx += 1;
     }
+    Ok(layer)
+}
 
-    let model_dir = model_dir.ok_or_else(|| {
+/// Parse vLLM `serve` / `api_server` CLI arguments into a concrete [`VllmServePlan`],
+/// with explicit CLI flags cleanly overriding any `--config <yaml>` defaults.
+pub fn parse_vllm_serve_args(
+    raw_args: &[String],
+    env_api_key: Option<&str>,
+) -> Result<VllmServePlan, String> {
+    let mut yaml_tokens: Vec<String> = Vec::new();
+    let mut cli_tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let (flag, inline) = split_flag_and_inline_value(&raw_args[i]);
+        if flag == "--config" {
+            let cfg_path = take_value(flag, inline, raw_args, &mut i)?;
+            yaml_tokens.extend(expand_yaml_config_args(&PathBuf::from(cfg_path))?);
+        } else {
+            cli_tokens.push(raw_args[i].clone());
+        }
+        i += 1;
+    }
+
+    let ignore_unknown = std::env::var("NEBULA_VLLM_IGNORE_UNKNOWN_ARGS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+
+    let yaml = parse_layer(&yaml_tokens, ignore_unknown)?;
+    let cli = parse_layer(&cli_tokens, ignore_unknown)?;
+
+    let host = cli
+        .host
+        .or(yaml.host)
+        .unwrap_or_else(|| "0.0.0.0".to_owned());
+    let port = cli.port.or(yaml.port).unwrap_or(8000);
+    let model_dir = cli.model_dir.or(yaml.model_dir).ok_or_else(|| {
         "missing model path: pass `vllm serve <model_path>` or `--model <model_path>`".to_owned()
     })?;
-
+    let served_names = if !cli.served_names.is_empty() {
+        cli.served_names
+    } else {
+        yaml.served_names
+    };
+    let mut api_keys = if !cli.api_keys.is_empty() {
+        cli.api_keys
+    } else {
+        yaml.api_keys
+    };
     if api_keys.is_empty() {
         if let Some(env_key) = env_api_key {
             append_api_keys(env_key, &mut api_keys);
         }
     }
+    let enable_sleep_mode = cli
+        .enable_sleep_mode
+        .or(yaml.enable_sleep_mode)
+        .unwrap_or(false);
+    let world_size = cli.world_size.or(yaml.world_size);
 
     let derived_default_name = Path::new(&model_dir)
         .file_name()
@@ -698,7 +788,11 @@ pub fn parse_vllm_serve_args(
     };
 
     let mut final_xengine_args = vec!["--model-dir".to_owned(), model_dir.clone()];
-    final_xengine_args.extend(xengine_args);
+    final_xengine_args.extend(yaml.xengine_args);
+    final_xengine_args.extend(cli.xengine_args);
+
+    let mut ignored_flags = yaml.ignored_flags;
+    ignored_flags.extend(cli.ignored_flags);
 
     Ok(VllmServePlan {
         host,
@@ -832,38 +926,48 @@ mod tests {
             .ignored_flags
             .iter()
             .any(|f| f == "--trust-remote-code"));
-        assert!(plan.ignored_flags.iter().any(|f| f == "--tool-call-parser"));
     }
 
     #[test]
-    fn api_server_style_model_flag_and_yaml_config_override() {
-        let tmp =
-            std::env::temp_dir().join(format!("nebula_vllm_cfg_test_{}.yaml", std::process::id()));
+    fn cli_explicitly_overrides_yaml_model_served_name_and_api_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nebula_vllm_cfg_override_{}.yaml",
+            std::process::id()
+        ));
         std::fs::write(
             &tmp,
-            "model: /weights/from-yaml\ntensor_parallel_size: 4\nport: 9000\nenable_prefix_caching: false\n",
+            "model: /weights/from-yaml\n\
+             served_model_name: yaml-model\n\
+             api_key: yaml-secret\n\
+             tensor_parallel_size: 4\n\
+             port: 9000\n\
+             enable_prefix_caching: false\n",
         )
         .expect("write yaml");
 
         let plan = parse_vllm_serve_args(
             &s(&[
+                "/weights/from-cli-positional",
                 "--config",
                 &tmp.display().to_string(),
                 "--port",
                 "8088",
+                "--served-model-name",
+                "cli-model",
                 "--api-key",
-                "k1,k2",
+                "cli-secret",
             ]),
-            None,
+            Some("env-secret"),
         )
-        .expect("parse yaml + override");
+        .expect("cli should cleanly override yaml");
         let _ = std::fs::remove_file(&tmp);
 
-        assert_eq!(plan.model_dir, "/weights/from-yaml");
-        assert_eq!(plan.served_model_name, "from-yaml");
+        assert_eq!(plan.model_dir, "/weights/from-cli-positional");
+        assert_eq!(plan.served_model_name, "cli-model");
+        assert!(plan.served_model_aliases.is_empty());
+        assert_eq!(plan.api_keys, vec!["cli-secret"]);
         assert_eq!(plan.port, 8088);
         assert_eq!(plan.world_size, Some(4));
-        assert_eq!(plan.api_keys, vec!["k1", "k2"]);
         assert!(plan
             .xengine_args
             .iter()
@@ -871,16 +975,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_capabilities_and_missing_model() {
+    fn rejects_tls_semantic_and_unsupported_capabilities_fail_closed() {
         assert!(parse_vllm_serve_args(&s(&[]), None).is_err());
-        assert!(
-            parse_vllm_serve_args(&s(&["/m", "--pipeline-parallel-size", "2"]), None)
-                .unwrap_err()
-                .contains("pipeline-parallel-size")
-        );
-        assert!(parse_vllm_serve_args(&s(&["/m", "--enable-lora"]), None)
-            .unwrap_err()
-            .contains("--enable-lora"));
-        assert!(parse_vllm_serve_args(&s(&["/m", "--definitely-not-a-real-flag"]), None).is_err());
+        for bad in [
+            s(&["/m", "--pipeline-parallel-size", "2"]),
+            s(&["/m", "--enable-lora"]),
+            s(&["/m", "--ssl-keyfile", "/k.pem"]),
+            s(&["/m", "--ssl-certfile", "/c.pem"]),
+            s(&["/m", "--tokenizer", "/other/tok"]),
+            s(&["/m", "--chat-template", "/custom.jinja"]),
+            s(&["/m", "--definitely-not-a-real-flag"]),
+        ] {
+            assert!(
+                parse_vllm_serve_args(&bad, None).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
     }
 }

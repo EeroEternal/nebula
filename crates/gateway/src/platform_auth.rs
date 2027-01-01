@@ -120,11 +120,78 @@ impl ApiKeyStore {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum VllmInferenceAuth {
+    /// Default Nebula mode (`NEBULA_VLLM_COMPAT` not set): standard auth rules apply.
+    Disabled,
+    /// `vllm serve` without `--api-key`: vLLM inference/facade routes are open (`Role::Viewer`),
+    /// while `/platform/v1/*` control-plane routes remain strictly protected by standard auth.
+    Open,
+    /// `vllm serve --api-key ...`: keys grant `Role::Viewer` on vLLM inference/facade routes
+    /// only, and are explicitly forbidden (`403`) on `/platform/v1/*`.
+    ApiKeys(Arc<HashSet<String>>),
+}
+
+impl VllmInferenceAuth {
+    pub fn from_env() -> Self {
+        let compat = std::env::var("NEBULA_VLLM_COMPAT").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+        if !compat {
+            return Self::Disabled;
+        }
+        let raw = std::env::var("NEBULA_VLLM_API_KEYS").unwrap_or_default();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::Open;
+        }
+        let keys: HashSet<String> = if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<String>>(trimmed)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|k| !k.is_empty())
+                .collect()
+        } else {
+            trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+        if keys.is_empty() {
+            Self::Open
+        } else {
+            Self::ApiKeys(Arc::new(keys))
+        }
+    }
+}
+
+fn is_vllm_facade_path(path: &str) -> bool {
+    if path.starts_with("/platform/") || path == "/platform" || path.starts_with("/v1/admin") {
+        return false;
+    }
+    path.starts_with("/v1/")
+        || matches!(
+            path,
+            "/tokenize"
+                | "/detokenize"
+                | "/sleep"
+                | "/wake_up"
+                | "/is_sleeping"
+                | "/reset_prefix_cache"
+                | "/pause"
+                | "/resume"
+                | "/is_paused"
+        )
+}
+
 #[derive(Clone)]
 pub struct GatewayAuth {
     pub env: AuthConfig,
     pub api_keys: Option<Arc<ApiKeyStore>>,
     pub webhooks: Option<Arc<crate::platform_webhooks::WebhookStore>>,
+    pub vllm_inference_auth: VllmInferenceAuth,
 }
 
 impl AsRef<AuthConfig> for GatewayAuth {
@@ -137,11 +204,13 @@ pub fn build_gateway_auth(meta: Arc<MetaStoreHandle>) -> GatewayAuth {
     let env = parse_auth_from_env();
     let api_keys = Some(Arc::new(ApiKeyStore::new(meta.clone())));
     let webhooks = Some(Arc::new(crate::platform_webhooks::WebhookStore::new(meta)));
+    let vllm_inference_auth = VllmInferenceAuth::from_env();
     tracing::info!("platform API key & webhook stores enabled (MetaStore)");
     GatewayAuth {
         env,
         api_keys,
         webhooks,
+        vllm_inference_auth,
     }
 }
 
@@ -182,6 +251,43 @@ pub async fn gateway_auth_middleware(
         };
         req.extensions_mut().insert(ctx);
         return Ok(next.run(req).await);
+    }
+
+    // Isolated vLLM inference auth: governs vLLM facade paths only; NEVER weakens `/platform/v1/*`.
+    if is_vllm_facade_path(&path) {
+        match &auth.vllm_inference_auth {
+            VllmInferenceAuth::Disabled => {}
+            VllmInferenceAuth::Open => {
+                if extract_bearer(&req).is_none() {
+                    let ctx = AuthContext {
+                        principal: "vllm-open".into(),
+                        role: Role::Viewer,
+                        tenant_id: None,
+                    };
+                    req.extensions_mut().insert(ctx);
+                    return Ok(next.run(req).await);
+                }
+            }
+            VllmInferenceAuth::ApiKeys(keys) => {
+                if let Some(token) = extract_bearer(&req) {
+                    if keys.contains(&token) {
+                        let ctx = AuthContext {
+                            principal: "vllm-api-key".into(),
+                            role: Role::Viewer,
+                            tenant_id: None,
+                        };
+                        req.extensions_mut().insert(ctx);
+                        return Ok(next.run(req).await);
+                    }
+                }
+            }
+        }
+    } else if let VllmInferenceAuth::ApiKeys(keys) = &auth.vllm_inference_auth {
+        if let Some(token) = extract_bearer(&req) {
+            if keys.contains(&token) && !auth.env.tokens.contains_key(&token) {
+                return Ok(forbidden_scope());
+            }
+        }
     }
 
     let Some(token) = extract_bearer(&req) else {
@@ -281,4 +387,182 @@ fn forbidden_scope() -> Response {
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{middleware, routing::get, Router};
+    use std::collections::HashMap;
+    use tokio::sync::Mutex;
+
+    fn test_state_with_auth(
+        env_tokens: HashMap<String, TokenBinding>,
+        vllm_inference_auth: VllmInferenceAuth,
+    ) -> AppState {
+        let store = Arc::new(meta::MetaStoreHandle::in_memory());
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let auth = GatewayAuth {
+            env: AuthConfig {
+                enabled: true,
+                multi_tenant: false,
+                tokens: Arc::new(env_tokens),
+                rate_limits: Arc::new(Mutex::new(HashMap::new())),
+                limit_per_minute: 0,
+            },
+            api_keys: None,
+            webhooks: None,
+            vllm_inference_auth,
+        };
+        AppState {
+            _noop: Arc::new(()),
+            router_base_url: String::new(),
+            router: None,
+            retry_max: 0,
+            retry_backoff_ms: 10,
+            stage_timing: false,
+            queues: None,
+            http: http.clone(),
+            upstream: Arc::new(common::ReqwestTransport::new(http)),
+            store,
+            auth,
+            metrics: Arc::new(crate::metrics::Metrics::default()),
+            max_request_body_bytes: 1024 * 1024,
+            log_path: String::new(),
+            audit: None,
+            bff_url: String::new(),
+            tenant_admission: common::TenantAdmission::new(),
+            meta_snapshot: crate::sync::GatewayMetaSnapshot::new(),
+            response_state: Arc::new(crate::responses::ResponseStateStore::default()),
+            member_registry: None,
+            session_extract: common::SessionExtractConfig::default(),
+        }
+    }
+
+    async fn spawn_auth_app(st: AppState) -> String {
+        let app = Router::new()
+            .route("/v1/models", get(|| async { StatusCode::OK }))
+            .route("/platform/v1/models", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                st.clone(),
+                gateway_auth_middleware,
+            ))
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn vllm_open_mode_allows_v1_inference_but_protects_platform_control_plane() {
+        let mut ops = HashMap::new();
+        ops.insert(
+            "ops-admin".to_owned(),
+            TokenBinding {
+                role: Role::Admin,
+                tenant_id: None,
+            },
+        );
+        let base = spawn_auth_app(test_state_with_auth(ops, VllmInferenceAuth::Open)).await;
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+        // Inference path open without token in vLLM open mode.
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .expect("v1")
+                .status(),
+            200
+        );
+        // Control-plane path MUST remain protected (401 without token, 200 with admin token).
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .send()
+                .await
+                .expect("plat unauth")
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .bearer_auth("ops-admin")
+                .send()
+                .await
+                .expect("plat admin")
+                .status(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn vllm_api_key_grants_v1_only_and_is_forbidden_on_platform_control_plane() {
+        let mut ops = HashMap::new();
+        ops.insert(
+            "ops-admin".to_owned(),
+            TokenBinding {
+                role: Role::Admin,
+                tenant_id: None,
+            },
+        );
+        let vllm_keys: HashSet<String> = ["vllm-secret".to_owned()].into_iter().collect();
+        let base = spawn_auth_app(test_state_with_auth(
+            ops,
+            VllmInferenceAuth::ApiKeys(Arc::new(vllm_keys)),
+        ))
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+
+        // Missing token on /v1/models -> 401.
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .expect("unauth")
+                .status(),
+            401
+        );
+        // vLLM key works on /v1/models -> 200.
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .bearer_auth("vllm-secret")
+                .send()
+                .await
+                .expect("v1 key")
+                .status(),
+            200
+        );
+        // vLLM key MUST be forbidden (403) on /platform/v1/*.
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .bearer_auth("vllm-secret")
+                .send()
+                .await
+                .expect("plat vllm key")
+                .status(),
+            403
+        );
+        // Control-plane admin token still works on /platform/v1/*.
+        assert_eq!(
+            client
+                .get(format!("{base}/platform/v1/models"))
+                .bearer_auth("ops-admin")
+                .send()
+                .await
+                .expect("plat admin")
+                .status(),
+            200
+        );
+    }
 }

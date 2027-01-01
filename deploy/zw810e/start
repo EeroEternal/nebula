@@ -21,6 +21,7 @@ if [[ "${1:-}" == "vllm" ]]; then
         fi
     fi
     export PYTHONPATH="/opt/nebula/vllm_shim:$XENGINE_WORKER_ROOT:$XENGINE_WORKER_ROOT/third_party/$evokernels_whl"
+    export NEBULA_VLLM_HEALTH_FILE=/run/nebula-vllm-health.json
     exec nebula vllm "${@:2}"
 fi
 if [[ "$#" != 1 || "$1" != serve ]]; then
