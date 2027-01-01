@@ -1,6 +1,6 @@
-# Nebula 核心特性与能力全景（v2.1）
+# Nebula 核心特性与能力全景
 
-Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL、零 MetaStore 强依赖**大模型推理编排平台，面向从单卡研发机到千卡/万卡 GPU/NPU 集群的全生命周期运维与高性能推理调度。
+Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属、零 PostgreSQL**大模型推理编排与封装平台，面向从单卡研发机到多机异构 GPU/NPU 集群的全生命周期运维与高性能推理调度。
 
 ---
 
@@ -8,11 +8,10 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 
 | 能力域 | 核心特性 | 入口 / 组件 |
 |---|---|---|
-| **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,kv,scheduler,router,gateway,node,mcp}` |
-| **可插拔 MetaStore & HA** | 内存 / CRC32 WAL+Snapshot / 3 节点 OpenRaft 共识 / Watch Fan-out Proxy | `crates/meta`、`nebula serve meta`、`nebula meta` |
-| **多引擎与异构算力** | 统一纳管 **vLLM / SGLang / xengine / TokenSpeed**；支持 CUDA、Ascend NPU、T-Head PPU SAIL | `crates/node`、`crates/k8s-controller`、`HardwarePool` |
-| **原生 Rust 分层 KV 缓存** | L1 DRAM + L2 NVMe 真实 KV 存储、跨副本零拷贝前缀去重与共享读、Pin/Unpin 租约、租户配额 | `crates/kv`、`nebula serve kv`、`nebula kv` |
-| **状态感知路由与 PD 分离** | 最长前缀匹配、`sha256_cbor` 哈希对齐、会话亲和与软逃逸、Tool-Pause L1 钉死、`pd_split` | `crates/router`、`nebula observe kv` |
+| **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,scheduler,router,gateway,node,mcp}` |
+| **轻量化 MetaStore** | 内存 / CRC32 WAL+Snapshot 单节点控制面权威存储 | `crates/meta`、`nebula serve meta`、`nebula meta` |
+| **XEngine 原生与异构算力** | 专注纳管 **XEngine（`xe-server serve`）**；支持 CUDA、Ascend NPU、Hygon DCU、T-Head PPU SAIL | `crates/node`、`HardwarePool`、`vllm` 兼容封装 |
+| **状态感知路由** | 最长前缀匹配、`sha256_cbor` 哈希对齐、会话亲和与软逃逸、冷启动坡道与熔断 | `crates/router`、`nebula observe kv` |
 | **统一推理网关与治理** | OpenAI & Anthropic 双协议、零热路径 MetaStore 读取、集群配额分片、SLO、Canary、审计 | `crates/gateway`、`nebula slo`、`nebula canary`、`nebula audit` |
 | **GitOps & Agent 原生** | YAML/JSON 声明式 `plan`/`apply`、Evolith 配方直消费、内置 MCP Server、`--json` 与确定性退出码 | `nebula plan`、`nebula apply`、`nebula serve mcp` |
 | **端到端可观测性** | 集群诊断、实时终端面板、流式压测、零 PII 流量形态采样、Prometheus 与 OTLP 链路追踪 | `nebula observe`、`nebula top`、`nebula benchmark` |
@@ -22,7 +21,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 ## 1. 单二进制无头控制面（Zero External Dependencies）
 
 - **一键本地起全栈**：`nebula up` 在单个进程内同时启动 WAL MetaStore、Scheduler 与内置 Router 的 Gateway，无需安装 PostgreSQL、MetaStore 或前端服务。
-- **按角色独立部署**：生产环境可通过同一个 `nebula` 二进制按角色拆分进程部署（`nebula serve meta`、`kv`、`scheduler`、`router`、`gateway`、`node`、`mcp`）。
+- **按角色独立部署**：生产环境可通过同一个 `nebula` 二进制按角色拆分进程部署（`nebula serve meta`、`scheduler`、`router`、`gateway`、`node`、`mcp`）。
 - **多集群上下文管理**：通过 `nebula context set/use/list` 在 `~/.config/nebula/contexts.json` 中切换开发、测试与生产集群。
 - **Shell 补全**：`nebula completions <bash|zsh|fish|powershell|elvish>` 一键生成自动补全脚本。
 
@@ -51,37 +50,19 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、零 PostgreSQL�
 
 ---
 
-## 4. 原生 Rust 分层 KV Cache 管理（`crates/kv`）
-
-Nebula 内置纯 Rust 实现的全栈 KV Cache 管理服务 `nebula serve kv`，不依赖任何外部 Python/Docker 缓存组件：
-
-- **L1 Host DRAM + L2 Local NVMe/Disk 两级存储**：支持分别声明容量上限，L1 满载时按 LRU 自动溢出至 L2 磁盘，命中 L2 时自动热提升回 L1；支持 `local_cpu_size_gb: 0` 的纯 NVMe 旁路模式。
-- **跨副本零拷贝前缀去重与共享读取**：
-  - 适用于 `topology: replicated`（如多副本 `xengine` / `vllm` / `sglang`）与 `topology: pd_split`。
-  - 同模型（`model_uid`）不同副本写入相同 `chunk_hash` 时零拷贝复用底层 `Bytes` 缓冲区，不重复占用 L1 内存（通过 `nebula_kv_dedup_hit_total` 可观测）。
-  - 冷副本可通过 `GET /v1/kv/shared/{model_uid}/{chunk_hash}` 或 `GET /v1/kv/chunks/{model_uid}/{instance_id}/{chunk_hash}` 自动回退读取兄弟副本已写入的前缀块（`nebula_kv_shared_get_hit_total`）。
-- **细粒度生命周期控制（Pin / Unpin / Clear）**：
-  - 支持带 TTL（`30..=1800` 秒）的 Pin 租约，保护热系统提示词或 Coding Agent 工具调用停顿期间的前缀不被 LRU 淘汰。
-  - 支持显式 `POST /v1/kv/unpin` 与 `nebula kv unpin` 提前释放租约，以及按副本/层级清理（`clear`）。
-- **多租户隔离与配额**：支持按 `x-nebula-tenant-id` 限制单租户总字节配额（超限返回 `429`）。
-- **CLI 与可观测集成**：提供 `nebula kv {stats,lookup,pin,unpin,clear}`（支持 `--json`）及 `/metrics` Prometheus 指标。详细接入协议见 [`../dev/nebula-kv-connector.md`](../dev/nebula-kv-connector.md)。
-
----
-
-## 5. 状态感知路由与 PD 分离（`crates/router`）
+## 4. 状态感知路由（`crates/router`）
 
 - **零热路径 MetaStore 读取**：Gateway 与 Router 热路径仅读取内存响应式快照（`/endpoints/` Watch 推送），MetaStore 短暂抖动不阻塞在线推理。
 - **前缀亲和与联合代价调度**：
-  - 通过 ZMQ 订阅引擎 KV 事件（`BlockStored` / `BlockRemoved` / `AllBlocksCleared`）维护 `PrefixIndex`，结合 `sha256_cbor` 与共享 `NEBULA_KV_HASH_SEED` 实现跨副本精确块哈希对齐。
+  - 通过 ZMQ 订阅 XEngine KV 事件（`BlockStored` / `BlockRemoved` / `AllBlocksCleared`）维护 `PrefixIndex`，结合 `sha256_cbor` 与共享 `NEBULA_KV_HASH_SEED` 实现跨副本精确块哈希对齐（跨节点 KV 存储由 XEngine 侧 Shared L2 后端如 Mooncake 承担，Nebula v3 不再内置分布式 KV Server）。
   - 自动从 KV 事件对齐引擎 `block_size`，综合“节省的 Prefill 计算量”与“副本队列等待代价”联合打分，并支持多租户 `cache_salt` 隔离。
-- **会话亲和、软逃逸与 Tool-Pause 保护**：
-  - 识别多轮对话与 Coding Agent 的 `finish_reason == "tool_calls"` 停顿窗口，自动建立单次延续租约并异步向 `nebula serve kv` 发起 L1 Pin；当目标副本过载或发生抢占时触发软逃逸，避免尾部雪崩。
+- **会话亲和与软逃逸**：
+  - 识别多轮对话与 Coding Agent 的 `finish_reason == "tool_calls"` 停顿窗口，自动建立单次延续租约；当目标副本过载或发生抢占时触发软逃逸，避免尾部雪崩。
 - **P2C 均衡、冷启动坡道与熔断**：新加入副本受冷启动保护坡道平滑接流；基于滑动窗口抢占惩罚与熔断机制隔离异常副本。
-- **PD 分离（`pd_split`）**：支持显式声明 `prefill` / `decode` 角色副本池，基于 `nebula serve kv` `/v1/kv/lookup` 暖信号与本地显存命中两级亲和分流，支持锁定 revision 一致性与退化告警。
 
 ---
 
-## 6. 统一推理网关与企业级治理（`crates/gateway`）
+## 5. 统一推理网关与企业级治理（`crates/gateway`）
 
 - **OpenAI & Anthropic 双协议兼容**：支持 `/v1/chat/completions`、`/v1/completions`、`/v1/models` 及 `/v1/messages`，全链路零拷贝 SSE 流式转发。
 - **多租户认证与分布式配额分片**：MetaStore 托管 API Key、模型级 ACL 与集群动态分片限流（RPS / 并发 / Pin 配额），支持 fail-closed / fail-open 策略。
@@ -91,7 +72,7 @@ Nebula 内置纯 Rust 实现的全栈 KV Cache 管理服务 `nebula serve kv`，
 
 ---
 
-## 7. GitOps、AI Agent 原生接口与可观测性
+## 6. GitOps、AI Agent 原生接口与可观测性
 
 - **声明式 GitOps**：`nebula plan -f` 预览变更差异与 GPU/VRAM 容量预检；`nebula apply -f --dry-run` / `--wait` 幂等收敛集群资源（`pools`、`slos`、`models`），原生兼容 Evolith 导出的 `nebula-deployment.json`。
 - **内置 MCP Server**：`nebula serve mcp` 通过 stdio 暴露 JSON-RPC 2.0 工具集，Claude、Cursor、Antigravity、OpenClaw 等 AI Agent 可直接完成健康诊断、容量核查、GitOps 预览与发布。

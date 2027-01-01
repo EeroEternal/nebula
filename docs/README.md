@@ -8,8 +8,8 @@
 
 | 文档 | 说明 |
 |------|------|
-| [`manual/features.md`](manual/features.md) | **核心特性与能力全景（v2.1）**：单二进制全栈、MetaStore/Raft HA、多引擎与异构算力、原生 Rust KV 缓存、路由与治理 |
-| [`manual/use-cases.md`](manual/use-cases.md) | **典型应用场景与实操指南**：单机研发、双 `xengine` 前缀共享、`pd_split`、异构池化、GitOps/Evolith、Raft HA、MCP Agent 运维 |
+| [`manual/features.md`](manual/features.md) | **核心特性与能力全景**：单二进制全栈、轻量化 MetaStore、XEngine 异构算力、前缀亲和路由与治理 |
+| [`manual/use-cases.md`](manual/use-cases.md) | **典型应用场景与实操指南**：单机研发、多副本 `xengine` 前缀亲和、异构池化、GitOps/Evolith、MCP Agent 运维 |
 | [`manual/positioning.md`](manual/positioning.md) | 产品定位与特性：是什么、模块说明、术语、能做什么 / 还在路上 |
 | [`manual/module.md`](manual/module.md) | 各功能模块：目录/网关/BFF/监控告警/高可用 |
 | [`manual/deployment.md`](manual/deployment.md) | 怎么安装、默认端口、常见问题 |
@@ -95,5 +95,4 @@
 | [`dev/engines.md`](dev/engines.md) | 多引擎对齐（vLLM / SGLang / xengine）与共享 KV 选型实测 |
 | [`dev/tokenspeed.md`](dev/tokenspeed.md) | **TokenSpeed 架构剖析与 Nebula 演进对标**：Zone A/B 与 Zone C 对标、动态块粒度、远端 `/lookup` 收敛、三类注意力 KV 容量模型与持久化算子编译缓存 |
 | [`dev/xengine.md`](dev/xengine.md) | XEngine 原生接入、单机外部实例、Compose 与镜像构建 |
-| [`dev/nebula-kv-connector.md`](dev/nebula-kv-connector.md) | **Nebula 原生 Rust KV Connector 协议契约**：`nebula serve kv` 环境变量注入、`sha256_cbor` 哈希对齐、跨副本共享/去重 HTTP API 与双 `xengine` 实例时序 |
 | [`dev/zstep-plan.md`](dev/zstep-plan.md) | **zstep 在线化与 Nebula 原生纳管开发计划**：零冲突模块边界、`Z1–Z4` / `N1–N2` / `ZN3` 7 切片拆解与真机合龙验收门禁 |

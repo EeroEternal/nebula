@@ -39,33 +39,25 @@ nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --max-tokens 64 --json
 
 ---
 
-## 场景 2：双 `xengine`（或多副本）长前缀共享与去重（Coding Agent / RAG）
+## 场景 2：双 `xengine` 多副本长前缀亲和（Coding Agent / RAG）
 
-**适用对象**：多个 `xengine`（或 `vllm` / `sglang`）副本服务同一模型，请求携带大量重复系统提示词、代码库上下文或知识库文档，希望跨副本共享已计算的 KV 前缀并避免 L1 内存重复存储。
+**适用对象**：多个 `xengine` 副本服务同一模型，请求携带大量重复系统提示词、代码库上下文或知识库文档，希望通过 Router 前缀亲和命中 XEngine 本地 APC 缓存（如需跨节点 Shared L2，可在 XEngine 侧启用 `--shared-l2-backend mooncake`）。
 
 ### 架构流向
 
-1. `nebula serve kv` 提供统一的 L1 Host DRAM + L2 NVMe 共享存储与全局索引；
-2. 两个 `xengine` 副本通过 `topology: replicated` + `kv_sharing` 共享同一个 `NEBULA_KV_HASH_SEED` 与 `NEBULA_KV_MANAGER_URL`；
-3. Router 优先按 ZMQ `PrefixIndex` 做 L0 GPU 前缀亲和调度；当热点副本队列繁忙、请求被分流至兄弟副本时，兄弟副本通过 `GET /v1/kv/shared/{model_uid}/{chunk_hash}` 复用已卸载的前缀 KV，写入同前缀时自动零拷贝去重。
+1. 两个 `xengine` 副本与 Router 共享同一个 `NEBULA_KV_HASH_SEED`，XEngine 通过 ZMQ 上报 `BlockStored` / `BlockRemoved` 事件；
+2. Router 维护全局 `PrefixIndex`，优先将请求路由到已缓存最长前缀且队列未过载的 `xengine` 副本。
 
 ### 操作步骤
 
 ```bash
-# 1. 启动原生 Rust KV Cache Manager（8 GiB L1 DRAM + 64 GiB L2 NVMe + ZMQ L0 事件订阅）
+# 1. 配置统一的前缀哈希种子与 Router ZMQ 监听端点
 export NEBULA_KV_HASH_SEED=42
-export NEBULA_KV_MANAGER_URL="http://127.0.0.1:9000"
-
-nebula serve kv \
-  --listen 0.0.0.0:9000 \
-  --l1-max-mb 8192 \
-  --l2-disk-dir /nvme/nebula-kv \
-  --l2-max-mb 65536 \
-  --pin-timeout-sec 300 \
-  --zmq-bind tcp://0.0.0.0:5557
+export NEBULA_ROUTER_STRATEGY=prefix_affinity
+export NEBULA_ROUTER_KV_EVENTS_BIND="tcp://0.0.0.0:5557"
 ```
 
-通过 Gateway Platform API 注册模型并启动带 `kv_sharing` 的双副本 `xengine` 部署：
+通过 Gateway Platform API 注册模型并启动双副本 `xengine` 部署：
 
 ```bash
 # 2. 注册模型规格（或使用 nebula model create / nebula apply）
@@ -77,32 +69,18 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models" \
     "engine_type": "xengine"
   }'
 
-# 3. 启动 2 个 replicated xengine 副本并开启原生 Rust KV 共享与去重
+# 3. 启动 2 个 replicated xengine 副本
 curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-xengine/start" \
   -H 'Content-Type: application/json' \
   -d '{
-    "replicas": 2,
-    "topology": "replicated",
-    "kv_sharing": {
-      "remote_url": "http://127.0.0.1:9000",
-      "serde": "naive",
-      "local_cpu_size_gb": 8,
-      "local_disk_path": "/nvme/nebula-kv",
-      "local_disk_size_gb": 64,
-      "pin_timeout_sec": 300,
-      "pin_budget_gb": 2
-    }
+    "replicas": 2
   }'
 
-# 4. 运维查询 KV 命中、去重与生命周期控制
-nebula kv stats
-nebula kv lookup qwen25-7b-xengine --tokens 1,2,3 --json
-nebula kv pin qwen25-7b-xengine-0 --tokens 1,2,3 --tier L1Dram --ttl-sec 600
-nebula kv unpin qwen25-7b-xengine-0 --tokens 1,2,3
-nebula kv clear qwen25-7b-xengine-0 --tier L1Dram
+# 4. 观测前缀亲和命中与路由指标
+nebula observe kv --json
 ```
 
-> 引擎侧 HTTP Connector 对接细节与 `sha256_cbor` 哈希对齐参考实现见 [`../dev/nebula-kv-connector.md`](../dev/nebula-kv-connector.md)。
+> 注：Nebula v3 已移除历史分布式 KV Server（`crates/kv` / `nebula serve kv` / `nebula kv`）；XEngine 侧的跨节点共享 KV 可直接使用 XEngine 内置的 Mooncake Shared L2 后端。
 
 ---
 
@@ -244,8 +222,7 @@ nebula serve meta \
   --listen 0.0.0.0:2380 \
   --proxy-upstream "nebula://m1:2381,nebula://m2:2382,nebula://m3:2383"
 
-# 3. 多活启动 Scheduler（自动选主防脑裂）、Gateway、Router 与 KV Manager
-nebula serve kv --listen 0.0.0.0:9000 --l1-max-mb 32768
+# 3. 启动 Scheduler、Gateway 与 Router
 nebula serve scheduler --listen-addr 0.0.0.0:8082
 nebula serve gateway --listen-addr 0.0.0.0:8081
 ```
