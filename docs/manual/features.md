@@ -8,12 +8,12 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 
 | 能力域 | 核心特性 | 入口 / 组件 |
 |---|---|---|
-| **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,scheduler,router,gateway,node,mcp}` |
+| **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,scheduler,router,gateway,node}` |
 | **轻量化 MetaStore** | 内存 / CRC32 WAL+Snapshot 单节点控制面权威存储 | `crates/meta`、`nebula serve meta`、`nebula meta` |
 | **XEngine 原生与异构算力** | 专注纳管 **XEngine（`xe-server serve`）**；支持 CUDA、Ascend NPU、Hygon DCU、T-Head PPU SAIL | `crates/node`、`HardwarePool`、`vllm` 兼容封装 |
 | **状态感知路由** | 最长前缀匹配、`sha256_cbor` 哈希对齐、会话亲和与软逃逸、冷启动坡道与熔断 | `crates/router`、`nebula observe kv` |
 | **统一推理网关与治理** | OpenAI & Anthropic 双协议、零热路径 MetaStore 读取、集群配额分片、SLO、Canary、审计 | `crates/gateway`、`nebula slo`、`nebula canary`、`nebula audit` |
-| **GitOps & Agent 原生** | YAML/JSON 声明式 `plan`/`apply`、Evolith 配方直消费、内置 MCP Server、`--json` 与确定性退出码 | `nebula plan`、`nebula apply`、`nebula serve mcp` |
+| **GitOps & Agent 原生** | YAML/JSON 声明式 `plan`/`apply`、Evolith 配方直消费、`--json` 与确定性退出码 | `nebula plan`、`nebula apply`、`nebula capabilities` |
 | **端到端可观测性** | 集群诊断、实时终端面板、流式压测、零 PII 流量形态采样、Prometheus 与 OTLP 链路追踪 | `nebula observe`、`nebula top`、`nebula benchmark` |
 
 ---
@@ -21,7 +21,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 ## 1. 单二进制无头控制面（Zero External Dependencies）
 
 - **一键本地起全栈**：`nebula up` 在单个进程内同时启动 WAL MetaStore、Scheduler 与内置 Router 的 Gateway，无需安装 PostgreSQL、MetaStore 或前端服务。
-- **按角色独立部署**：生产环境可通过同一个 `nebula` 二进制按角色拆分进程部署（`nebula serve meta`、`scheduler`、`router`、`gateway`、`node`、`mcp`）。
+- **按角色独立部署**：生产环境可通过同一个 `nebula` 二进制按角色拆分进程部署（`nebula serve meta`、`scheduler`、`router`、`gateway`、`node`）。
 - **多集群上下文管理**：通过 `nebula context set/use/list` 在 `~/.config/nebula/contexts.json` 中切换开发、测试与生产集群。
 - **Shell 补全**：`nebula completions <bash|zsh|fish|powershell|elvish>` 一键生成自动补全脚本。
 
@@ -75,6 +75,5 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 ## 6. GitOps、AI Agent 原生接口与可观测性
 
 - **声明式 GitOps**：`nebula plan -f` 预览变更差异与 GPU/VRAM 容量预检；`nebula apply -f --dry-run` / `--wait` 幂等收敛集群资源（`pools`、`slos`、`models`），原生兼容 Evolith 导出的 `nebula-deployment.json`。
-- **内置 MCP Server**：`nebula serve mcp` 通过 stdio 暴露 JSON-RPC 2.0 工具集，Claude、Cursor、Antigravity、OpenClaw 等 AI Agent 可直接完成健康诊断、容量核查、GitOps 预览与发布。
 - **确定性机器契约**：所有 CLI 命令支持 `--json`（`stdout` 仅输出合法 JSON），错误返回结构化信封与确定性退出码（`0..5`）。
 - **开箱即用观测与压测**：`nebula observe {overview,doctor,kv,latency,metrics,watch,traces,shadow-shapes}`、`nebula top` 实时终端面板、`nebula capacity` 容量快照、`nebula benchmark` 流式并发压测。

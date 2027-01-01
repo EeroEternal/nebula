@@ -240,33 +240,12 @@ nebula drain --node-id gpu-node-03 --json
 
 ---
 
-## 场景 7：AI Agent / IDE 自治运维（内置 MCP Server）
+## 场景 7：AI Agent / 脚本自治运维（CLI-First `--json` 契约）
 
-**适用对象**：通过 Claude Desktop、Cursor、Antigravity 或自动化运维 Agent 直接查询、诊断并安全变更 Nebula 集群。
-
-### 配置 MCP 客户端
-
-在支持 MCP（Model Context Protocol）的客户端中注册 `nebula serve mcp`：
-
-```json
-{
-  "mcpServers": {
-    "nebula": {
-      "command": "/usr/local/bin/nebula",
-      "args": ["serve", "mcp"],
-      "env": {
-        "NEBULA_META_ENDPOINT": "nebula://127.0.0.1:2380",
-        "NEBULA_GATEWAY_URL": "http://127.0.0.1:8081",
-        "NEBULA_SCHEDULER_URL": "http://127.0.0.1:8082",
-        "NEBULA_GATEWAY_TOKEN": "your-operator-token"
-      }
-    }
-  }
-}
-```
+**适用对象**：通过自动化运维脚本或 AI Agent 直接查询、诊断并安全变更 Nebula 集群。
 
 ### Agent 标准自动化工作流
 
-1. **只读自省与排障**：调用 `nebula_observe_doctor` / `nebula_capacity` / `nebula_observe_overview` 或 CLI `nebula observe doctor --json`。
-2. **变更前预检**：调用 `nebula_plan` 或 `nebula plan -f manifest.yaml --json` 核查差异与显存余量。
+1. **只读自省与排障**：调用 `nebula observe doctor --json`、`nebula capacity --json`、`nebula observe overview --json`。
+2. **变更前预检**：调用 `nebula plan -f manifest.yaml --json` 核查差异与显存余量。
 3. **带退出码门禁执行**：所有 CLI 命令在异常时返回确定性退出码（`0` 成功、`1` 通用错误、`2` SLO/健康违约、`3` 资源不存在、`4` 冲突、`5` 超时），无需解析自然语言日志即可在脚本与 Agent 中可靠决策。

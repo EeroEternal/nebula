@@ -300,8 +300,8 @@ curl -s http://127.0.0.1:8081/v1/score \
 | `NEBULA_ROUTER_STRATEGY` 或 `--routing-strategy` | Router | `prefix_affinity` | ✅ +74% rps 实测 |
 | `NEBULA_ROUTER_KV_EVENTS_BIND` | Router / indexd | 引擎 PUB 连过来的 SUB 端点 | `tcp://0.0.0.0:5557` |
 | `NEBULA_ROUTER_TOKENIZER_DIR` | Router | tokenizer 目录（`<dir>/<model_name>/tokenizer.json` + `tokenizer_config.json`） | ✅ chat 哈希必需 |
-| `NEBULA_KV_HASH_SEED` | Router **和** 执行面（同值！） | block-hash 种子，进引擎 `PYTHONHASHSEED` | `42`（不一致=永不命中，可见回落） |
-| `NEBULA_KV_EVENTS_ENDPOINT` | k8s-controller / node | 引擎侧注入 `--kv-events-config` 等 | Router 的 SUB 地址 |
+| `NEBULA_KV_HASH_SEED` | Router **和** XEngine（同值！） | `sha256_cbor` 链式 block-hash 种子（XEngine 内置实现，无需 `PYTHONHASHSEED`） | `42`（不一致=永不命中，可见回落） |
+| `NEBULA_KV_EVENTS_ENDPOINT` | node / XEngine | 引擎侧注入 `--kv-events-endpoint` | Router 的 SUB 地址 |
 | `NEBULA_ROUTER_PREFIX_TTL_MS` | Router / indexd | 索引 TTL | `300000` |
 | `NEBULA_INDEXD_BIND` | indexd | 引擎唯一稳定端点（Batch 2） | 同 5557 语义 |
 | `NEBULA_INDEXD_SINKS` | indexd | 逗号分隔 Router sink 列表 | `tcp://host:5583,...` |
@@ -318,7 +318,7 @@ curl -s http://127.0.0.1:8081/v1/score \
 | `pin_timeout_sec`（`KvSharingSpec` 字段，非环境变量） | 执行面（引擎 env `NEBULA_KV_PIN_TIMEOUT_SEC`） | pin 租约 TTL（30–1800 s 校验），同时支持显式 `POST /v1/kv/unpin` 提前释放 | 未声明 = 默认 `300` |
 | `pin_budget_gb`（`KvSharingSpec` 字段，非环境变量） | 控制面（容量估算） | 每个副本留给 Tool-Pause pin 的额度，**从 `local_cpu_size_gb` 里减**（pin 不可驱逐，占的是工作集）；必须 `< local_cpu_size_gb`；≥ 一半时容量快照输出 `kv_l1_pin_reserve_high` | 未声明 = 不估算 pin 压力 |
 
-**前缀亲和运维三件套（缺一则亲和永不命中，但安全回落可见）**：引擎 `PYTHONHASHSEED` 固定 + `--prefix-caching-hash-algo sha256_cbor` + Router tokenizer 目录。
+**前缀亲和运维三件套（缺一则亲和永不命中，但安全回落可见）**：Router 与 XEngine 使用相同的 `NEBULA_KV_HASH_SEED`（默认 `42`，XEngine 内置 `sha256_cbor` 链式块哈希，无需额外 `--prefix-caching-hash-algo` 或 `PYTHONHASHSEED`）+ XEngine 配置 `--kv-events-endpoint` 指向 Router 的 `NEBULA_ROUTER_KV_EVENTS_BIND` + Router 配置 `NEBULA_ROUTER_TOKENIZER_DIR`。
 
 **先看有没有 stats**：`least_pending` 在副本间分摊依赖 `/stats/{model_uid}/{replica_id}`（由 `nebula-node` 抓引擎 `/metrics` 写入）。指标 `nebula_router_stage_stats_missing_total` 非零或 `nebula_route_stale_stats_dropped_total` 持续增长，说明 `/stats/` 管道未连通。
 

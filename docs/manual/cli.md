@@ -31,9 +31,6 @@ nebula serve router --listen-addr 0.0.0.0:8080
 nebula serve gateway --listen-addr 0.0.0.0:8081
 nebula serve node --node-id gpu-01
 
-# 启动内置 MCP Server（JSON-RPC 2.0 over stdio，供 Claude / Cursor / Antigravity / OpenClaw 直连）
-nebula serve mcp
-
 # 3 节点 Raft 高可用集群
 PEERS="1=http://m1:2381,2=http://m2:2382,3=http://m3:2383"
 nebula serve meta --node-id 1 --listen 0.0.0.0:2381 --peers "$PEERS" --data-dir /var/lib/nebula/m1
