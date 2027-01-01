@@ -124,66 +124,74 @@ impl ApiKeyStore {
 pub enum VllmInferenceAuth {
     /// Default Nebula mode (`NEBULA_VLLM_COMPAT` not set): standard auth rules apply.
     Disabled,
-    /// `vllm serve` without `--api-key`: vLLM inference/facade routes are open (`Role::Viewer`),
-    /// while `/platform/v1/*` control-plane routes remain strictly protected by standard auth.
+    /// `vllm serve` without `--api-key`: read-only/inference vLLM paths are open (`Role::Viewer`),
+    /// while mutating engine controls (`/sleep`, `/wake_up`, `/pause`, `/resume`,
+    /// `/reset_prefix_cache`) and `/platform/v1/*` remain strictly protected by standard auth.
     Open,
-    /// `vllm serve --api-key ...`: keys grant `Role::Viewer` on vLLM inference/facade routes
-    /// only, and are explicitly forbidden (`403`) on `/platform/v1/*`.
+    /// `vllm serve --api-key ...`: keys grant access to vLLM inference & control paths only,
+    /// and are explicitly forbidden (`403`) on `/platform/v1/*`.
     ApiKeys(Arc<HashSet<String>>),
+    /// `NEBULA_VLLM_API_KEYS` was explicitly set but malformed or empty after filtering.
+    /// Fails closed on all vLLM paths (never falls back to `Open`).
+    Misconfigured,
 }
 
 impl VllmInferenceAuth {
-    pub fn from_env() -> Self {
-        let compat = std::env::var("NEBULA_VLLM_COMPAT").ok().is_some_and(|v| {
+    pub fn parse_env_values(compat_raw: Option<&str>, keys_raw: Option<&str>) -> Self {
+        let compat = compat_raw.is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
         });
         if !compat {
             return Self::Disabled;
         }
-        let raw = std::env::var("NEBULA_VLLM_API_KEYS").unwrap_or_default();
+        let Some(raw) = keys_raw else {
+            return Self::Open;
+        };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Self::Open;
+            tracing::error!("NEBULA_VLLM_API_KEYS is set but empty; failing closed");
+            return Self::Misconfigured;
         }
-        let keys: HashSet<String> = if trimmed.starts_with('[') {
-            serde_json::from_str::<Vec<String>>(trimmed)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|k| !k.is_empty())
-                .collect()
+        let parsed: Option<Vec<String>> = if trimmed.starts_with('[') {
+            serde_json::from_str::<Vec<String>>(trimmed).ok()
         } else {
-            trimmed
-                .split(',')
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-                .map(ToOwned::to_owned)
-                .collect()
+            Some(trimmed.split(',').map(|s| s.trim().to_owned()).collect())
         };
-        if keys.is_empty() {
-            Self::Open
-        } else {
-            Self::ApiKeys(Arc::new(keys))
+        let Some(items) = parsed else {
+            tracing::error!("NEBULA_VLLM_API_KEYS is malformed; failing closed");
+            return Self::Misconfigured;
+        };
+        if items.is_empty() || items.iter().any(|k| k.trim().is_empty()) {
+            tracing::error!("NEBULA_VLLM_API_KEYS contains empty entries; failing closed");
+            return Self::Misconfigured;
         }
+        let keys: HashSet<String> = items.into_iter().map(|k| k.trim().to_owned()).collect();
+        Self::ApiKeys(Arc::new(keys))
+    }
+
+    pub fn from_env() -> Self {
+        let compat = std::env::var("NEBULA_VLLM_COMPAT").ok();
+        let keys = std::env::var("NEBULA_VLLM_API_KEYS").ok();
+        Self::parse_env_values(compat.as_deref(), keys.as_deref())
     }
 }
 
-fn is_vllm_facade_path(path: &str) -> bool {
+fn is_vllm_open_inference_path(path: &str) -> bool {
     if path.starts_with("/platform/") || path == "/platform" || path.starts_with("/v1/admin") {
         return false;
     }
     path.starts_with("/v1/")
         || matches!(
             path,
-            "/tokenize"
-                | "/detokenize"
-                | "/sleep"
-                | "/wake_up"
-                | "/is_sleeping"
-                | "/reset_prefix_cache"
-                | "/pause"
-                | "/resume"
-                | "/is_paused"
+            "/tokenize" | "/detokenize" | "/is_sleeping" | "/is_paused"
         )
+}
+
+fn is_vllm_mutating_control_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/sleep" | "/wake_up" | "/pause" | "/resume" | "/reset_prefix_cache"
+    )
 }
 
 #[derive(Clone)]
@@ -253,12 +261,25 @@ pub async fn gateway_auth_middleware(
         return Ok(next.run(req).await);
     }
 
-    // Isolated vLLM inference auth: governs vLLM facade paths only; NEVER weakens `/platform/v1/*`.
-    if is_vllm_facade_path(&path) {
+    // Isolated vLLM auth:
+    // - Open mode allows unauthenticated access ONLY to inference/read paths (`/v1/*`, `/tokenize`,
+    //   `/detokenize`, `/is_sleeping`, `/is_paused`), keeping mutating engine controls (`/sleep`,
+    //   `/wake_up`, `/pause`, `/resume`, `/reset_prefix_cache`) and `/platform/v1/*` protected.
+    // - ApiKeys mode allows configured vLLM keys on inference & vLLM control paths, and explicitly
+    //   forbids them (403) on `/platform/v1/*`.
+    // - Misconfigured mode fails closed on all vLLM paths (never falls back to Open).
+    let is_vllm_open_path = is_vllm_open_inference_path(&path);
+    let is_vllm_mut_path = is_vllm_mutating_control_path(&path);
+    if is_vllm_open_path || is_vllm_mut_path {
         match &auth.vllm_inference_auth {
             VllmInferenceAuth::Disabled => {}
+            VllmInferenceAuth::Misconfigured => {
+                return Ok(auth::forbidden(
+                    "invalid NEBULA_VLLM_API_KEYS configuration",
+                ));
+            }
             VllmInferenceAuth::Open => {
-                if extract_bearer(&req).is_none() {
+                if is_vllm_open_path && extract_bearer(&req).is_none() {
                     let ctx = AuthContext {
                         principal: "vllm-open".into(),
                         role: Role::Viewer,
@@ -442,6 +463,12 @@ mod tests {
     async fn spawn_auth_app(st: AppState) -> String {
         let app = Router::new()
             .route("/v1/models", get(|| async { StatusCode::OK }))
+            .route("/sleep", axum::routing::post(|| async { StatusCode::OK }))
+            .route("/pause", axum::routing::post(|| async { StatusCode::OK }))
+            .route(
+                "/reset_prefix_cache",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
             .route("/platform/v1/models", get(|| async { StatusCode::OK }))
             .layer(middleware::from_fn_with_state(
                 st.clone(),
@@ -458,8 +485,33 @@ mod tests {
         format!("http://{addr}")
     }
 
+    #[test]
+    fn vllm_auth_env_parser_fails_closed_on_malformed_or_empty_keys() {
+        assert!(matches!(
+            VllmInferenceAuth::parse_env_values(None, None),
+            VllmInferenceAuth::Disabled
+        ));
+        assert!(matches!(
+            VllmInferenceAuth::parse_env_values(Some("1"), None),
+            VllmInferenceAuth::Open
+        ));
+        for bad in ["", "   ", ",", "k1,,k2", "[bad json", "[]", r#"[""]"#] {
+            assert!(
+                matches!(
+                    VllmInferenceAuth::parse_env_values(Some("1"), Some(bad)),
+                    VllmInferenceAuth::Misconfigured
+                ),
+                "expected Misconfigured for NEBULA_VLLM_API_KEYS={bad:?}"
+            );
+        }
+        assert!(matches!(
+            VllmInferenceAuth::parse_env_values(Some("1"), Some(r#"["k1","k2"]"#)),
+            VllmInferenceAuth::ApiKeys(_)
+        ));
+    }
+
     #[tokio::test]
-    async fn vllm_open_mode_allows_v1_inference_but_protects_platform_control_plane() {
+    async fn vllm_open_mode_allows_v1_inference_but_protects_mutations_and_platform() {
         let mut ops = HashMap::new();
         ops.insert(
             "ops-admin".to_owned(),
@@ -481,6 +533,29 @@ mod tests {
                 .status(),
             200
         );
+        // Mutating engine control paths MUST NOT be open unauthenticated in open mode.
+        for mut_path in ["/sleep", "/pause", "/reset_prefix_cache"] {
+            assert_eq!(
+                client
+                    .post(format!("{base}{mut_path}"))
+                    .send()
+                    .await
+                    .expect("mut unauth")
+                    .status(),
+                401,
+                "{mut_path} must reject unauthenticated requests in Open mode"
+            );
+            assert_eq!(
+                client
+                    .post(format!("{base}{mut_path}"))
+                    .bearer_auth("ops-admin")
+                    .send()
+                    .await
+                    .expect("mut admin")
+                    .status(),
+                200
+            );
+        }
         // Control-plane path MUST remain protected (401 without token, 200 with admin token).
         assert_eq!(
             client
@@ -500,6 +575,25 @@ mod tests {
                 .expect("plat admin")
                 .status(),
             200
+        );
+    }
+
+    #[tokio::test]
+    async fn vllm_misconfigured_keys_fail_closed_on_inference() {
+        let base = spawn_auth_app(test_state_with_auth(
+            HashMap::new(),
+            VllmInferenceAuth::Misconfigured,
+        ))
+        .await;
+        let client = reqwest::Client::builder().no_proxy().build().expect("http");
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/models"))
+                .send()
+                .await
+                .expect("misconf")
+                .status(),
+            403
         );
     }
 

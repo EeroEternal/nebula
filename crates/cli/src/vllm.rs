@@ -504,13 +504,26 @@ fn push_kv_flag(args: &mut Vec<String>, flag: &str, value: String) {
     args.push(value);
 }
 
-fn append_api_keys(raw: &str, target: &mut Vec<String>) {
+fn append_api_keys(raw: &str, source: &str, target: &mut Vec<String>) -> Result<(), String> {
+    let mut added = 0usize;
     for part in raw.split(',') {
         let trimmed = part.trim();
-        if !trimmed.is_empty() && !target.iter().any(|k| k == trimmed) {
+        if trimmed.is_empty() {
+            return Err(format!(
+                "invalid {source}: contains empty API key entry (refusing to fall back to open auth)"
+            ));
+        }
+        if !target.iter().any(|k| k == trimmed) {
             target.push(trimmed.to_owned());
         }
+        added += 1;
     }
+    if added == 0 {
+        return Err(format!(
+            "invalid {source}: must specify at least one non-empty API key"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -580,7 +593,7 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
             }
             "--api-key" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
-                append_api_keys(&raw, &mut layer.api_keys);
+                append_api_keys(&raw, "--api-key", &mut layer.api_keys)?;
             }
             "--tensor-parallel-size" | "-tp" | "--world-size" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
@@ -762,7 +775,7 @@ pub fn parse_vllm_serve_args(
     };
     if api_keys.is_empty() {
         if let Some(env_key) = env_api_key {
-            append_api_keys(env_key, &mut api_keys);
+            append_api_keys(env_key, "VLLM_API_KEY", &mut api_keys)?;
         }
     }
     let enable_sleep_mode = cli
@@ -984,6 +997,9 @@ mod tests {
             s(&["/m", "--ssl-certfile", "/c.pem"]),
             s(&["/m", "--tokenizer", "/other/tok"]),
             s(&["/m", "--chat-template", "/custom.jinja"]),
+            s(&["/m", "--api-key", ""]),
+            s(&["/m", "--api-key", " , "]),
+            s(&["/m", "--api-key", "k1,"]),
             s(&["/m", "--definitely-not-a-real-flag"]),
         ] {
             assert!(
@@ -991,5 +1007,7 @@ mod tests {
                 "expected fail-closed error for {bad:?}"
             );
         }
+        assert!(parse_vllm_serve_args(&s(&["/m"]), Some("")).is_err());
+        assert!(parse_vllm_serve_args(&s(&["/m"]), Some(" , ")).is_err());
     }
 }
