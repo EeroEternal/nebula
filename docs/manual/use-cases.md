@@ -39,33 +39,24 @@ nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --max-tokens 64 --json
 
 ---
 
-## 场景 2：双 `xengine`（或多副本）长前缀共享与去重（Coding Agent / RAG）
+## 场景 2：双 `xengine` 多副本长前缀亲和（Coding Agent / RAG）
 
-**适用对象**：多个 `xengine`（或 `vllm` / `sglang`）副本服务同一模型，请求携带大量重复系统提示词、代码库上下文或知识库文档，希望跨副本共享已计算的 KV 前缀并避免 L1 内存重复存储。
+**适用对象**：多个 `xengine` 副本服务同一模型，请求携带大量重复系统提示词、代码库上下文或知识库文档，希望通过 Router 前缀亲和命中 XEngine 本地 APC 缓存（如需跨节点 Shared L2，可在 XEngine 侧启用 `--shared-l2-backend mooncake`）。
 
 ### 架构流向
 
-1. `nebula serve kv` 提供统一的 L1 Host DRAM + L2 NVMe 共享存储与全局索引；
-2. 两个 `xengine` 副本通过 `topology: replicated` + `kv_sharing` 共享同一个 `NEBULA_KV_HASH_SEED` 与 `NEBULA_KV_MANAGER_URL`；
-3. Router 优先按 ZMQ `PrefixIndex` 做 L0 GPU 前缀亲和调度；当热点副本队列繁忙、请求被分流至兄弟副本时，兄弟副本通过 `GET /v1/kv/shared/{model_uid}/{chunk_hash}` 复用已卸载的前缀 KV，写入同前缀时自动零拷贝去重。
+1. Router 采用零 tokenizer、零 ZMQ 的轻量级前缀种子提取（`extract_prefix_seed` 对租户与请求前 2048 字节的 `messages` / `prompt` 计算哈希），配合 Rendezvous 哈希将同前缀请求稳定映射至主副本，持续保持 XEngine 本地 APC 命中；
+2. 当主副本观测陈旧、降级或负载超出集群最小值超过 `NEBULA_PREFIX_OWNER_SLACK`（默认 `4`）时，Router 自动负载感知溢出到更空闲的健康副本。
 
 ### 操作步骤
 
 ```bash
-# 1. 启动原生 Rust KV Cache Manager（8 GiB L1 DRAM + 64 GiB L2 NVMe + ZMQ L0 事件订阅）
-export NEBULA_KV_HASH_SEED=42
-export NEBULA_KV_MANAGER_URL="http://127.0.0.1:9000"
-
-nebula serve kv \
-  --listen 0.0.0.0:9000 \
-  --l1-max-mb 8192 \
-  --l2-disk-dir /nvme/nebula-kv \
-  --l2-max-mb 65536 \
-  --pin-timeout-sec 300 \
-  --zmq-bind tcp://0.0.0.0:5557
+# 1. 启动或配置内嵌 Router 使用 prefix_affinity（独立 Router 传 --routing-strategy prefix_affinity；零 tokenizer / 零 ZMQ 依赖）
+export NEBULA_ROUTER_STRATEGY=prefix_affinity
+export NEBULA_PREFIX_OWNER_SLACK=4
 ```
 
-通过 Gateway Platform API 注册模型并启动带 `kv_sharing` 的双副本 `xengine` 部署：
+通过 Gateway Platform API 注册模型并启动双副本 `xengine` 部署：
 
 ```bash
 # 2. 注册模型规格（或使用 nebula model create / nebula apply）
@@ -77,32 +68,18 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models" \
     "engine_type": "xengine"
   }'
 
-# 3. 启动 2 个 replicated xengine 副本并开启原生 Rust KV 共享与去重
+# 3. 启动 2 个 replicated xengine 副本
 curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-xengine/start" \
   -H 'Content-Type: application/json' \
   -d '{
-    "replicas": 2,
-    "topology": "replicated",
-    "kv_sharing": {
-      "remote_url": "http://127.0.0.1:9000",
-      "serde": "naive",
-      "local_cpu_size_gb": 8,
-      "local_disk_path": "/nvme/nebula-kv",
-      "local_disk_size_gb": 64,
-      "pin_timeout_sec": 300,
-      "pin_budget_gb": 2
-    }
+    "replicas": 2
   }'
 
-# 4. 运维查询 KV 命中、去重与生命周期控制
-nebula kv stats
-nebula kv lookup qwen25-7b-xengine --tokens 1,2,3 --json
-nebula kv pin qwen25-7b-xengine-0 --tokens 1,2,3 --tier L1Dram --ttl-sec 600
-nebula kv unpin qwen25-7b-xengine-0 --tokens 1,2,3
-nebula kv clear qwen25-7b-xengine-0 --tier L1Dram
+# 4. 观测前缀/会话亲和与路由指标
+nebula observe metrics --component router --filter affinity --json
 ```
 
-> 引擎侧 HTTP Connector 对接细节与 `sha256_cbor` 哈希对齐参考实现见 [`../dev/nebula-kv-connector.md`](../dev/nebula-kv-connector.md)。
+> 注：Nebula v3 已移除历史分布式 KV Server（`crates/kv` / `nebula serve kv` / `nebula kv`），Router 前缀亲和也不再依赖 ZMQ 块事件索引或 `NEBULA_KV_HASH_SEED`。如需向外部系统发布 XEngine 块事件，可按需在 XEngine 侧配置 `--kv-events-endpoint` / `NEBULA_KV_HASH_SEED`；如需跨节点共享 KV，可直接使用 XEngine 内置的 Mooncake Shared L2 后端。
 
 ---
 
@@ -147,8 +124,8 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-32b-pd/start" 
   -H 'Content-Type: application/json' \
   -d @pd-split-model.json
 
-# 观察前缀命中、暖路由比例与二维 SLO（TTFT + TPOT）达标情况
-nebula observe kv --json
+# 观察路由亲和指标与二维 SLO（TTFT + TPOT）达标情况
+nebula observe metrics --component router --filter affinity --json
 nebula slo eval qwen25-32b-pd --json
 ```
 
@@ -244,8 +221,7 @@ nebula serve meta \
   --listen 0.0.0.0:2380 \
   --proxy-upstream "nebula://m1:2381,nebula://m2:2382,nebula://m3:2383"
 
-# 3. 多活启动 Scheduler（自动选主防脑裂）、Gateway、Router 与 KV Manager
-nebula serve kv --listen 0.0.0.0:9000 --l1-max-mb 32768
+# 3. 启动 Scheduler、Gateway 与 Router
 nebula serve scheduler --listen-addr 0.0.0.0:8082
 nebula serve gateway --listen-addr 0.0.0.0:8081
 ```
@@ -263,33 +239,12 @@ nebula drain --node-id gpu-node-03 --json
 
 ---
 
-## 场景 7：AI Agent / IDE 自治运维（内置 MCP Server）
+## 场景 7：AI Agent / 脚本自治运维（CLI-First `--json` 契约）
 
-**适用对象**：通过 Claude Desktop、Cursor、Antigravity 或自动化运维 Agent 直接查询、诊断并安全变更 Nebula 集群。
-
-### 配置 MCP 客户端
-
-在支持 MCP（Model Context Protocol）的客户端中注册 `nebula serve mcp`：
-
-```json
-{
-  "mcpServers": {
-    "nebula": {
-      "command": "/usr/local/bin/nebula",
-      "args": ["serve", "mcp"],
-      "env": {
-        "NEBULA_META_ENDPOINT": "nebula://127.0.0.1:2380",
-        "NEBULA_GATEWAY_URL": "http://127.0.0.1:8081",
-        "NEBULA_SCHEDULER_URL": "http://127.0.0.1:8082",
-        "NEBULA_GATEWAY_TOKEN": "your-operator-token"
-      }
-    }
-  }
-}
-```
+**适用对象**：通过自动化运维脚本或 AI Agent 直接查询、诊断并安全变更 Nebula 集群。
 
 ### Agent 标准自动化工作流
 
-1. **只读自省与排障**：调用 `nebula_observe_doctor` / `nebula_capacity` / `nebula_observe_overview` 或 CLI `nebula observe doctor --json`。
-2. **变更前预检**：调用 `nebula_plan` 或 `nebula plan -f manifest.yaml --json` 核查差异与显存余量。
+1. **只读自省与排障**：调用 `nebula observe doctor --json`、`nebula capacity --json`、`nebula observe overview --json`。
+2. **变更前预检**：调用 `nebula plan -f manifest.yaml --json` 核查差异与显存余量。
 3. **带退出码门禁执行**：所有 CLI 命令在异常时返回确定性退出码（`0` 成功、`1` 通用错误、`2` SLO/健康违约、`3` 资源不存在、`4` 冲突、`5` 超时），无需解析自然语言日志即可在脚本与 Agent 中可靠决策。

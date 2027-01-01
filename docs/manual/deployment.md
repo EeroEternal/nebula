@@ -284,58 +284,35 @@ curl -s http://127.0.0.1:8081/v1/score \
 
 | 组件 | 钉死版本 | 升级门禁 |
 |------|----------|----------|
-| nebula 控制面 | workspace 版本（当前 1.10.0） | `./scripts/ci.sh`（本地全量） |
-| 引擎镜像（vLLM / SGLang / xengine） | 任意受支持引擎版本 | `cargo test -p kv` / `nebula serve kv` |
-| Nebula KV Manager（`crates/kv`） | 内置于 `nebula` 单二进制 | `nebula serve kv --listen 0.0.0.0:9000` |
-| MetaStore | 内置于 `nebula` 单二进制 / `metad` | `meta_ctl.py endpoint health` |
-| kv-events 线上格式 | v0.23 字节级校准（map-form/int-hash） | 换引擎版本 = 重跑 prefix-affinity §5 校准 |
+| nebula 控制面 | workspace 版本（当前 3.x） | `./scripts/ci.sh`（本地全量） |
+| 引擎镜像（XEngine） | 对应发布版（与 Nebula 同镜像打包） | `./scripts/ci.sh` + 目标后端烟测 |
+| MetaStore | 内置于 `nebula` 单二进制 | `nebula observe doctor --meta-only` |
+| kv-events 线上格式 | `sha256_cbor` 块事件对齐 | 换引擎版本 = 重跑前缀亲和校验 |
 
 > **升级纪律**：先在测试环境过门禁 → 再改生产 pin。禁止跳门禁直接升。
 
-## 7.6 P1c 前缀亲和与 `pd_split` / 阶段感知部署矩阵
+## 7.6 前缀亲和部署矩阵（Nebula v3 Router）
 
-按角色查表；除 `pd_split` 拓扑下的 `NEBULA_APPROVED_PD_IMAGES` 外全部可选（不设 = 现状行为）：
+Nebula v3 的 `prefix_affinity` 采用**零 tokenizer、零 ZMQ 的轻量级 Rendezvous 前缀路由**（`crates/router/src/lib.rs` `extract_prefix_seed` 直接对租户与请求前 2048 字节的 `messages` / `prompt` 计算哈希，由 `strategy.rs` 按 Rendezvous 选主并在主副本过载/观测陈旧时自动溢出），用于保持各 XEngine 副本本地 APC 命中率：
 
-| 变量 | 设在谁 | 作用 | 默认值 / 真机验证值 |
-|------|--------|------|------------|
-| `NEBULA_ROUTER_STRATEGY` 或 `--routing-strategy` | Router | `prefix_affinity` | ✅ +74% rps 实测 |
-| `NEBULA_ROUTER_KV_EVENTS_BIND` | Router / indexd | 引擎 PUB 连过来的 SUB 端点 | `tcp://0.0.0.0:5557` |
-| `NEBULA_ROUTER_TOKENIZER_DIR` | Router | tokenizer 目录（`<dir>/<model_name>/tokenizer.json` + `tokenizer_config.json`） | ✅ chat 哈希必需 |
-| `NEBULA_KV_HASH_SEED` | Router **和** 执行面（同值！） | block-hash 种子，进引擎 `PYTHONHASHSEED` | `42`（不一致=永不命中，可见回落） |
-| `NEBULA_KV_EVENTS_ENDPOINT` | k8s-controller / node | 引擎侧注入 `--kv-events-config` 等 | Router 的 SUB 地址 |
-| `NEBULA_ROUTER_PREFIX_TTL_MS` | Router / indexd | 索引 TTL | `300000` |
-| `NEBULA_INDEXD_BIND` | indexd | 引擎唯一稳定端点（Batch 2） | 同 5557 语义 |
-| `NEBULA_INDEXD_SINKS` | indexd | 逗号分隔 Router sink 列表 | `tcp://host:5583,...` |
-| `NEBULA_INDEXD_SNAPSHOT_SECS` | indexd | 快照周期（Router 重启自愈） | `60` |
-| `NEBULA_ROUTER_KV_EVENTS_SINK_BIND` | 副本 Router | 收 indexd/对端推送 | `tcp://0.0.0.0:5583` |
-| `NEBULA_ROUTER_KV_EVENTS_PUSH_TO` | 采集 Router | HA 扇出（不用 indexd 时） | 对端 sink 列表 |
-| `NEBULA_KV_MANAGER_URL` | Router / Control / Node / K8s | 原生 Rust Nebula KV Manager 基地址（`http://host:9000`），用于 `/v1/kv/{lookup,pin,unpin,clear}` 与共享 chunk 读写 | 启用 `kv_sharing` 时必填 |
-| `NEBULA_PD_BYPASS_TOKENS` | Router | `pd_split` 短请求直通 Decode 池的 prompt token 阈值（需 Decode 副本有新鲜 `/stats/` 且 `pending_requests == 0` 或 `<= min_prefill_pending`） | `256`（设为 `0` 关闭） |
-| `NEBULA_PD_PREFILL_SPILLOVER_PENDING` | Router | `pd_split` 冷请求在 Prefill 池积压达阈值（`min_prefill_pending >= 阈值`）且某 Decode 副本有新鲜 `/stats/` 且 `pending_requests < min_prefill_pending` 时溢出直跑 Decode 的阈值 | `0`（默认关闭；显式设 `>0` 开启） |
-| `NEBULA_TOOL_PAUSE_TTL_MS` | Router | Agentic tool-call 暂停窗口内租户级 `(tenant_id, x-session-id)` 单次续接租约 TTL（毫秒） | `60000` |
-| `NEBULA_TOOL_PAUSE_PIN_TOKENS` | Router | 观测到 `tool_calls` 后 pin 的会话骨骼前缀 token 数（截到 256 整数倍；`0` 关闭，`<256` 无法 pin）。预算 ≈ `0.11 MB L1 / token`（真机实测） | `4096`（≈0.45 GB L1/会话） |
-| `NEBULA_TOOL_PAUSE_PIN` | Router | 设为 `0`/`false` 关闭 Tool-Pause 自动 pin，但保留 controller 配置 | 不设（有 controller 即启用） |
-| `NEBULA_KV_MANAGER_URL`（Tool-Pause） | Router | Nebula KV Manager 基地址（`http://host:9000`）；Router 未设时会从 `NEBULA_PD_SPLIT_LOOKUP_URL` 去掉 `/lookup` 推导 | 未设 = 不 pin |
-| `pin_timeout_sec`（`KvSharingSpec` 字段，非环境变量） | 执行面（引擎 env `NEBULA_KV_PIN_TIMEOUT_SEC`） | pin 租约 TTL（30–1800 s 校验），同时支持显式 `POST /v1/kv/unpin` 提前释放 | 未声明 = 默认 `300` |
-| `pin_budget_gb`（`KvSharingSpec` 字段，非环境变量） | 控制面（容量估算） | 每个副本留给 Tool-Pause pin 的额度，**从 `local_cpu_size_gb` 里减**（pin 不可驱逐，占的是工作集）；必须 `< local_cpu_size_gb`；≥ 一半时容量快照输出 `kv_l1_pin_reserve_high` | 未声明 = 不估算 pin 压力 |
+| 变量 / 参数 | 设在谁 | 作用 | 默认值 |
+|------|--------|------|--------|
+| `NEBULA_ROUTER_STRATEGY`（内嵌 Router） / `--routing-strategy`（独立 Router） | Gateway / Router | 路由策略（如 `least_pending`、`prefix_affinity`、`workload_aware`） | `least_pending` |
+| `NEBULA_PREFIX_OWNER_SLACK` | Router | Rendezvous 主副本允许超出集群最小负载的缓冲余量，超出则溢出至更空闲的健康副本 | `4` |
+| `NEBULA_ROUTER_SESSION_TTL_MS` / `NEBULA_ROUTER_SESSION_SPILLOVER_SLACK` | Router | 会话亲和续接 TTL 与主副本过载溢出余量 | `300000` / `8` |
+| `NEBULA_ROUTER_STATS_MAX_AGE_MS` | Router | `/stats/` 观测新鲜度窗口（超时视为 `Stale` 触发溢出） | `15000` |
 
-**共享 KV / `pd_split` 的启动顺序**：`nebula serve kv` 必须先于引擎就绪 —— 部署声明 `kv_sharing` 时，`node`（引擎启动前）与 `k8s-controller`（建 Pod 前）会**等 `NEBULA_KV_MANAGER_URL` 的 TCP 端口可连**，超时（`NEBULA_KV_MANAGER_WAIT_MS`，默认 node 60s / controller 30s）则本次不启动、下一轮重试。路由器在连续 50 次全冷后打一条警告并计入 `stage_stats_missing_total{decision="warm_signal_cold"}`。
+> **说明**：Nebula v3 Router **不依赖** `NEBULA_ROUTER_KV_EVENTS_BIND`、`NEBULA_ROUTER_TOKENIZER_DIR`、`NEBULA_KV_MANAGER_URL` 或外部块事件索引。若用户需要向外部观测/索引系统发布 XEngine 块事件，可单独在 XEngine 侧配置可选参数 `--kv-events-endpoint` / `--kv-events-topic` 与 `NEBULA_KV_HASH_SEED`（默认 `42`，XEngine 内置 `sha256_cbor` 哈希），与 Router 的 Rendezvous 前缀路由相互解耦。
 
-**先看有没有 stats**：`pd_split` 的短请求旁路、Prefill 溢流、以及 `least_pending` 在副本间分摊，全部依赖 `/stats/{model_uid}/{replica_id}`（由 `nebula-node` 或 `k8s-controller` 抓引擎 `/metrics` 写入）。指标 `nebula_router_stage_stats_missing_total` 非零或 `nebula_route_stale_stats_dropped_total` 持续增长，就说明这套管道没通 —— 此时任何 `pd_split` 的收益数字都不成立。
+**先看有没有 stats**：`prefix_affinity` 的过载溢出与 `least_pending` 均衡依赖 `/stats/{model_uid}/{replica_id}`（由 `nebula-node` 抓引擎 `/metrics` 写入）。当副本缺少新鲜 `/stats/`（`Stale`/`Unknown`）而存在健康 `Fresh`/`Partial` 副本时，Router 会自动溢出到观测健康的副本。
 
-**运维三件套（缺一则亲和永不命中，但安全回落可见）**：引擎 `PYTHONHASHSEED` 固定 + `--prefix-caching-hash-algo sha256_cbor`（执行面设 `NEBULA_KV_EVENTS_ENDPOINT` 后自动注入）+ Router tokenizer 目录。
-
-**排障核心指标**：
-- `nebula_router_strategy_fallback_total{reason="no_signal"}`：持续增长 = 亲和没生效（查三件套）；
-- `nebula_router_strategy_fallback_total{reason="owner_congested"}`：前缀命中的 owner 副本过载或排队过深，已触发多 owner 次优回退或负载感知回落；
-- `nebula_router_prefix_index_entries`：当前前缀索引规模；
-- `nebula_router_pd_decode_local_hit_total`：`pd_split` 命中 Decode 池本地显存（Tier-1 跳过 Prefill 与远端 KV 拉取）计数；
-- `nebula_router_pd_short_bypass_total`：`pd_split` 短请求直通空闲 Decode 副本计数；
-- `nebula_router_saved_prefill_tokens_total{model_uid}`：**缓存命中的收益口径**（Batch 6.4）—— 被服务副本实际已持有的 prefill token 数（块数 × 16）。冷请求与非所选副本的命中都不计入，可当作节省量的保守下界。
-- `nebula_router_tool_pause_pin_total{result="ok|failed|skipped"}` + `nebula_router_tool_pause_pinned_tokens_total`：Tool-Pause 骨骼前缀 pin 的成功/失败/跳过计数与实际钉住的 L1 token 数（Batch 5.4）。`skipped` 持续增长通常是 `NEBULA_ROUTER_TOKENIZER_DIR` 没配（拿不到 token ids）或骨架不足 256 token；`failed` 看 controller 日志，`num_tokens=0` 表示锚定副本上本来就没这块 KV（集群级 `/lookup` 是 max，per-replica pin 返回 0 正常）。
-- `kv_l1_pin_reserve_high`（容量快照 hint）：`pin_budget_gb` 吃掉了 L1 的一半以上，工作集被挤压；写清了「多少 GB 被留、还剩多少 GB、占多少 %」，不再只是一个无参数的告警名。
-- `nebula_router_stage_prefill_spillover_total`：`pd_split` Prefill 池饱和时溢出至空闲 Decode 副本计数。
-- `nebula_router_stage_stats_missing_total{decision="short_bypass"|"prefill_spillover"|"warm_signal_cold"}`：**因缺少新鲜 `/stats/` 而无法评估**的阶段决策计数。非零意味着 `/stats/` 管道没通（`nebula-node` / `k8s-controller` 的 scrape 没跑或副本不上报），此时短请求旁路与 Prefill 溢流**静默失效**，`pd_split` 会退化成"全部走 Prefill"——排查顺序见下方「数值先看它」。
+**排障核心指标（`crates/router/src/metrics.rs`）**：
+- `nebula_router_affinity_hit_total{kind="session"|"prefix_hint"}`：会话亲和与前缀提示命中计数；
+- `nebula_router_session_affinity_spillover_total`：会话主副本过载或观测陈旧时的溢出计数；
+- `nebula_router_route_stale_stats_dropped_total`：因 `/stats/` 过期被丢弃的观测计数（持续增长说明 `node` 采集链路异常）；
+- `nebula_router_degraded_fallback_total`：退化副本兜底计数；
+- `nebula_router_first_byte_retry_total`：首字节前换副本重试计数；
+- `nebula_router_render_fingerprint_mismatch_total`：渲染指纹不一致计数。
 
 ## 7.7 MetaStore 备份与恢复
 
@@ -358,9 +335,9 @@ tar xzf /backup/nebula-meta-xxx.tar.gz -C /var/lib/nebula
 3. `./scripts/nebula-stack.sh restart-control-plane`（仅滚动重启 Router / Gateway / BFF / k8s-controller，保留 MetaStore 中的 `/deployments/{model_uid}` 期望与运行中的引擎 Pod；注意不要使用 `stop`，`stop` 为全栈下线，会删除 deployment 期望与模型 Pod）；
 4. 验证：`probe_stack.sh` + 发一条推理请求 + Router `/metrics` 无 error 计数增长。
 
-**升级（引擎镜像 / Nebula KV）**：
-1. 运行 `./scripts/ci.sh` 验证 `crates/kv` 单测与端到端测试；
-2. 更新 ModelSpec 的 `docker_image` → controller 感知 → pod 重建（声明式，无需手动删 pod）。
+**升级（引擎镜像 / XEngine）**：
+1. 运行 `./scripts/ci.sh` 验证控制面与集成测试；
+2. 更新模型配置的 `docker_image` 或节点本地 `xe-server` 二进制后平滑重启副本。
 
 **回滚** = 反向重跑上述步骤（版本回退 + 重启）；MetaStore 数据无需回滚（结构体 serde-default 向后兼容）。引擎回滚后**必须**抽查 `no_signal` 计数（线上格式校准风险点）。
 
@@ -462,23 +439,6 @@ retry_statuses = [404, 500, 502, 503, 504]   # 故意不含 429，见「关键�
 - **响应头（含 `x-nebula-*` 回显头）会晚到首个 token**。依赖"尽早拿到 header"的客户端/代理需要知道这一点；对 LLM 流式来说 header 本身没有信息量。
 - 预算两个旋钮：单次尝试 `NEBULA_PROXY_FIRST_BYTE_TIMEOUT_MS`（默认 60s），跨尝试总计 `NEBULA_PROXY_FIRST_BYTE_TOTAL_BUDGET_MS`（默认 90s）。**不要只调大前者**，否则坏集群会把延迟按尝试次数放大。
 - 两条路径都已实现：`nebula-router` 与 `NEBULA_ROUTER_MODE=embedded`（gateway 进程内选 endpoint）都在首块到达后才提交状态；embedded 模式的重试计数是 `nebula_gateway_first_byte_retry_total`，router 模式是 `nebula_router_first_byte_retry_total`。
-
-### 缓存生命周期 API（Batch 6.3）
-
-给运维/Agent 用的 KV 缓存操作面，统一通过 **`NEBULA_KV_MANAGER_URL`**（`nebula serve kv` 的 HTTP API，通常 `http://<host>:9000`）：
-
-| 端点 | 权限 | 作用 |
-|------|------|------|
-| `POST /api/v2/models/{uid}/cache/lookup` | Viewer | `{tokens:[...]}` → `matched_tokens`（0 = 冷） |
-| `POST /api/v2/models/{uid}/cache/pin` | Operator | `{tokens:[...], location?}` → 锁住热门前缀，防驱逐 |
-| `POST /api/v2/models/{uid}/cache/clear` | Operator | `{location?}` → 清空该实例的缓存 |
-| `POST /api/v2/models/{uid}/cache/warmup` | Operator | `{prompt}` → 走 Router 真跑一次推理，把 KV 算出来写进共享存储 |
-
-- `tokens` 必须由调用方提供：控制面没有分词器；`warmup` 之所以收 prompt，是因为**只有引擎能产出 KV**，controller 只能 pin 已存在的。
-- `location` 默认 `LocalCPUBackend`（L1 DRAM 层）。
-- `pin` / `unpin` / `clear` 按 **`{model_uid}-{replica_id}`** 逐个实例下发（与引擎注册时 `NEBULA_KV_INSTANCE_ID` 同一个 helper `kv_instance_id` 生成，两边不会漂）；返回体带 `instances` 与逐实例 `failures`，部分失败不会被报成成功。
-- `lookup` 的命中数按 `{model_uid}-` 前缀过滤，多模型共用一个 controller 时不会把别的模型的缓存算成本模型的命中。
-- 没有 worker 注册时 `pin`/`clear` 会返回上游 500（`The number of tokens … should be the same across all workers.`），说明 shape 正确但没有可操作对象 —— 先确认引擎已注册（`query_worker_info`）。
 
 ### 什么时候不要用
 
