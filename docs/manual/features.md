@@ -11,7 +11,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 | **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,scheduler,router,gateway,node}` |
 | **轻量化 MetaStore** | 内存 / CRC32 WAL+Snapshot 单节点控制面权威存储 | `crates/meta`、`nebula serve meta`、`nebula meta` |
 | **XEngine 原生与异构算力** | 专注纳管 **XEngine（`xe-server serve`）**；支持 CUDA、Ascend NPU、Hygon DCU、T-Head PPU SAIL | `crates/node`、`HardwarePool`、`vllm` 兼容封装 |
-| **状态感知路由** | 最长前缀匹配、`sha256_cbor` 哈希对齐、会话亲和与软逃逸、冷启动坡道与熔断 | `crates/router`、`nebula observe kv` |
+| **状态感知路由** | 零 tokenizer / 零 ZMQ Rendezvous 前缀亲和、负载边界溢出、会话亲和与软逃逸、冷启动坡道与熔断 | `crates/router`、`nebula observe kv` |
 | **统一推理网关与治理** | OpenAI & Anthropic 双协议、零热路径 MetaStore 读取、集群配额分片、SLO、Canary、审计 | `crates/gateway`、`nebula slo`、`nebula canary`、`nebula audit` |
 | **GitOps & Agent 原生** | YAML/JSON 声明式 `plan`/`apply`、Evolith 配方直消费、`--json` 与确定性退出码 | `nebula plan`、`nebula apply`、`nebula capabilities` |
 | **端到端可观测性** | 集群诊断、实时终端面板、流式压测、零 PII 流量形态采样、Prometheus 与 OTLP 链路追踪 | `nebula observe`、`nebula top`、`nebula benchmark` |
@@ -53,9 +53,8 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 ## 4. 状态感知路由（`crates/router`）
 
 - **零热路径 MetaStore 读取**：Gateway 与 Router 热路径仅读取内存响应式快照（`/endpoints/` Watch 推送），MetaStore 短暂抖动不阻塞在线推理。
-- **前缀亲和与联合代价调度**：
-  - 通过 ZMQ 订阅 XEngine KV 事件（`BlockStored` / `BlockRemoved` / `AllBlocksCleared`）维护 `PrefixIndex`，结合 `sha256_cbor` 与共享 `NEBULA_KV_HASH_SEED` 实现跨副本精确块哈希对齐（跨节点 KV 存储由 XEngine 侧 Shared L2 后端如 Mooncake 承担，Nebula v3 不再内置分布式 KV Server）。
-  - 自动从 KV 事件对齐引擎 `block_size`，综合“节省的 Prefill 计算量”与“副本队列等待代价”联合打分，并支持多租户 `cache_salt` 隔离。
+- **前缀亲和与负载边界溢出**：
+  - Router 直接从请求 JSON 的租户与前 2048 字节 `messages`/`prompt` 提取轻量级前缀种子（零 tokenizer、零 ZMQ 依赖），通过 Rendezvous 哈希映射主副本以保持 XEngine 本地 APC 命中，并在主副本过载（超出集群最小值超过 `NEBULA_PREFIX_OWNER_SLACK`，默认 `4`）或观测陈旧时自动溢出至更健康的副本（跨节点 KV 存储由 XEngine 侧 Shared L2 后端如 Mooncake 承担，Nebula v3 不再内置分布式 KV Server）。
 - **会话亲和与软逃逸**：
   - 识别多轮对话与 Coding Agent 的 `finish_reason == "tool_calls"` 停顿窗口，自动建立单次延续租约；当目标副本过载或发生抢占时触发软逃逸，避免尾部雪崩。
 - **P2C 均衡、冷启动坡道与熔断**：新加入副本受冷启动保护坡道平滑接流；基于滑动窗口抢占惩罚与熔断机制隔离异常副本。

@@ -45,16 +45,15 @@ nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --max-tokens 64 --json
 
 ### 架构流向
 
-1. 两个 `xengine` 副本与 Router 共享同一个 `NEBULA_KV_HASH_SEED`，XEngine 通过 ZMQ 上报 `BlockStored` / `BlockRemoved` 事件；
-2. Router 维护全局 `PrefixIndex`，优先将请求路由到已缓存最长前缀且队列未过载的 `xengine` 副本。
+1. Router 采用零 tokenizer、零 ZMQ 的轻量级前缀种子提取（`extract_prefix_seed` 对租户与请求前 2048 字节的 `messages` / `prompt` 计算哈希），配合 Rendezvous 哈希将同前缀请求稳定映射至主副本，持续保持 XEngine 本地 APC 命中；
+2. 当主副本观测陈旧、降级或负载超出集群最小值超过 `NEBULA_PREFIX_OWNER_SLACK`（默认 `4`）时，Router 自动负载感知溢出到更空闲的健康副本。
 
 ### 操作步骤
 
 ```bash
-# 1. 配置统一的前缀哈希种子与 Router ZMQ 监听端点
-export NEBULA_KV_HASH_SEED=42
+# 1. 启动或配置内嵌 Router 使用 prefix_affinity（独立 Router 传 --routing-strategy prefix_affinity；零 tokenizer / 零 ZMQ 依赖）
 export NEBULA_ROUTER_STRATEGY=prefix_affinity
-export NEBULA_ROUTER_KV_EVENTS_BIND="tcp://0.0.0.0:5557"
+export NEBULA_PREFIX_OWNER_SLACK=4
 ```
 
 通过 Gateway Platform API 注册模型并启动双副本 `xengine` 部署：
@@ -80,7 +79,7 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-xengine/sta
 nebula observe kv --json
 ```
 
-> 注：Nebula v3 已移除历史分布式 KV Server（`crates/kv` / `nebula serve kv` / `nebula kv`）；XEngine 侧的跨节点共享 KV 可直接使用 XEngine 内置的 Mooncake Shared L2 后端。
+> 注：Nebula v3 已移除历史分布式 KV Server（`crates/kv` / `nebula serve kv` / `nebula kv`），Router 前缀亲和也不再依赖 ZMQ 块事件索引或 `NEBULA_KV_HASH_SEED`。如需向外部系统发布 XEngine 块事件，可按需在 XEngine 侧配置 `--kv-events-endpoint` / `NEBULA_KV_HASH_SEED`；如需跨节点共享 KV，可直接使用 XEngine 内置的 Mooncake Shared L2 后端。
 
 ---
 
