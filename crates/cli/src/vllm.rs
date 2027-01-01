@@ -407,11 +407,7 @@ fn expand_yaml_config_args(path: &Path, source_label: &str) -> Result<Vec<String
         let flag = format!("--{}", key_raw.replace('_', "-"));
         match v {
             serde_yaml::Value::Bool(true) => out.push(flag),
-            serde_yaml::Value::Bool(false) => {
-                if let Some(negated) = negated_bool_flag(&flag) {
-                    out.push(negated.to_owned());
-                }
-            }
+            serde_yaml::Value::Bool(false) => out.push(format!("{flag}=false")),
             serde_yaml::Value::Null => {}
             serde_yaml::Value::String(s) => {
                 out.push(flag);
@@ -554,6 +550,19 @@ fn split_shell_args(raw: &str, source: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn parse_optional_bool_inline(flag: &str, inline: Option<&str>) -> Result<bool, String> {
+    match inline {
+        None => Ok(true),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            other => Err(format!(
+                "invalid boolean value `{other}` for `{flag}` (expected true or false)"
+            )),
+        },
+    }
+}
+
 fn canonical_xengine_flag_key(flag: &str) -> &str {
     match flag {
         "--no-enable-prefix-caching" => "--enable-prefix-caching",
@@ -566,41 +575,43 @@ fn canonical_xengine_flag_key(flag: &str) -> &str {
     }
 }
 
-fn is_xengine_bool_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--enable-prefix-caching"
-            | "--no-enable-prefix-caching"
-            | "--enable-sleep-mode"
-            | "--no-enable-sleep-mode"
-    ) || NATIVE_XENGINE_BOOL_FLAGS.contains(&flag)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XEngineArgAction {
+    SetValue { flag: String, value: String },
+    SetBool { flag: String },
+    ClearFlag { canonical_key: String },
 }
 
-fn merge_xengine_args(model_dir: &str, layers: &[&[String]]) -> Vec<String> {
+fn merge_xengine_args(model_dir: &str, layers: &[&[XEngineArgAction]]) -> Vec<String> {
     let mut entries: Vec<(String, Vec<String>)> = vec![(
         "--model-dir".to_owned(),
         vec!["--model-dir".to_owned(), model_dir.to_owned()],
     )];
 
     for layer in layers {
-        let mut idx = 0;
-        while idx < layer.len() {
-            let flag = &layer[idx];
-            let key = canonical_xengine_flag_key(flag).to_owned();
-            let tokens = if is_xengine_bool_flag(flag) {
-                idx += 1;
-                vec![flag.clone()]
-            } else if let Some(val) = layer.get(idx + 1) {
-                idx += 2;
-                vec![flag.clone(), val.clone()]
-            } else {
-                idx += 1;
-                vec![flag.clone()]
-            };
-            if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
-                entries[pos].1 = tokens;
-            } else {
-                entries.push((key, tokens));
+        for action in *layer {
+            match action {
+                XEngineArgAction::SetValue { flag, value } => {
+                    let key = flag.clone();
+                    let tokens = vec![flag.clone(), value.clone()];
+                    if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
+                        entries[pos].1 = tokens;
+                    } else {
+                        entries.push((key, tokens));
+                    }
+                }
+                XEngineArgAction::SetBool { flag } => {
+                    let key = canonical_xengine_flag_key(flag).to_owned();
+                    let tokens = vec![flag.clone()];
+                    if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
+                        entries[pos].1 = tokens;
+                    } else {
+                        entries.push((key, tokens));
+                    }
+                }
+                XEngineArgAction::ClearFlag { canonical_key } => {
+                    entries.retain(|(existing, _)| existing != canonical_key);
+                }
             }
         }
     }
@@ -644,7 +655,7 @@ fn normalize_kv_cache_dtype(raw: &str) -> Result<String, String> {
     }
 }
 
-fn parse_kv_events_config(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn parse_kv_events_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Result<(), String> {
     let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid JSON for --kv-events-config: {e}"))?;
     let Some(obj) = val.as_object() else {
@@ -659,20 +670,18 @@ fn parse_kv_events_config(raw: &str, out: &mut Vec<String>) -> Result<(), String
     }
     if let Some(endpoint) = obj.get("endpoint").and_then(serde_json::Value::as_str) {
         if !endpoint.trim().is_empty() {
-            out.push("--kv-events-endpoint".to_owned());
-            out.push(endpoint.trim().to_owned());
+            push_kv_flag(out, "--kv-events-endpoint", endpoint.trim().to_owned());
         }
     }
     if let Some(topic) = obj.get("topic").and_then(serde_json::Value::as_str) {
         if !topic.trim().is_empty() {
-            out.push("--kv-events-topic".to_owned());
-            out.push(topic.trim().to_owned());
+            push_kv_flag(out, "--kv-events-topic", topic.trim().to_owned());
         }
     }
     Ok(())
 }
 
-fn parse_speculative_config(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn parse_speculative_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Result<(), String> {
     let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid JSON for --speculative-config: {e}"))?;
     let Some(obj) = val.as_object() else {
@@ -689,36 +698,59 @@ fn parse_speculative_config(raw: &str, out: &mut Vec<String>) -> Result<(), Stri
                 ));
             }
         };
-        out.push("--speculative-method".to_owned());
-        out.push(mapped.to_owned());
+        push_kv_flag(out, "--speculative-method", mapped.to_owned());
     }
     if let Some(n) = obj
         .get("num_speculative_tokens")
         .and_then(serde_json::Value::as_u64)
     {
-        out.push("--num-speculative-tokens".to_owned());
-        out.push(n.to_string());
+        push_kv_flag(out, "--num-speculative-tokens", n.to_string());
     }
     if let Some(max_k) = obj
         .get("prompt_lookup_max")
         .and_then(serde_json::Value::as_u64)
     {
-        out.push("--prompt-lookup-max".to_owned());
-        out.push(max_k.to_string());
+        push_kv_flag(out, "--prompt-lookup-max", max_k.to_string());
     }
     if let Some(min_k) = obj
         .get("prompt_lookup_min")
         .and_then(serde_json::Value::as_u64)
     {
-        out.push("--prompt-lookup-min".to_owned());
-        out.push(min_k.to_string());
+        push_kv_flag(out, "--prompt-lookup-min", min_k.to_string());
     }
     Ok(())
 }
 
-fn push_kv_flag(args: &mut Vec<String>, flag: &str, value: String) {
-    args.push(flag.to_owned());
-    args.push(value);
+fn push_kv_flag(args: &mut Vec<XEngineArgAction>, flag: &str, value: String) {
+    args.push(XEngineArgAction::SetValue {
+        flag: flag.to_owned(),
+        value,
+    });
+}
+
+fn push_bool_action(args: &mut Vec<XEngineArgAction>, flag: &str, enabled: bool) {
+    if flag.starts_with("--no-") {
+        let chosen = if enabled {
+            flag
+        } else {
+            canonical_xengine_flag_key(flag)
+        };
+        args.push(XEngineArgAction::SetBool {
+            flag: chosen.to_owned(),
+        });
+    } else if enabled {
+        args.push(XEngineArgAction::SetBool {
+            flag: flag.to_owned(),
+        });
+    } else if let Some(negated) = negated_bool_flag(flag) {
+        args.push(XEngineArgAction::SetBool {
+            flag: negated.to_owned(),
+        });
+    } else {
+        args.push(XEngineArgAction::ClearFlag {
+            canonical_key: flag.to_owned(),
+        });
+    }
 }
 
 fn append_api_keys(raw: &str, source: &str, target: &mut Vec<String>) -> Result<(), String> {
@@ -753,7 +785,7 @@ struct ParsedLayer {
     enable_sleep_mode: Option<bool>,
     world_size: Option<u32>,
     xengine_backend: Option<String>,
-    xengine_args: Vec<String>,
+    xengine_args: Vec<XEngineArgAction>,
     ignored_flags: Vec<String>,
 }
 
@@ -870,22 +902,22 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
                 push_kv_flag(&mut layer.xengine_args, "--kv-cache-dtype", normalized);
             }
             "--enable-prefix-caching" => {
-                layer
-                    .xengine_args
-                    .push("--enable-prefix-caching".to_owned());
+                let enabled = parse_optional_bool_inline(flag, inline)?;
+                push_bool_action(&mut layer.xengine_args, flag, enabled);
             }
             "--no-enable-prefix-caching" => {
-                layer
-                    .xengine_args
-                    .push("--no-enable-prefix-caching".to_owned());
+                let negated = parse_optional_bool_inline(flag, inline)?;
+                push_bool_action(&mut layer.xengine_args, flag, negated);
             }
             "--enable-sleep-mode" => {
-                layer.enable_sleep_mode = Some(true);
-                layer.xengine_args.push("--enable-sleep-mode".to_owned());
+                let enabled = parse_optional_bool_inline(flag, inline)?;
+                layer.enable_sleep_mode = Some(enabled);
+                push_bool_action(&mut layer.xengine_args, flag, enabled);
             }
             "--no-enable-sleep-mode" => {
-                layer.enable_sleep_mode = Some(false);
-                layer.xengine_args.push("--no-enable-sleep-mode".to_owned());
+                let negated = parse_optional_bool_inline(flag, inline)?;
+                layer.enable_sleep_mode = Some(!negated);
+                push_bool_action(&mut layer.xengine_args, flag, negated);
             }
             "--otlp-traces-endpoint" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
@@ -910,9 +942,13 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
                 parse_speculative_config(&raw, &mut layer.xengine_args)?;
             }
             "--enable-lora" | "--headless" | "--grpc" => {
-                return Err(format!(
-                    "`{flag}` is not supported by the Nebula + XEngine vLLM wrapper"
-                ));
+                let enabled = parse_optional_bool_inline(flag, inline)?;
+                if enabled {
+                    return Err(format!(
+                        "`{flag}` is not supported by the Nebula + XEngine vLLM wrapper"
+                    ));
+                }
+                layer.ignored_flags.push(format!("{flag}=false"));
             }
             f if UNSUPPORTED_SECURITY_OR_SEMANTIC_VALUE_FLAGS.contains(&f) => {
                 let _ = take_value(flag, inline, tokens, &mut idx)?;
@@ -925,10 +961,16 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
                 push_kv_flag(&mut layer.xengine_args, f, raw);
             }
             f if NATIVE_XENGINE_BOOL_FLAGS.contains(&f) => {
-                layer.xengine_args.push(f.to_owned());
+                let enabled = parse_optional_bool_inline(f, inline)?;
+                push_bool_action(&mut layer.xengine_args, f, enabled);
             }
             f if IGNORED_BOOL_FLAGS.contains(&f) => {
-                layer.ignored_flags.push(f.to_owned());
+                let enabled = parse_optional_bool_inline(f, inline)?;
+                layer.ignored_flags.push(if enabled {
+                    f.to_owned()
+                } else {
+                    format!("{f}=false")
+                });
             }
             f if IGNORED_VALUE_FLAGS.contains(&f) => {
                 let _ = take_value(flag, inline, tokens, &mut idx)?;
@@ -1505,5 +1547,127 @@ mod tests {
         )
         .expect("whitespace XENGINE_EXTRA_ARGS should succeed");
         assert_eq!(empty_extra.model_dir, "/m");
+    }
+
+    #[test]
+    fn higher_layer_false_clears_positive_only_bool_flags_and_handles_inline_bools() {
+        let pid = std::process::id();
+        let cli_yaml = std::env::temp_dir().join(format!("nebula_vllm_bool_clear_{pid}.yaml"));
+        std::fs::write(
+            &cli_yaml,
+            "spec_greedy_only: false\n\
+             spec_mixed_prefill: false\n\
+             enable_hot_reload: false\n",
+        )
+        .expect("write yaml");
+
+        let cli_yaml_str = cli_yaml.display().to_string();
+        let cleared = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--config", &cli_yaml_str]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--spec-greedy-only --spec-mixed-prefill --enable-hot-reload",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("yaml false should clear lower-layer positive-only flags");
+        assert!(!cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+        assert!(!cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-mixed-prefill"));
+        assert!(!cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--enable-hot-reload"));
+        assert!(cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-hot-reload"));
+
+        // Explicit CLI can re-enable a cleared flag or toggle via inline `=true`/`=false`.
+        let inline_plan = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/m",
+                "--config",
+                &cli_yaml_str,
+                "--spec-greedy-only=true",
+                "--enable-hot-reload=false",
+                "--enable-sleep-mode=false",
+                "--enable-prefix-caching=false",
+                "--no-dynamic-prefill-budget=false",
+                "--trust-remote-code=false",
+                "--enable-lora=false",
+            ]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("--spec-mixed-prefill --enable-sleep-mode"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("inline bools should parse accurately");
+        let _ = std::fs::remove_file(&cli_yaml);
+
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+        assert!(!inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-mixed-prefill"));
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-hot-reload"));
+        assert!(!inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--enable-hot-reload"));
+        assert!(!inline_plan.enable_sleep_mode);
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-sleep-mode"));
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-prefix-caching"));
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--dynamic-prefill-budget"));
+
+        // Inline `--spec-greedy-only=false` on CLI clears lower-layer `--spec-greedy-only`.
+        let cli_cleared = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--spec-greedy-only=false"]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("--spec-greedy-only"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("cli inline false should clear positive-only flag");
+        assert!(!cli_cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+
+        // Invalid inline boolean values and unsupported `=true` must fail closed.
+        for bad in [
+            s(&["/m", "--enable-hot-reload=maybe"]),
+            s(&["/m", "--spec-greedy-only=2"]),
+            s(&["/m", "--enable-sleep-mode=invalid"]),
+            s(&["/m", "--trust-remote-code=bogus"]),
+            s(&["/m", "--enable-lora=true"]),
+            s(&["/m", "--enable-lora=maybe"]),
+        ] {
+            assert!(
+                parse_vllm_serve_args(&bad, None).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
     }
 }
