@@ -58,11 +58,9 @@ nebula completions zsh > ~/.zsh/completions/_nebula
 ```bash
 nebula observe overview [--summary] --json
 nebula observe doctor [--meta-only] --json
-nebula observe kv --json
-nebula observe latency --component router --json
+nebula observe metrics --component router --filter affinity --json
 nebula observe metrics --component all --filter kv --json
 nebula observe watch --prefix /endpoints/ --limit 20 --json
-nebula observe traces --limit 20 --json
 
 # 内置流式并发压测（TTFT / TPOT / E2E p50/p95/p99 与 tok/s）
 nebula benchmark -m qwen-7b --requests 16 --concurrency 4 --json

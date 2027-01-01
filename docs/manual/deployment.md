@@ -299,7 +299,7 @@ Nebula v3 的 `prefix_affinity` 采用**零 tokenizer、零 ZMQ 的轻量级 Ren
 |------|--------|------|--------|
 | `NEBULA_ROUTER_STRATEGY`（内嵌 Router） / `--routing-strategy`（独立 Router） | Gateway / Router | 路由策略（如 `least_pending`、`prefix_affinity`、`workload_aware`） | `least_pending` |
 | `NEBULA_PREFIX_OWNER_SLACK` | Router | Rendezvous 主副本允许超出集群最小负载的缓冲余量，超出则溢出至更空闲的健康副本 | `4` |
-| `NEBULA_ROUTER_SESSION_TTL_MS` / `NEBULA_ROUTER_SESSION_SPILLOVER_SLACK` | Router | 会话亲和续接 TTL 与主副本过载溢出余量 | `60000` / `4` |
+| `NEBULA_ROUTER_SESSION_TTL_MS` / `NEBULA_ROUTER_SESSION_SPILLOVER_SLACK` | Router | 会话亲和续接 TTL 与主副本过载溢出余量 | `300000` / `8` |
 | `NEBULA_ROUTER_STATS_MAX_AGE_MS` | Router | `/stats/` 观测新鲜度窗口（超时视为 `Stale` 触发溢出） | `15000` |
 
 > **说明**：Nebula v3 Router **不依赖** `NEBULA_ROUTER_KV_EVENTS_BIND`、`NEBULA_ROUTER_TOKENIZER_DIR`、`NEBULA_KV_MANAGER_URL` 或外部块事件索引。若用户需要向外部观测/索引系统发布 XEngine 块事件，可单独在 XEngine 侧配置可选参数 `--kv-events-endpoint` / `--kv-events-topic` 与 `NEBULA_KV_HASH_SEED`（默认 `42`，XEngine 内置 `sha256_cbor` 哈希），与 Router 的 Rendezvous 前缀路由相互解耦。

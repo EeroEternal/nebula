@@ -11,7 +11,7 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 | **单二进制全栈** | 单一 `nebula` 可执行文件内嵌控制面全角色，零外部数据库依赖 | `nebula up` / `nebula serve {meta,scheduler,router,gateway,node}` |
 | **轻量化 MetaStore** | 内存 / CRC32 WAL+Snapshot 单节点控制面权威存储 | `crates/meta`、`nebula serve meta`、`nebula meta` |
 | **XEngine 原生与异构算力** | 专注纳管 **XEngine（`xe-server serve`）**；支持 CUDA、Ascend NPU、Hygon DCU、T-Head PPU SAIL | `crates/node`、`HardwarePool`、`vllm` 兼容封装 |
-| **状态感知路由** | 零 tokenizer / 零 ZMQ Rendezvous 前缀亲和、负载边界溢出、会话亲和与软逃逸、冷启动坡道与熔断 | `crates/router`、`nebula observe kv` |
+| **状态感知路由** | 零 tokenizer / 零 ZMQ Rendezvous 前缀亲和、负载边界溢出、会话亲和与软逃逸、冷启动坡道与熔断 | `crates/router`、`nebula observe metrics --component router` |
 | **统一推理网关与治理** | OpenAI & Anthropic 双协议、零热路径 MetaStore 读取、集群配额分片、SLO、Canary、审计 | `crates/gateway`、`nebula slo`、`nebula canary`、`nebula audit` |
 | **GitOps & Agent 原生** | YAML/JSON 声明式 `plan`/`apply`、Evolith 配方直消费、`--json` 与确定性退出码 | `nebula plan`、`nebula apply`、`nebula capabilities` |
 | **端到端可观测性** | 集群诊断、实时终端面板、流式压测、零 PII 流量形态采样、Prometheus 与 OTLP 链路追踪 | `nebula observe`、`nebula top`、`nebula benchmark` |
@@ -75,4 +75,4 @@ Nebula 是纯 Rust 实现的**无头（Headless）、CLI-First、XEngine 专属�
 
 - **声明式 GitOps**：`nebula plan -f` 预览变更差异与 GPU/VRAM 容量预检；`nebula apply -f --dry-run` / `--wait` 幂等收敛集群资源（`pools`、`slos`、`models`），原生兼容 Evolith 导出的 `nebula-deployment.json`。
 - **确定性机器契约**：所有 CLI 命令支持 `--json`（`stdout` 仅输出合法 JSON），错误返回结构化信封与确定性退出码（`0..5`）。
-- **开箱即用观测与压测**：`nebula observe {overview,doctor,kv,latency,metrics,watch,traces,shadow-shapes}`、`nebula top` 实时终端面板、`nebula capacity` 容量快照、`nebula benchmark` 流式并发压测。
+- **开箱即用观测与压测**：`nebula observe {overview,doctor,metrics,watch}`、`nebula top` 实时终端面板、`nebula capacity` 容量快照、`nebula benchmark` 流式并发压测。

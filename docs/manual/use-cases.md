@@ -75,8 +75,8 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-7b-xengine/sta
     "replicas": 2
   }'
 
-# 4. 观测前缀亲和命中与路由指标
-nebula observe kv --json
+# 4. 观测前缀/会话亲和与路由指标
+nebula observe metrics --component router --filter affinity --json
 ```
 
 > 注：Nebula v3 已移除历史分布式 KV Server（`crates/kv` / `nebula serve kv` / `nebula kv`），Router 前缀亲和也不再依赖 ZMQ 块事件索引或 `NEBULA_KV_HASH_SEED`。如需向外部系统发布 XEngine 块事件，可按需在 XEngine 侧配置 `--kv-events-endpoint` / `NEBULA_KV_HASH_SEED`；如需跨节点共享 KV，可直接使用 XEngine 内置的 Mooncake Shared L2 后端。
@@ -124,8 +124,8 @@ curl -sf -X POST "http://127.0.0.1:8081/platform/v1/models/qwen25-32b-pd/start" 
   -H 'Content-Type: application/json' \
   -d @pd-split-model.json
 
-# 观察前缀命中、暖路由比例与二维 SLO（TTFT + TPOT）达标情况
-nebula observe kv --json
+# 观察路由亲和指标与二维 SLO（TTFT + TPOT）达标情况
+nebula observe metrics --component router --filter affinity --json
 nebula slo eval qwen25-32b-pd --json
 ```
 
