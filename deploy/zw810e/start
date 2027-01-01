@@ -1,5 +1,28 @@
 #!/bin/bash
 set -eo pipefail
+if [[ "${1:-}" == "vllm" ]]; then
+    if [[ ! -f /usr/local/PPU_SDK/envsetup.sh || ! -f /usr/local/pccl/envsetup.sh ]]; then
+        echo "Mount the licensed SAIL runtime volume read-only at /usr" >&2
+        exit 2
+    fi
+    export PPU_SDK=/usr/local/PPU_SDK PCCL_PATH=/usr/local/pccl PPU_VERSION=2.2.1
+    export PPU_HOME=$PPU_SDK CUDA_HOME=$PPU_SDK/CUDA_SDK
+    export CUDA_PATH=$CUDA_HOME CUDA_TOOLKIT_ROOT=$CUDA_HOME CUDA_SDK=$CUDA_HOME CUDACXX=$CUDA_HOME/bin/nvcc
+    export UMD_PLATFORM_TYPE=1 HGGC_DRIVER_CANDIDATE=UMD NCCL_PATH=$PCCL_PATH/nccl_wrapper
+    export LD_LIBRARY_PATH=/usr/local/lib/python3.12/site-packages/z3/lib:/usr/local/lib/python3.12/site-packages/torch/lib:/usr/local/lib/python3.12/site-packages/torchcodec:/usr/local/lib
+    source "$PPU_SDK/envsetup.sh"
+    source "$PCCL_PATH/envsetup.sh"
+    export PATH=/opt/nebula/bin:/opt/xengine/bin:$PATH
+    evokernels_whl="evokernels-0.2.10-py3-none-any.whl"
+    if [[ -f "$XENGINE_WORKER_ROOT/third_party/evokernels.sha256" ]]; then
+        pinned_whl=$(awk 'NF>=2 {print $2; exit}' "$XENGINE_WORKER_ROOT/third_party/evokernels.sha256")
+        if [[ -n "$pinned_whl" ]]; then
+            evokernels_whl="$pinned_whl"
+        fi
+    fi
+    export PYTHONPATH="/opt/nebula/vllm_shim:$XENGINE_WORKER_ROOT:$XENGINE_WORKER_ROOT/third_party/$evokernels_whl"
+    exec nebula vllm "${@:2}"
+fi
 if [[ "$#" != 1 || "$1" != serve ]]; then
     exec nebula "$@"
 fi

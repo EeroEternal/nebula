@@ -140,6 +140,18 @@ pub async fn run_serve_command(subcommand: ServeCommand) -> CliResult {
     }
 }
 
+/// Configuration for starting a local Nebula stack via `nebula up` or `vllm serve`.
+pub struct UpOptions {
+    pub data_dir: Option<PathBuf>,
+    pub meta_port: u16,
+    pub scheduler_port: u16,
+    pub gateway_host: String,
+    pub gateway_port: u16,
+    pub auth_disabled: bool,
+    pub xengine: Option<(String, String)>,
+    pub allow_slash_model_name: bool,
+}
+
 /// One-command local/single-host stack (`nebula up`):
 /// in-process WAL/memory MetaStore + `scheduler` + `gateway` (with embedded router).
 pub async fn run_up_command(
@@ -150,8 +162,39 @@ pub async fn run_up_command(
     auth_disabled: bool,
     xengine: Option<(String, String)>,
 ) -> CliResult {
+    run_up_with_options(UpOptions {
+        data_dir,
+        meta_port,
+        scheduler_port,
+        gateway_host: "0.0.0.0".to_owned(),
+        gateway_port,
+        auth_disabled,
+        xengine,
+        allow_slash_model_name: false,
+    })
+    .await
+}
+
+/// One-command local/single-host stack bound to an explicit [`UpOptions`].
+pub async fn run_up_with_options(opts: UpOptions) -> CliResult {
+    let UpOptions {
+        data_dir,
+        meta_port,
+        scheduler_port,
+        gateway_host,
+        gateway_port,
+        auth_disabled,
+        xengine,
+        allow_slash_model_name,
+    } = opts;
     let attached = xengine
-        .map(|(url, model)| crate::xengine::Attachment::new(&url, model))
+        .map(|(url, model)| {
+            if allow_slash_model_name {
+                crate::xengine::Attachment::new_with_options(&url, model, true)
+            } else {
+                crate::xengine::Attachment::new(&url, model)
+            }
+        })
         .transpose()?;
     let meta_addr: SocketAddr = format!("127.0.0.1:{meta_port}")
         .parse()
@@ -192,9 +235,14 @@ pub async fn run_up_command(
     ];
     let mut sched_task = tokio::spawn(async move { scheduler::run_from_args(sched_args).await });
 
+    let gw_listen = if gateway_host.contains(':') && !gateway_host.starts_with('[') {
+        format!("[{gateway_host}]:{gateway_port}")
+    } else {
+        format!("{gateway_host}:{gateway_port}")
+    };
     let gw_args = vec![
         "--listen-addr".to_string(),
-        format!("0.0.0.0:{gateway_port}"),
+        gw_listen,
         "--meta-endpoint".to_string(),
         meta_uri.clone(),
         "--router-mode".to_string(),

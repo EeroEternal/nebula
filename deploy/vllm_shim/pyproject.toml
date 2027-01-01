@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm"
+version = "3.0.0"
+description = "Drop-in vLLM CLI/module shim delegating to Nebula + XEngine"
+requires-python = ">=3.10"
+
+[project.scripts]
+vllm = "vllm.entrypoints.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vllm*"]
