@@ -313,6 +313,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures-util",
+ "hmac",
  "http",
  "reqwest",
  "serde",

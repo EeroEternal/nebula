@@ -49,12 +49,24 @@ pub async fn prepare_upstream(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let mut ctx = build_gateway_execution_context(headers, auth.tenant_id.as_deref(), None);
-    if st.auth.env.multi_tenant && ctx.tenant_id.is_none() {
-        st.metrics.record_tenant_deny("tenant_identity_missing");
-        return Err(common::auth::tenant_denied(
-            "tenant_identity_missing",
-            "multi-tenant mode requires an authenticated tenant identity",
-        ));
+    if st.auth.env.multi_tenant {
+        match ctx.tenant_id.as_deref() {
+            None => {
+                st.metrics.record_tenant_deny("tenant_identity_missing");
+                return Err(common::auth::tenant_denied(
+                    "tenant_identity_missing",
+                    "multi-tenant mode requires an authenticated tenant identity",
+                ));
+            }
+            Some(tid) if !common::is_valid_trusted_tenant_id(tid) => {
+                st.metrics.record_tenant_deny("tenant_identity_invalid");
+                return Err(common::auth::tenant_denied(
+                    "tenant_identity_invalid",
+                    "authenticated tenant identity is invalid",
+                ));
+            }
+            Some(_) => {}
+        }
     }
     if ctx.session_id.is_some() {
         st.metrics
@@ -200,11 +212,14 @@ pub async fn prepare_upstream(
     }
     inject_execution_context(&mut outbound, &ctx);
     let proxy_secret = std::env::var(ENV_TRUSTED_PROXY_SECRET).ok();
-    inject_trusted_tenant_signature(
+    if let Err(resp) = inject_trusted_tenant_signature(
         &mut outbound,
         ctx.tenant_id.as_deref(),
         proxy_secret.as_deref(),
-    );
+    ) {
+        st.metrics.record_tenant_deny("tenant_identity_invalid");
+        return Err(*resp);
+    }
     common::telemetry::inject_trace_context(&mut outbound);
     let req_headers = to_reqwest_headers(&outbound);
 
@@ -912,20 +927,28 @@ fn inject_trusted_tenant_signature(
     outbound: &mut HeaderMap,
     tenant_id: Option<&str>,
     proxy_secret: Option<&str>,
-) {
+) -> Result<(), Box<Response>> {
     outbound.remove(HeaderName::from_static(HEADER_TENANT_SIG));
-    let (Some(tenant), Some(secret)) = (tenant_id, proxy_secret) else {
-        return;
+    let Some(secret) = proxy_secret.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
     };
-    let secret = secret.trim();
-    if secret.is_empty() {
-        return;
-    }
-    if let Some(sig) = sign_trusted_tenant_header(secret.as_bytes(), tenant) {
-        if let Ok(val) = HeaderValue::from_str(&sig) {
-            outbound.insert(HeaderName::from_static(HEADER_TENANT_SIG), val);
-        }
-    }
+    let Some(tenant) = tenant_id else {
+        return Ok(());
+    };
+    let sig = sign_trusted_tenant_header(secret.as_bytes(), tenant).ok_or_else(|| {
+        Box::new(common::auth::tenant_denied(
+            "tenant_identity_invalid",
+            "authenticated tenant identity cannot be signed for trusted proxy forwarding",
+        ))
+    })?;
+    let val = HeaderValue::from_str(&sig).map_err(|_| {
+        Box::new(common::auth::tenant_denied(
+            "tenant_identity_invalid",
+            "failed to encode trusted tenant signature header",
+        ))
+    })?;
+    outbound.insert(HeaderName::from_static(HEADER_TENANT_SIG), val);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1451,6 +1474,19 @@ mod tests {
             .expect("multi-tenant mode must fail closed when auth.tenant_id is None");
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
 
+        // Oversized or invalid tenant identity must fail closed in multi-tenant mode.
+        let oversized = AuthContext {
+            role: common::auth::Role::Viewer,
+            tenant_id: Some("t".repeat(129)),
+            principal: "bad-tenant-token".into(),
+        };
+        let oversized_err =
+            prepare_upstream_from_json(&st, &oversized, &spoofed, &body, None, None)
+                .await
+                .err()
+                .expect("oversized tenant_id must fail closed");
+        assert_eq!(oversized_err.status(), StatusCode::FORBIDDEN);
+
         // Trust boundary strips spoofed headers and signs authenticated tenant_id.
         let mut outbound = spoofed.clone();
         let mut ctx = build_gateway_execution_context(&spoofed, Some("acme"), None);
@@ -1458,19 +1494,38 @@ mod tests {
         assert!(outbound.get(HEADER_TENANT_ID).is_none());
         assert!(outbound.get(HEADER_TENANT_SIG).is_none());
         inject_execution_context(&mut outbound, &ctx);
-        inject_trusted_tenant_signature(&mut outbound, ctx.tenant_id.as_deref(), Some("secret-1"));
+        inject_trusted_tenant_signature(
+            &mut outbound,
+            ctx.tenant_id.as_deref(),
+            Some("top-secret-proxy-key"),
+        )
+        .expect("valid tenant signs cleanly");
         assert_eq!(
             outbound.get(HEADER_TENANT_ID).and_then(|v| v.to_str().ok()),
             Some("acme")
         );
-        let sig = outbound
-            .get(HEADER_TENANT_SIG)
-            .and_then(|v| v.to_str().ok())
-            .expect("signed header");
-        assert!(common::verify_trusted_tenant_header(
-            b"secret-1",
-            "acme",
-            sig
-        ));
+        assert_eq!(
+            outbound
+                .get(HEADER_TENANT_SIG)
+                .and_then(|v| v.to_str().ok()),
+            Some("v1=4e80f9c8e5ae9e765ae852fb8a63dc49071c6cc196d38fdc9b3b1857cf3e72a0")
+        );
+
+        // Configured secret with unsignable tenant_id fails closed instead of forwarding unsigned.
+        let mut bad_out = HeaderMap::new();
+        let sign_err = inject_trusted_tenant_signature(
+            &mut bad_out,
+            Some(&"x".repeat(129)),
+            Some("top-secret-proxy-key"),
+        )
+        .expect_err("unsignable tenant must return 403");
+        assert_eq!(sign_err.status(), StatusCode::FORBIDDEN);
+        assert!(bad_out.get(HEADER_TENANT_SIG).is_none());
+
+        // Unset secret preserves legacy unsigned behavior.
+        let mut no_secret_out = HeaderMap::new();
+        inject_trusted_tenant_signature(&mut no_secret_out, Some("acme"), None)
+            .expect("unset secret allowed");
+        assert!(no_secret_out.get(HEADER_TENANT_SIG).is_none());
     }
 }

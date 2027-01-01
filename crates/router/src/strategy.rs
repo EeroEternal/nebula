@@ -8,6 +8,7 @@ static P2C_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// A candidate endpoint paired with its freshest optional stats, resolved
 /// load observation quality, and router-local in-flight count.
+#[derive(Clone)]
 pub struct Candidate<'a> {
     pub endpoint: &'a EndpointInfo,
     pub stats: Option<&'a EndpointStats>,

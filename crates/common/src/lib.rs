@@ -50,8 +50,8 @@ pub use engine_metrics::{
 };
 pub use execution_context::{
     build_execution_context, build_gateway_execution_context, extract_session_id_from_json,
-    extract_session_id_with_config, inject_execution_context, parse_and_sanitize_inference_hint,
-    sign_trusted_tenant_header, verify_trusted_tenant_header, ExecutionContext, InferenceHint,
+    extract_session_id_with_config, inject_execution_context, is_valid_trusted_tenant_id,
+    parse_and_sanitize_inference_hint, sign_trusted_tenant_header, ExecutionContext, InferenceHint,
     SessionExtractConfig, SessionIdSource, ENV_TRUSTED_PROXY_SECRET, HEADER_BUDGET_TOKENS,
     HEADER_DEADLINE_MS, HEADER_HINT_TRUSTED, HEADER_INFERENCE_HINT, HEADER_INTERNAL_AUTH,
     HEADER_PRIORITY, HEADER_REPLICA_ID, HEADER_REQUEST_ID, HEADER_SESSION_ID, HEADER_TENANT_ID,
