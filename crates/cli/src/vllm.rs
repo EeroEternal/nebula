@@ -31,7 +31,11 @@ Common options:\n\
   --kv-events-config JSON           Mapped to --kv-events-endpoint / --kv-events-topic\n\
   --speculative-config JSON         Mapped to XEngine speculative flags\n\
   --otlp-traces-endpoint URL        OTLP HTTP traces endpoint\n\
-  --config PATH                     Optional YAML file of default CLI options\n";
+  --device TYPE                     Hardware backend: auto|cuda|sm120|npu|ascend|rocm|hip|dcu|bw1000|ppu|sail\n\
+  --config PATH                     Optional YAML file of default CLI options\n\n\
+XEngine environment channels (lowest -> highest precedence: XENGINE_SERVE_CONFIG < XENGINE_EXTRA_ARGS < --config < CLI):\n\
+  XENGINE_SERVE_CONFIG              Optional YAML defaults file for native XEngine / vLLM flags\n\
+  XENGINE_EXTRA_ARGS                Optional shell-quoted extra XEngine / vLLM flags\n";
 
 /// Returns `true` when invoked via a `vllm` executable name / symlink.
 pub fn is_vllm_invoked(argv0: &str) -> bool {
@@ -53,8 +57,24 @@ pub struct VllmServePlan {
     pub api_keys: Vec<String>,
     pub enable_sleep_mode: bool,
     pub world_size: Option<u32>,
+    pub xengine_backend: Option<String>,
     pub xengine_args: Vec<String>,
     pub ignored_flags: Vec<String>,
+}
+
+/// Environment inputs read by the vLLM-compatible wrapper.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VllmEnvConfig<'a> {
+    pub vllm_api_key: Option<&'a str>,
+    pub xengine_serve_config: Option<&'a str>,
+    pub xengine_extra_args: Option<&'a str>,
+    pub ignore_unknown_args: bool,
+}
+
+fn ignore_unknown_args_from_env() -> bool {
+    std::env::var("NEBULA_VLLM_IGNORE_UNKNOWN_ARGS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
 
 /// Dispatch `vllm ...` or `nebula vllm ...` arguments.
@@ -78,8 +98,16 @@ pub async fn dispatch_vllm_argv(args: &[String]) -> CliResult {
                 print!("{VLLM_USAGE}");
                 return Ok(());
             }
-            let plan = parse_vllm_serve_args(rest, std::env::var("VLLM_API_KEY").ok().as_deref())
-                .map_err(CliError::general)?;
+            let vllm_api_key = std::env::var("VLLM_API_KEY").ok();
+            let xengine_serve_config = std::env::var("XENGINE_SERVE_CONFIG").ok();
+            let xengine_extra_args = std::env::var("XENGINE_EXTRA_ARGS").ok();
+            let env_cfg = VllmEnvConfig {
+                vllm_api_key: vllm_api_key.as_deref(),
+                xengine_serve_config: xengine_serve_config.as_deref(),
+                xengine_extra_args: xengine_extra_args.as_deref(),
+                ignore_unknown_args: ignore_unknown_args_from_env(),
+            };
+            let plan = parse_vllm_serve_args_with_env(rest, &env_cfg).map_err(CliError::general)?;
             run_vllm_serve(plan).await
         }
         other => Err(CliError::general(format!(
@@ -154,6 +182,9 @@ async fn run_vllm_serve(plan: VllmServePlan) -> CliResult {
     }
     if let Some(ws) = plan.world_size {
         std::env::set_var("NEBULA_VLLM_WORLD_SIZE", ws.to_string());
+    }
+    if let Some(ref backend) = plan.xengine_backend {
+        std::env::set_var("XENGINE_BACKEND", backend);
     }
     if !plan.served_model_aliases.is_empty() {
         std::env::set_var(
@@ -303,11 +334,39 @@ const NATIVE_XENGINE_VALUE_FLAGS: &[&str] = &[
     "--worker-root",
     "--ready-timeout-secs",
     "--step-timeout-secs",
+    "--max-mixed-step-tokens",
+    "--max-prefill-coalesce-wait-ms",
+    "--fused-prefill-window-us",
+    "--prefill-policy",
+    "--prefill-starvation-cap-ms",
+    "--max-consecutive-prefills",
+    "--prefill-chunk-share",
+    "--prefill-chunk-share-allowance",
+    "--kv-loading-area-ratio",
+    "--kv-soft-pin-max-depth-tokens",
+    "--allreduce-blocks",
+    "--allreduce-threads",
+    "--ep-placement-scope",
+    "--ep-active-extra-replicas",
+    "--shared-l2-backend",
+    "--shared-l2-master",
+    "--shared-l2-metadata-server",
+    "--shared-l2-protocol",
+    "--shared-l2-rdma-devices",
+    "--shared-l2-local-hostname",
+    "--shared-l2-segment-mb",
+    "--shared-l2-min-pull-tokens",
     "--hardware",
     "--kv-events-endpoint",
     "--kv-events-topic",
     "--speculative-method",
     "--num-speculative-tokens",
+    "--max-spec-batch-size",
+    "--spec-high-batch-threshold",
+    "--spec-high-batch-tokens",
+    "--spec-adaptive-policy",
+    "--spec-adaptive-approval-registry",
+    "--spec-adaptive-actual-wheel",
     "--prompt-lookup-max",
     "--prompt-lookup-min",
     "--apc-gdn-node-tokens",
@@ -329,14 +388,14 @@ const NATIVE_XENGINE_BOOL_FLAGS: &[&str] = &[
     "--no-enable-hot-reload",
 ];
 
-fn expand_yaml_config_args(path: &Path) -> Result<Vec<String>, String> {
+fn expand_yaml_config_args(path: &Path, source_label: &str) -> Result<Vec<String>, String> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read --config {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to read {source_label} {}: {e}", path.display()))?;
     let val: serde_yaml::Value = serde_yaml::from_str(&raw)
-        .map_err(|e| format!("invalid YAML in --config {}: {e}", path.display()))?;
+        .map_err(|e| format!("invalid YAML in {source_label} {}: {e}", path.display()))?;
     let Some(map) = val.as_mapping() else {
         return Err(format!(
-            "--config {} must contain a YAML mapping",
+            "{source_label} {} must contain a YAML mapping",
             path.display()
         ));
     };
@@ -348,13 +407,7 @@ fn expand_yaml_config_args(path: &Path) -> Result<Vec<String>, String> {
         let flag = format!("--{}", key_raw.replace('_', "-"));
         match v {
             serde_yaml::Value::Bool(true) => out.push(flag),
-            serde_yaml::Value::Bool(false) => {
-                if flag == "--enable-prefix-caching" {
-                    out.push("--no-enable-prefix-caching".to_owned());
-                } else if flag == "--enable-sleep-mode" {
-                    out.push("--no-enable-sleep-mode".to_owned());
-                }
-            }
+            serde_yaml::Value::Bool(false) => out.push(format!("{flag}=false")),
             serde_yaml::Value::Null => {}
             serde_yaml::Value::String(s) => {
                 out.push(flag);
@@ -389,6 +442,209 @@ fn expand_yaml_config_args(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+fn negated_bool_flag(flag: &str) -> Option<&'static str> {
+    match flag {
+        "--enable-prefix-caching" => Some("--no-enable-prefix-caching"),
+        "--enable-sleep-mode" => Some("--no-enable-sleep-mode"),
+        "--allow-remote-metrics" => Some("--no-allow-remote-metrics"),
+        "--dynamic-prefill-budget" => Some("--no-dynamic-prefill-budget"),
+        "--disable-vision" => Some("--no-disable-vision"),
+        "--enable-hot-reload" => Some("--no-enable-hot-reload"),
+        _ => None,
+    }
+}
+
+fn normalize_device_to_xengine_backend(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto".to_owned()),
+        "cuda" => Ok("cuda".to_owned()),
+        "sm120" => Ok("sm120".to_owned()),
+        "npu" | "ascend" => Ok("ascend".to_owned()),
+        "rocm" | "hip" | "dcu" | "bw1000" => Ok("dcu".to_owned()),
+        "ppu" | "sail" => Ok("sail".to_owned()),
+        other => Err(format!(
+            "unsupported --device `{other}` (expected auto, cuda, sm120, npu, ascend, rocm, hip, dcu, bw1000, ppu, or sail)"
+        )),
+    }
+}
+
+/// Parse a POSIX-style shell argument string (e.g. `XENGINE_EXTRA_ARGS`), failing closed on
+/// unterminated quotes or trailing escapes.
+fn split_shell_args(raw: &str, source: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(format!(
+                            "invalid {source}: unterminated escape in double quotes"
+                        ));
+                    };
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                        current.push(next);
+                    }
+                }
+                other => current.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                token_started = true;
+            }
+            '"' => {
+                in_double = true;
+                token_started = true;
+            }
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err(format!("invalid {source}: trailing backslash"));
+                };
+                current.push(next);
+                token_started = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if token_started {
+                    out.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            }
+            other => {
+                current.push(other);
+                token_started = true;
+            }
+        }
+    }
+
+    if in_single {
+        return Err(format!("invalid {source}: unterminated single quote"));
+    }
+    if in_double {
+        return Err(format!("invalid {source}: unterminated double quote"));
+    }
+    if token_started {
+        out.push(current);
+    }
+    Ok(out)
+}
+
+fn parse_optional_bool_inline(flag: &str, inline: Option<&str>) -> Result<bool, String> {
+    match inline {
+        None => Ok(true),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            other => Err(format!(
+                "invalid boolean value `{other}` for `{flag}` (expected true or false)"
+            )),
+        },
+    }
+}
+
+fn canonical_xengine_flag_key(flag: &str) -> &str {
+    match flag {
+        "--no-enable-prefix-caching" => "--enable-prefix-caching",
+        "--no-enable-sleep-mode" => "--enable-sleep-mode",
+        "--no-allow-remote-metrics" => "--allow-remote-metrics",
+        "--no-dynamic-prefill-budget" => "--dynamic-prefill-budget",
+        "--no-disable-vision" => "--disable-vision",
+        "--no-enable-hot-reload" => "--enable-hot-reload",
+        other => other,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XEngineArgAction {
+    SetValue { flag: String, value: String },
+    SetBool { flag: String },
+    ClearFlag { canonical_key: String },
+}
+
+const SPECULATIVE_ALL_DEPENDENT_FLAGS: &[&str] = &[
+    "--num-speculative-tokens",
+    "--max-spec-batch-size",
+    "--spec-high-batch-threshold",
+    "--spec-high-batch-tokens",
+    "--spec-adaptive-policy",
+    "--spec-adaptive-approval-registry",
+    "--spec-adaptive-actual-wheel",
+    "--prompt-lookup-max",
+    "--prompt-lookup-min",
+    "--spec-greedy-only",
+    "--spec-mixed-prefill",
+];
+
+const SPECULATIVE_NGRAM_ONLY_FLAGS: &[&str] = &["--prompt-lookup-max", "--prompt-lookup-min"];
+
+fn merge_xengine_args(model_dir: &str, layers: &[&ParsedLayer]) -> Vec<String> {
+    let mut entries: Vec<(String, Vec<String>)> = vec![(
+        "--model-dir".to_owned(),
+        vec!["--model-dir".to_owned(), model_dir.to_owned()],
+    )];
+
+    for layer in layers {
+        if let Some(ref method) = layer.speculative_method {
+            if method == "none" {
+                entries.retain(|(existing, _)| {
+                    !SPECULATIVE_ALL_DEPENDENT_FLAGS.contains(&existing.as_str())
+                });
+            } else if method != "ngram" {
+                entries.retain(|(existing, _)| {
+                    !SPECULATIVE_NGRAM_ONLY_FLAGS.contains(&existing.as_str())
+                });
+            }
+        }
+
+        for action in &layer.xengine_args {
+            match action {
+                XEngineArgAction::SetValue { flag, value } => {
+                    let key = flag.clone();
+                    let tokens = vec![flag.clone(), value.clone()];
+                    if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
+                        entries[pos].1 = tokens;
+                    } else {
+                        entries.push((key, tokens));
+                    }
+                }
+                XEngineArgAction::SetBool { flag } => {
+                    let key = canonical_xengine_flag_key(flag).to_owned();
+                    let tokens = vec![flag.clone()];
+                    if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
+                        entries[pos].1 = tokens;
+                    } else {
+                        entries.push((key, tokens));
+                    }
+                }
+                XEngineArgAction::ClearFlag { canonical_key } => {
+                    entries.retain(|(existing, _)| existing != canonical_key);
+                }
+            }
+        }
+    }
+
+    entries.into_iter().flat_map(|(_, toks)| toks).collect()
 }
 
 fn split_flag_and_inline_value(arg: &str) -> (&str, Option<&str>) {
@@ -427,7 +683,7 @@ fn normalize_kv_cache_dtype(raw: &str) -> Result<String, String> {
     }
 }
 
-fn parse_kv_events_config(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn parse_kv_events_config(raw: &str, out: &mut Vec<XEngineArgAction>) -> Result<(), String> {
     let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid JSON for --kv-events-config: {e}"))?;
     let Some(obj) = val.as_object() else {
@@ -438,24 +694,32 @@ fn parse_kv_events_config(raw: &str, out: &mut Vec<String>) -> Result<(), String
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(true);
     if !enabled {
+        out.push(XEngineArgAction::ClearFlag {
+            canonical_key: "--kv-events-endpoint".to_owned(),
+        });
+        out.push(XEngineArgAction::ClearFlag {
+            canonical_key: "--kv-events-topic".to_owned(),
+        });
         return Ok(());
     }
     if let Some(endpoint) = obj.get("endpoint").and_then(serde_json::Value::as_str) {
         if !endpoint.trim().is_empty() {
-            out.push("--kv-events-endpoint".to_owned());
-            out.push(endpoint.trim().to_owned());
+            push_kv_flag(out, "--kv-events-endpoint", endpoint.trim().to_owned());
         }
     }
     if let Some(topic) = obj.get("topic").and_then(serde_json::Value::as_str) {
         if !topic.trim().is_empty() {
-            out.push("--kv-events-topic".to_owned());
-            out.push(topic.trim().to_owned());
+            push_kv_flag(out, "--kv-events-topic", topic.trim().to_owned());
         }
     }
     Ok(())
 }
 
-fn parse_speculative_config(raw: &str, out: &mut Vec<String>) -> Result<(), String> {
+fn parse_speculative_config(
+    raw: &str,
+    out: &mut Vec<XEngineArgAction>,
+    speculative_method: &mut Option<String>,
+) -> Result<(), String> {
     let val: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid JSON for --speculative-config: {e}"))?;
     let Some(obj) = val.as_object() else {
@@ -472,36 +736,103 @@ fn parse_speculative_config(raw: &str, out: &mut Vec<String>) -> Result<(), Stri
                 ));
             }
         };
-        out.push("--speculative-method".to_owned());
-        out.push(mapped.to_owned());
+        *speculative_method = Some(mapped.to_owned());
+        push_kv_flag(out, "--speculative-method", mapped.to_owned());
     }
     if let Some(n) = obj
         .get("num_speculative_tokens")
         .and_then(serde_json::Value::as_u64)
     {
-        out.push("--num-speculative-tokens".to_owned());
-        out.push(n.to_string());
+        push_kv_flag(out, "--num-speculative-tokens", n.to_string());
     }
     if let Some(max_k) = obj
         .get("prompt_lookup_max")
         .and_then(serde_json::Value::as_u64)
     {
-        out.push("--prompt-lookup-max".to_owned());
-        out.push(max_k.to_string());
+        push_kv_flag(out, "--prompt-lookup-max", max_k.to_string());
     }
     if let Some(min_k) = obj
         .get("prompt_lookup_min")
         .and_then(serde_json::Value::as_u64)
     {
-        out.push("--prompt-lookup-min".to_owned());
-        out.push(min_k.to_string());
+        push_kv_flag(out, "--prompt-lookup-min", min_k.to_string());
     }
     Ok(())
 }
 
-fn push_kv_flag(args: &mut Vec<String>, flag: &str, value: String) {
-    args.push(flag.to_owned());
-    args.push(value);
+fn validate_layer_speculative_consistency(layer: &ParsedLayer) -> Result<(), String> {
+    let Some(ref method) = layer.speculative_method else {
+        return Ok(());
+    };
+    let forbidden: &[&str] = if method == "none" {
+        SPECULATIVE_ALL_DEPENDENT_FLAGS
+    } else if method != "ngram" {
+        SPECULATIVE_NGRAM_ONLY_FLAGS
+    } else {
+        return Ok(());
+    };
+
+    // Track net active flags set within this layer (so a later ClearFlag in the same layer clears an earlier Set).
+    let mut active: Vec<String> = Vec::new();
+    for action in &layer.xengine_args {
+        match action {
+            XEngineArgAction::SetValue { flag, .. } => {
+                if !active.contains(flag) {
+                    active.push(flag.clone());
+                }
+            }
+            XEngineArgAction::SetBool { flag } => {
+                let key = canonical_xengine_flag_key(flag).to_owned();
+                if !active.contains(&key) {
+                    active.push(key);
+                }
+            }
+            XEngineArgAction::ClearFlag { canonical_key } => {
+                active.retain(|existing| existing != canonical_key);
+            }
+        }
+    }
+
+    for flag in &active {
+        if forbidden.contains(&flag.as_str()) {
+            return Err(format!(
+                "`{flag}` is incompatible with `--speculative-method {method}` in the same configuration layer"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn push_kv_flag(args: &mut Vec<XEngineArgAction>, flag: &str, value: String) {
+    args.push(XEngineArgAction::SetValue {
+        flag: flag.to_owned(),
+        value,
+    });
+}
+
+fn push_bool_action(args: &mut Vec<XEngineArgAction>, flag: &str, enabled: bool) {
+    if flag.starts_with("--no-") {
+        let chosen = if enabled {
+            flag
+        } else {
+            canonical_xengine_flag_key(flag)
+        };
+        args.push(XEngineArgAction::SetBool {
+            flag: chosen.to_owned(),
+        });
+    } else if enabled {
+        args.push(XEngineArgAction::SetBool {
+            flag: flag.to_owned(),
+        });
+    } else if let Some(negated) = negated_bool_flag(flag) {
+        args.push(XEngineArgAction::SetBool {
+            flag: negated.to_owned(),
+        });
+    } else {
+        args.push(XEngineArgAction::ClearFlag {
+            canonical_key: flag.to_owned(),
+        });
+    }
 }
 
 fn append_api_keys(raw: &str, source: &str, target: &mut Vec<String>) -> Result<(), String> {
@@ -535,7 +866,9 @@ struct ParsedLayer {
     api_keys: Vec<String>,
     enable_sleep_mode: Option<bool>,
     world_size: Option<u32>,
-    xengine_args: Vec<String>,
+    xengine_backend: Option<String>,
+    speculative_method: Option<String>,
+    xengine_args: Vec<XEngineArgAction>,
     ignored_flags: Vec<String>,
 }
 
@@ -652,26 +985,36 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
                 push_kv_flag(&mut layer.xengine_args, "--kv-cache-dtype", normalized);
             }
             "--enable-prefix-caching" => {
-                layer
-                    .xengine_args
-                    .push("--enable-prefix-caching".to_owned());
+                let enabled = parse_optional_bool_inline(flag, inline)?;
+                push_bool_action(&mut layer.xengine_args, flag, enabled);
             }
             "--no-enable-prefix-caching" => {
-                layer
-                    .xengine_args
-                    .push("--no-enable-prefix-caching".to_owned());
+                let negated = parse_optional_bool_inline(flag, inline)?;
+                push_bool_action(&mut layer.xengine_args, flag, negated);
             }
             "--enable-sleep-mode" => {
-                layer.enable_sleep_mode = Some(true);
-                layer.xengine_args.push("--enable-sleep-mode".to_owned());
+                let enabled = parse_optional_bool_inline(flag, inline)?;
+                layer.enable_sleep_mode = Some(enabled);
+                push_bool_action(&mut layer.xengine_args, flag, enabled);
             }
             "--no-enable-sleep-mode" => {
-                layer.enable_sleep_mode = Some(false);
-                layer.xengine_args.push("--no-enable-sleep-mode".to_owned());
+                let negated = parse_optional_bool_inline(flag, inline)?;
+                layer.enable_sleep_mode = Some(!negated);
+                push_bool_action(&mut layer.xengine_args, flag, negated);
             }
             "--otlp-traces-endpoint" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
                 push_kv_flag(&mut layer.xengine_args, "--otlp-traces-endpoint", raw);
+            }
+            "--device" => {
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                layer.xengine_backend = Some(normalize_device_to_xengine_backend(&raw)?);
+            }
+            "--config" => {
+                return Err(
+                    "`--config` cannot be nested inside XENGINE_SERVE_CONFIG, XENGINE_EXTRA_ARGS, or another --config file"
+                        .to_owned(),
+                );
             }
             "--kv-events-config" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
@@ -679,12 +1022,26 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
             }
             "--speculative-config" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
-                parse_speculative_config(&raw, &mut layer.xengine_args)?;
+                parse_speculative_config(
+                    &raw,
+                    &mut layer.xengine_args,
+                    &mut layer.speculative_method,
+                )?;
+            }
+            "--speculative-method" => {
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                let normalized = raw.trim().to_ascii_lowercase();
+                layer.speculative_method = Some(normalized.clone());
+                push_kv_flag(&mut layer.xengine_args, "--speculative-method", normalized);
             }
             "--enable-lora" | "--headless" | "--grpc" => {
-                return Err(format!(
-                    "`{flag}` is not supported by the Nebula + XEngine vLLM wrapper"
-                ));
+                let enabled = parse_optional_bool_inline(flag, inline)?;
+                if enabled {
+                    return Err(format!(
+                        "`{flag}` is not supported by the Nebula + XEngine vLLM wrapper"
+                    ));
+                }
+                layer.ignored_flags.push(format!("{flag}=false"));
             }
             f if UNSUPPORTED_SECURITY_OR_SEMANTIC_VALUE_FLAGS.contains(&f) => {
                 let _ = take_value(flag, inline, tokens, &mut idx)?;
@@ -697,10 +1054,16 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
                 push_kv_flag(&mut layer.xengine_args, f, raw);
             }
             f if NATIVE_XENGINE_BOOL_FLAGS.contains(&f) => {
-                layer.xengine_args.push(f.to_owned());
+                let enabled = parse_optional_bool_inline(f, inline)?;
+                push_bool_action(&mut layer.xengine_args, f, enabled);
             }
             f if IGNORED_BOOL_FLAGS.contains(&f) => {
-                layer.ignored_flags.push(f.to_owned());
+                let enabled = parse_optional_bool_inline(f, inline)?;
+                layer.ignored_flags.push(if enabled {
+                    f.to_owned()
+                } else {
+                    format!("{f}=false")
+                });
             }
             f if IGNORED_VALUE_FLAGS.contains(&f) => {
                 let _ = take_value(flag, inline, tokens, &mut idx)?;
@@ -725,64 +1088,91 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
         }
         idx += 1;
     }
+    validate_layer_speculative_consistency(&layer)?;
     Ok(layer)
 }
 
 /// Parse vLLM `serve` / `api_server` CLI arguments into a concrete [`VllmServePlan`],
-/// with explicit CLI flags cleanly overriding any `--config <yaml>` defaults.
-pub fn parse_vllm_serve_args(
+/// applying strict 4-layer precedence:
+/// `XENGINE_SERVE_CONFIG` < `XENGINE_EXTRA_ARGS` < `--config <yaml>` < explicit CLI.
+pub fn parse_vllm_serve_args_with_env(
     raw_args: &[String],
-    env_api_key: Option<&str>,
+    env: &VllmEnvConfig<'_>,
 ) -> Result<VllmServePlan, String> {
-    let mut yaml_tokens: Vec<String> = Vec::new();
+    let env_yaml_tokens = match env.xengine_serve_config {
+        None => Vec::new(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("invalid XENGINE_SERVE_CONFIG: path must not be empty".to_owned());
+            }
+            expand_yaml_config_args(Path::new(trimmed), "XENGINE_SERVE_CONFIG")?
+        }
+    };
+    let env_extra_tokens = match env.xengine_extra_args {
+        None => Vec::new(),
+        Some(raw) => split_shell_args(raw, "XENGINE_EXTRA_ARGS")?,
+    };
+
+    let mut cli_yaml_tokens: Vec<String> = Vec::new();
     let mut cli_tokens: Vec<String> = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
         let (flag, inline) = split_flag_and_inline_value(&raw_args[i]);
         if flag == "--config" {
             let cfg_path = take_value(flag, inline, raw_args, &mut i)?;
-            yaml_tokens.extend(expand_yaml_config_args(&PathBuf::from(cfg_path))?);
+            cli_yaml_tokens.extend(expand_yaml_config_args(Path::new(&cfg_path), "--config")?);
         } else {
             cli_tokens.push(raw_args[i].clone());
         }
         i += 1;
     }
 
-    let ignore_unknown = std::env::var("NEBULA_VLLM_IGNORE_UNKNOWN_ARGS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let env_yaml = parse_layer(&env_yaml_tokens, env.ignore_unknown_args)?;
+    let env_extra = parse_layer(&env_extra_tokens, env.ignore_unknown_args)?;
+    let cli_yaml = parse_layer(&cli_yaml_tokens, env.ignore_unknown_args)?;
+    let cli = parse_layer(&cli_tokens, env.ignore_unknown_args)?;
 
-    let yaml = parse_layer(&yaml_tokens, ignore_unknown)?;
-    let cli = parse_layer(&cli_tokens, ignore_unknown)?;
+    let layers = [&env_yaml, &env_extra, &cli_yaml, &cli];
 
-    let host = cli
-        .host
-        .or(yaml.host)
+    let host = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.host.clone())
         .unwrap_or_else(|| "0.0.0.0".to_owned());
-    let port = cli.port.or(yaml.port).unwrap_or(8000);
-    let model_dir = cli.model_dir.or(yaml.model_dir).ok_or_else(|| {
-        "missing model path: pass `vllm serve <model_path>` or `--model <model_path>`".to_owned()
-    })?;
-    let served_names = if !cli.served_names.is_empty() {
-        cli.served_names
-    } else {
-        yaml.served_names
-    };
-    let mut api_keys = if !cli.api_keys.is_empty() {
-        cli.api_keys
-    } else {
-        yaml.api_keys
-    };
+    let port = layers.iter().rev().find_map(|l| l.port).unwrap_or(8000);
+    let model_dir = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.model_dir.clone())
+        .ok_or_else(|| {
+            "missing model path: pass `vllm serve <model_path>` or `--model <model_path>`"
+                .to_owned()
+        })?;
+    let served_names = layers
+        .iter()
+        .rev()
+        .find(|l| !l.served_names.is_empty())
+        .map(|l| l.served_names.clone())
+        .unwrap_or_default();
+    let mut api_keys = layers
+        .iter()
+        .rev()
+        .find(|l| !l.api_keys.is_empty())
+        .map(|l| l.api_keys.clone())
+        .unwrap_or_default();
     if api_keys.is_empty() {
-        if let Some(env_key) = env_api_key {
+        if let Some(env_key) = env.vllm_api_key {
             append_api_keys(env_key, "VLLM_API_KEY", &mut api_keys)?;
         }
     }
-    let enable_sleep_mode = cli
-        .enable_sleep_mode
-        .or(yaml.enable_sleep_mode)
+    let enable_sleep_mode = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.enable_sleep_mode)
         .unwrap_or(false);
-    let world_size = cli.world_size.or(yaml.world_size);
+    let world_size = layers.iter().rev().find_map(|l| l.world_size);
+    let xengine_backend = layers.iter().rev().find_map(|l| l.xengine_backend.clone());
 
     let derived_default_name = Path::new(&model_dir)
         .file_name()
@@ -800,12 +1190,12 @@ pub fn parse_vllm_serve_args(
         Vec::new()
     };
 
-    let mut final_xengine_args = vec!["--model-dir".to_owned(), model_dir.clone()];
-    final_xengine_args.extend(yaml.xengine_args);
-    final_xengine_args.extend(cli.xengine_args);
+    let final_xengine_args = merge_xengine_args(&model_dir, &layers);
 
-    let mut ignored_flags = yaml.ignored_flags;
-    ignored_flags.extend(cli.ignored_flags);
+    let mut ignored_flags = Vec::new();
+    for layer in &layers {
+        ignored_flags.extend(layer.ignored_flags.iter().cloned());
+    }
 
     Ok(VllmServePlan {
         host,
@@ -816,6 +1206,7 @@ pub fn parse_vllm_serve_args(
         api_keys,
         enable_sleep_mode,
         world_size,
+        xengine_backend,
         xengine_args: final_xengine_args,
         ignored_flags,
     })
@@ -824,6 +1215,21 @@ pub fn parse_vllm_serve_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_vllm_serve_args(
+        raw_args: &[String],
+        env_api_key: Option<&str>,
+    ) -> Result<VllmServePlan, String> {
+        parse_vllm_serve_args_with_env(
+            raw_args,
+            &VllmEnvConfig {
+                vllm_api_key: env_api_key,
+                xengine_serve_config: None,
+                xengine_extra_args: None,
+                ignore_unknown_args: false,
+            },
+        )
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_owned()).collect()
@@ -1009,5 +1415,480 @@ mod tests {
         }
         assert!(parse_vllm_serve_args(&s(&["/m"]), Some("")).is_err());
         assert!(parse_vllm_serve_args(&s(&["/m"]), Some(" , ")).is_err());
+    }
+
+    #[test]
+    fn maps_device_flag_to_xengine_backend_and_rejects_unknown_devices() {
+        for (device, expected) in [
+            ("auto", "auto"),
+            ("cuda", "cuda"),
+            ("sm120", "sm120"),
+            ("npu", "ascend"),
+            ("ascend", "ascend"),
+            ("rocm", "dcu"),
+            ("hip", "dcu"),
+            ("dcu", "dcu"),
+            ("bw1000", "dcu"),
+            ("ppu", "sail"),
+            ("sail", "sail"),
+        ] {
+            let plan = parse_vllm_serve_args(&s(&["/m", "--device", device]), None)
+                .expect("valid device should parse");
+            assert_eq!(plan.xengine_backend.as_deref(), Some(expected));
+        }
+
+        let no_device = parse_vllm_serve_args(&s(&["/m"]), None).expect("default parse");
+        assert_eq!(no_device.xengine_backend, None);
+
+        for bad_device in ["", "tpu", "xpu", "cpu", "unknown-npu"] {
+            assert!(
+                parse_vllm_serve_args(&s(&["/m", "--device", bad_device]), None).is_err(),
+                "expected fail-closed error for --device {bad_device:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_channels_and_native_xengine_flags_follow_strict_four_layer_precedence() {
+        let pid = std::process::id();
+        let env_yaml = std::env::temp_dir().join(format!("nebula_vllm_env_cfg_{pid}.yaml"));
+        let cli_yaml = std::env::temp_dir().join(format!("nebula_vllm_cli_cfg_{pid}.yaml"));
+        std::fs::write(
+            &env_yaml,
+            "model: /weights/env-yaml\n\
+             port: 8100\n\
+             device: ascend\n\
+             hardware: 910c\n\
+             prefill_policy: fifo\n\
+             fused_prefill_window_us: 100\n\
+             ep_placement_scope: node\n\
+             ep_active_extra_replicas: 2\n\
+             allreduce_blocks: 16\n\
+             allreduce_threads: 512\n\
+             dynamic_prefill_budget: false\n\
+             enable_sleep_mode: true\n",
+        )
+        .expect("write env yaml");
+        std::fs::write(
+            &cli_yaml,
+            "port: 8200\n\
+             hardware: bw1000\n\
+             prefill_policy: srpt\n\
+             spec_high_batch_threshold: 32\n\
+             spec_high_batch_tokens: 2\n",
+        )
+        .expect("write cli yaml");
+
+        let env_yaml_str = env_yaml.display().to_string();
+        let cli_yaml_str = cli_yaml.display().to_string();
+        let plan = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/weights/cli-final",
+                "--config",
+                &cli_yaml_str,
+                "--device",
+                "ppu",
+                "--allreduce-blocks",
+                "8",
+                "--no-enable-sleep-mode",
+            ]),
+            &VllmEnvConfig {
+                vllm_api_key: None,
+                xengine_serve_config: Some(&env_yaml_str),
+                xengine_extra_args: Some(
+                    "--device dcu --hardware 'rtx-6000d pro' --fused-prefill-window-us 250 \
+                     --shared-l2-backend mooncake --shared-l2-master 10.0.0.1:50051 \
+                     --spec-adaptive-policy /opt/policy.json",
+                ),
+                ignore_unknown_args: false,
+            },
+        )
+        .expect("4-layer config should parse");
+        let _ = std::fs::remove_file(&env_yaml);
+        let _ = std::fs::remove_file(&cli_yaml);
+
+        assert_eq!(plan.model_dir, "/weights/cli-final");
+        assert_eq!(plan.port, 8200);
+        assert_eq!(plan.xengine_backend.as_deref(), Some("sail"));
+        assert!(!plan.enable_sleep_mode);
+
+        // Verify higher layers deduplicated/overrode lower layers cleanly.
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--hardware", "bw1000"]));
+        assert_eq!(
+            plan.xengine_args
+                .iter()
+                .filter(|a| a.as_str() == "--hardware")
+                .count(),
+            1
+        );
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--prefill-policy", "srpt"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--fused-prefill-window-us", "250"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--allreduce-blocks", "8"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--allreduce-threads", "512"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--ep-placement-scope", "node"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--ep-active-extra-replicas", "2"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--shared-l2-backend", "mooncake"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--shared-l2-master", "10.0.0.1:50051"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--spec-adaptive-policy", "/opt/policy.json"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--spec-high-batch-threshold", "32"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--spec-high-batch-tokens", "2"]));
+        assert!(plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-dynamic-prefill-budget"));
+        assert!(plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-sleep-mode"));
+        assert!(!plan.xengine_args.iter().any(|a| a == "--enable-sleep-mode"));
+    }
+
+    #[test]
+    fn env_channels_fail_closed_on_malformed_inputs() {
+        // Empty XENGINE_SERVE_CONFIG fails closed.
+        assert!(parse_vllm_serve_args_with_env(
+            &s(&["/m"]),
+            &VllmEnvConfig {
+                xengine_serve_config: Some("   "),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .is_err());
+
+        // Non-existent XENGINE_SERVE_CONFIG fails closed.
+        assert!(parse_vllm_serve_args_with_env(
+            &s(&["/m"]),
+            &VllmEnvConfig {
+                xengine_serve_config: Some("/nonexistent/xengine_serve_config.yaml"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .is_err());
+
+        // Malformed quoting/escapes, unknown flags, or nested --config in XENGINE_EXTRA_ARGS fail closed.
+        for bad_extra in [
+            "--hardware 'unterminated",
+            "--hardware \"unterminated",
+            "--hardware trailing\\",
+            "--definitely-unknown 1",
+            "--config /tmp/nested.yaml",
+            "--api-key \"\"",
+        ] {
+            assert!(
+                parse_vllm_serve_args_with_env(
+                    &s(&["/m"]),
+                    &VllmEnvConfig {
+                        xengine_extra_args: Some(bad_extra),
+                        ..VllmEnvConfig::default()
+                    },
+                )
+                .is_err(),
+                "expected fail-closed error for XENGINE_EXTRA_ARGS={bad_extra:?}"
+            );
+        }
+
+        // Empty/whitespace XENGINE_EXTRA_ARGS is treated as no extra args (standard container template default).
+        let empty_extra = parse_vllm_serve_args_with_env(
+            &s(&["/m"]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("   "),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("whitespace XENGINE_EXTRA_ARGS should succeed");
+        assert_eq!(empty_extra.model_dir, "/m");
+    }
+
+    #[test]
+    fn higher_layer_false_clears_positive_only_bool_flags_and_handles_inline_bools() {
+        let pid = std::process::id();
+        let cli_yaml = std::env::temp_dir().join(format!("nebula_vllm_bool_clear_{pid}.yaml"));
+        std::fs::write(
+            &cli_yaml,
+            "spec_greedy_only: false\n\
+             spec_mixed_prefill: false\n\
+             enable_hot_reload: false\n",
+        )
+        .expect("write yaml");
+
+        let cli_yaml_str = cli_yaml.display().to_string();
+        let cleared = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--config", &cli_yaml_str]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--spec-greedy-only --spec-mixed-prefill --enable-hot-reload",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("yaml false should clear lower-layer positive-only flags");
+        assert!(!cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+        assert!(!cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-mixed-prefill"));
+        assert!(!cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--enable-hot-reload"));
+        assert!(cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-hot-reload"));
+
+        // Explicit CLI can re-enable a cleared flag or toggle via inline `=true`/`=false`.
+        let inline_plan = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/m",
+                "--config",
+                &cli_yaml_str,
+                "--spec-greedy-only=true",
+                "--enable-hot-reload=false",
+                "--enable-sleep-mode=false",
+                "--enable-prefix-caching=false",
+                "--no-dynamic-prefill-budget=false",
+                "--trust-remote-code=false",
+                "--enable-lora=false",
+            ]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("--spec-mixed-prefill --enable-sleep-mode"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("inline bools should parse accurately");
+        let _ = std::fs::remove_file(&cli_yaml);
+
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+        assert!(!inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-mixed-prefill"));
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-hot-reload"));
+        assert!(!inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--enable-hot-reload"));
+        assert!(!inline_plan.enable_sleep_mode);
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-sleep-mode"));
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-prefix-caching"));
+        assert!(inline_plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--dynamic-prefill-budget"));
+
+        // Inline `--spec-greedy-only=false` on CLI clears lower-layer `--spec-greedy-only`.
+        let cli_cleared = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--spec-greedy-only=false"]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("--spec-greedy-only"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("cli inline false should clear positive-only flag");
+        assert!(!cli_cleared
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+
+        // Invalid inline boolean values and unsupported `=true` must fail closed.
+        for bad in [
+            s(&["/m", "--enable-hot-reload=maybe"]),
+            s(&["/m", "--spec-greedy-only=2"]),
+            s(&["/m", "--enable-sleep-mode=invalid"]),
+            s(&["/m", "--trust-remote-code=bogus"]),
+            s(&["/m", "--enable-lora=true"]),
+            s(&["/m", "--enable-lora=maybe"]),
+        ] {
+            assert!(
+                parse_vllm_serve_args(&bad, None).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn higher_layer_kv_events_disable_and_speculative_method_changes_clear_lower_layer_deps() {
+        // 1. Disabling kv events in a higher layer clears both endpoint and topic from lower layers.
+        let kv_disabled = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/m",
+                "--kv-events-config",
+                r#"{"enable_kv_cache_events":false}"#,
+            ]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--kv-events-endpoint tcp://127.0.0.1:5557 --kv-events-topic old",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("disabling kv events should clear lower-layer endpoint/topic");
+        assert!(!kv_disabled
+            .xengine_args
+            .iter()
+            .any(|a| a == "--kv-events-endpoint" || a == "--kv-events-topic"));
+
+        // 2. Disabling speculative decoding (`method: none`) in a higher layer clears all lower-layer
+        //    speculative-dependent flags so xe-server never rejects startup.
+        let spec_disabled = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--speculative-config", r#"{"method":"none"}"#]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--speculative-method ngram --num-speculative-tokens 2 \
+                     --prompt-lookup-max 4 --prompt-lookup-min 2 \
+                     --max-spec-batch-size 16 --spec-high-batch-threshold 8 \
+                     --spec-high-batch-tokens 1 --spec-adaptive-policy /opt/p.json \
+                     --spec-greedy-only --spec-mixed-prefill",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("speculative method=none should clear all lower-layer dependent flags");
+        assert!(spec_disabled
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--speculative-method", "none"]));
+        for dep in SPECULATIVE_ALL_DEPENDENT_FLAGS {
+            assert!(
+                !spec_disabled.xengine_args.iter().any(|a| a == dep),
+                "stale dependent flag `{dep}` remained after method=none"
+            );
+        }
+
+        // 3. Switching from ngram (lower layer) to mtp (higher layer) clears ngram-only lookup flags
+        //    while applying the higher layer's mtp token width.
+        let spec_switched = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/m",
+                "--speculative-config",
+                r#"{"method":"mtp","num_speculative_tokens":3}"#,
+            ]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some(
+                    "--speculative-method ngram --num-speculative-tokens 2 \
+                     --prompt-lookup-max 5 --prompt-lookup-min 2 --spec-greedy-only",
+                ),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("switching ngram -> mtp should clear ngram-only lookup flags");
+        assert!(spec_switched
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--speculative-method", "mtp"]));
+        assert!(spec_switched
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--num-speculative-tokens", "3"]));
+        assert!(!spec_switched
+            .xengine_args
+            .iter()
+            .any(|a| a == "--prompt-lookup-max" || a == "--prompt-lookup-min"));
+        assert!(spec_switched
+            .xengine_args
+            .iter()
+            .any(|a| a == "--spec-greedy-only"));
+
+        // 4. Native `--speculative-method none` on CLI also clears lower-layer speculative deps.
+        let native_disabled = parse_vllm_serve_args_with_env(
+            &s(&["/m", "--speculative-method", "none"]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("--speculative-method mtp --num-speculative-tokens 3"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("native --speculative-method none should clear lower-layer deps");
+        assert!(native_disabled
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--speculative-method", "none"]));
+        assert!(!native_disabled
+            .xengine_args
+            .iter()
+            .any(|a| a == "--num-speculative-tokens"));
+
+        // 5. Same-layer contradictions fail closed rather than silently dropping flags.
+        for bad in [
+            s(&[
+                "/m",
+                "--speculative-config",
+                r#"{"method":"none","num_speculative_tokens":2}"#,
+            ]),
+            s(&[
+                "/m",
+                "--speculative-config",
+                r#"{"method":"mtp","prompt_lookup_max":4}"#,
+            ]),
+            s(&[
+                "/m",
+                "--speculative-method",
+                "none",
+                "--num-speculative-tokens",
+                "2",
+            ]),
+            s(&[
+                "/m",
+                "--speculative-method",
+                "mtp",
+                "--prompt-lookup-max",
+                "4",
+            ]),
+        ] {
+            assert!(
+                parse_vllm_serve_args(&bad, None).is_err(),
+                "expected same-layer conflict error for {bad:?}"
+            );
+        }
     }
 }
