@@ -31,7 +31,11 @@ Common options:\n\
   --kv-events-config JSON           Mapped to --kv-events-endpoint / --kv-events-topic\n\
   --speculative-config JSON         Mapped to XEngine speculative flags\n\
   --otlp-traces-endpoint URL        OTLP HTTP traces endpoint\n\
-  --config PATH                     Optional YAML file of default CLI options\n";
+  --device TYPE                     Hardware backend: auto|cuda|sm120|npu|ascend|rocm|hip|dcu|bw1000|ppu|sail\n\
+  --config PATH                     Optional YAML file of default CLI options\n\n\
+XEngine environment channels (lowest -> highest precedence: XENGINE_SERVE_CONFIG < XENGINE_EXTRA_ARGS < --config < CLI):\n\
+  XENGINE_SERVE_CONFIG              Optional YAML defaults file for native XEngine / vLLM flags\n\
+  XENGINE_EXTRA_ARGS                Optional shell-quoted extra XEngine / vLLM flags\n";
 
 /// Returns `true` when invoked via a `vllm` executable name / symlink.
 pub fn is_vllm_invoked(argv0: &str) -> bool {
@@ -53,8 +57,24 @@ pub struct VllmServePlan {
     pub api_keys: Vec<String>,
     pub enable_sleep_mode: bool,
     pub world_size: Option<u32>,
+    pub xengine_backend: Option<String>,
     pub xengine_args: Vec<String>,
     pub ignored_flags: Vec<String>,
+}
+
+/// Environment inputs read by the vLLM-compatible wrapper.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VllmEnvConfig<'a> {
+    pub vllm_api_key: Option<&'a str>,
+    pub xengine_serve_config: Option<&'a str>,
+    pub xengine_extra_args: Option<&'a str>,
+    pub ignore_unknown_args: bool,
+}
+
+fn ignore_unknown_args_from_env() -> bool {
+    std::env::var("NEBULA_VLLM_IGNORE_UNKNOWN_ARGS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
 
 /// Dispatch `vllm ...` or `nebula vllm ...` arguments.
@@ -78,8 +98,16 @@ pub async fn dispatch_vllm_argv(args: &[String]) -> CliResult {
                 print!("{VLLM_USAGE}");
                 return Ok(());
             }
-            let plan = parse_vllm_serve_args(rest, std::env::var("VLLM_API_KEY").ok().as_deref())
-                .map_err(CliError::general)?;
+            let vllm_api_key = std::env::var("VLLM_API_KEY").ok();
+            let xengine_serve_config = std::env::var("XENGINE_SERVE_CONFIG").ok();
+            let xengine_extra_args = std::env::var("XENGINE_EXTRA_ARGS").ok();
+            let env_cfg = VllmEnvConfig {
+                vllm_api_key: vllm_api_key.as_deref(),
+                xengine_serve_config: xengine_serve_config.as_deref(),
+                xengine_extra_args: xengine_extra_args.as_deref(),
+                ignore_unknown_args: ignore_unknown_args_from_env(),
+            };
+            let plan = parse_vllm_serve_args_with_env(rest, &env_cfg).map_err(CliError::general)?;
             run_vllm_serve(plan).await
         }
         other => Err(CliError::general(format!(
@@ -154,6 +182,9 @@ async fn run_vllm_serve(plan: VllmServePlan) -> CliResult {
     }
     if let Some(ws) = plan.world_size {
         std::env::set_var("NEBULA_VLLM_WORLD_SIZE", ws.to_string());
+    }
+    if let Some(ref backend) = plan.xengine_backend {
+        std::env::set_var("XENGINE_BACKEND", backend);
     }
     if !plan.served_model_aliases.is_empty() {
         std::env::set_var(
@@ -303,11 +334,39 @@ const NATIVE_XENGINE_VALUE_FLAGS: &[&str] = &[
     "--worker-root",
     "--ready-timeout-secs",
     "--step-timeout-secs",
+    "--max-mixed-step-tokens",
+    "--max-prefill-coalesce-wait-ms",
+    "--fused-prefill-window-us",
+    "--prefill-policy",
+    "--prefill-starvation-cap-ms",
+    "--max-consecutive-prefills",
+    "--prefill-chunk-share",
+    "--prefill-chunk-share-allowance",
+    "--kv-loading-area-ratio",
+    "--kv-soft-pin-max-depth-tokens",
+    "--allreduce-blocks",
+    "--allreduce-threads",
+    "--ep-placement-scope",
+    "--ep-active-extra-replicas",
+    "--shared-l2-backend",
+    "--shared-l2-master",
+    "--shared-l2-metadata-server",
+    "--shared-l2-protocol",
+    "--shared-l2-rdma-devices",
+    "--shared-l2-local-hostname",
+    "--shared-l2-segment-mb",
+    "--shared-l2-min-pull-tokens",
     "--hardware",
     "--kv-events-endpoint",
     "--kv-events-topic",
     "--speculative-method",
     "--num-speculative-tokens",
+    "--max-spec-batch-size",
+    "--spec-high-batch-threshold",
+    "--spec-high-batch-tokens",
+    "--spec-adaptive-policy",
+    "--spec-adaptive-approval-registry",
+    "--spec-adaptive-actual-wheel",
     "--prompt-lookup-max",
     "--prompt-lookup-min",
     "--apc-gdn-node-tokens",
@@ -329,14 +388,14 @@ const NATIVE_XENGINE_BOOL_FLAGS: &[&str] = &[
     "--no-enable-hot-reload",
 ];
 
-fn expand_yaml_config_args(path: &Path) -> Result<Vec<String>, String> {
+fn expand_yaml_config_args(path: &Path, source_label: &str) -> Result<Vec<String>, String> {
     let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read --config {}: {e}", path.display()))?;
+        .map_err(|e| format!("failed to read {source_label} {}: {e}", path.display()))?;
     let val: serde_yaml::Value = serde_yaml::from_str(&raw)
-        .map_err(|e| format!("invalid YAML in --config {}: {e}", path.display()))?;
+        .map_err(|e| format!("invalid YAML in {source_label} {}: {e}", path.display()))?;
     let Some(map) = val.as_mapping() else {
         return Err(format!(
-            "--config {} must contain a YAML mapping",
+            "{source_label} {} must contain a YAML mapping",
             path.display()
         ));
     };
@@ -349,10 +408,8 @@ fn expand_yaml_config_args(path: &Path) -> Result<Vec<String>, String> {
         match v {
             serde_yaml::Value::Bool(true) => out.push(flag),
             serde_yaml::Value::Bool(false) => {
-                if flag == "--enable-prefix-caching" {
-                    out.push("--no-enable-prefix-caching".to_owned());
-                } else if flag == "--enable-sleep-mode" {
-                    out.push("--no-enable-sleep-mode".to_owned());
+                if let Some(negated) = negated_bool_flag(&flag) {
+                    out.push(negated.to_owned());
                 }
             }
             serde_yaml::Value::Null => {}
@@ -389,6 +446,166 @@ fn expand_yaml_config_args(path: &Path) -> Result<Vec<String>, String> {
         }
     }
     Ok(out)
+}
+
+fn negated_bool_flag(flag: &str) -> Option<&'static str> {
+    match flag {
+        "--enable-prefix-caching" => Some("--no-enable-prefix-caching"),
+        "--enable-sleep-mode" => Some("--no-enable-sleep-mode"),
+        "--allow-remote-metrics" => Some("--no-allow-remote-metrics"),
+        "--dynamic-prefill-budget" => Some("--no-dynamic-prefill-budget"),
+        "--disable-vision" => Some("--no-disable-vision"),
+        "--enable-hot-reload" => Some("--no-enable-hot-reload"),
+        _ => None,
+    }
+}
+
+fn normalize_device_to_xengine_backend(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto".to_owned()),
+        "cuda" => Ok("cuda".to_owned()),
+        "sm120" => Ok("sm120".to_owned()),
+        "npu" | "ascend" => Ok("ascend".to_owned()),
+        "rocm" | "hip" | "dcu" | "bw1000" => Ok("dcu".to_owned()),
+        "ppu" | "sail" => Ok("sail".to_owned()),
+        other => Err(format!(
+            "unsupported --device `{other}` (expected auto, cuda, sm120, npu, ascend, rocm, hip, dcu, bw1000, ppu, or sail)"
+        )),
+    }
+}
+
+/// Parse a POSIX-style shell argument string (e.g. `XENGINE_EXTRA_ARGS`), failing closed on
+/// unterminated quotes or trailing escapes.
+fn split_shell_args(raw: &str, source: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut token_started = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err(format!(
+                            "invalid {source}: unterminated escape in double quotes"
+                        ));
+                    };
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        current.push(next);
+                    } else {
+                        current.push('\\');
+                        current.push(next);
+                    }
+                }
+                other => current.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                in_single = true;
+                token_started = true;
+            }
+            '"' => {
+                in_double = true;
+                token_started = true;
+            }
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    return Err(format!("invalid {source}: trailing backslash"));
+                };
+                current.push(next);
+                token_started = true;
+            }
+            c if c.is_ascii_whitespace() => {
+                if token_started {
+                    out.push(std::mem::take(&mut current));
+                    token_started = false;
+                }
+            }
+            other => {
+                current.push(other);
+                token_started = true;
+            }
+        }
+    }
+
+    if in_single {
+        return Err(format!("invalid {source}: unterminated single quote"));
+    }
+    if in_double {
+        return Err(format!("invalid {source}: unterminated double quote"));
+    }
+    if token_started {
+        out.push(current);
+    }
+    Ok(out)
+}
+
+fn canonical_xengine_flag_key(flag: &str) -> &str {
+    match flag {
+        "--no-enable-prefix-caching" => "--enable-prefix-caching",
+        "--no-enable-sleep-mode" => "--enable-sleep-mode",
+        "--no-allow-remote-metrics" => "--allow-remote-metrics",
+        "--no-dynamic-prefill-budget" => "--dynamic-prefill-budget",
+        "--no-disable-vision" => "--disable-vision",
+        "--no-enable-hot-reload" => "--enable-hot-reload",
+        other => other,
+    }
+}
+
+fn is_xengine_bool_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--enable-prefix-caching"
+            | "--no-enable-prefix-caching"
+            | "--enable-sleep-mode"
+            | "--no-enable-sleep-mode"
+    ) || NATIVE_XENGINE_BOOL_FLAGS.contains(&flag)
+}
+
+fn merge_xengine_args(model_dir: &str, layers: &[&[String]]) -> Vec<String> {
+    let mut entries: Vec<(String, Vec<String>)> = vec![(
+        "--model-dir".to_owned(),
+        vec!["--model-dir".to_owned(), model_dir.to_owned()],
+    )];
+
+    for layer in layers {
+        let mut idx = 0;
+        while idx < layer.len() {
+            let flag = &layer[idx];
+            let key = canonical_xengine_flag_key(flag).to_owned();
+            let tokens = if is_xengine_bool_flag(flag) {
+                idx += 1;
+                vec![flag.clone()]
+            } else if let Some(val) = layer.get(idx + 1) {
+                idx += 2;
+                vec![flag.clone(), val.clone()]
+            } else {
+                idx += 1;
+                vec![flag.clone()]
+            };
+            if let Some(pos) = entries.iter().position(|(existing, _)| existing == &key) {
+                entries[pos].1 = tokens;
+            } else {
+                entries.push((key, tokens));
+            }
+        }
+    }
+
+    entries.into_iter().flat_map(|(_, toks)| toks).collect()
 }
 
 fn split_flag_and_inline_value(arg: &str) -> (&str, Option<&str>) {
@@ -535,6 +752,7 @@ struct ParsedLayer {
     api_keys: Vec<String>,
     enable_sleep_mode: Option<bool>,
     world_size: Option<u32>,
+    xengine_backend: Option<String>,
     xengine_args: Vec<String>,
     ignored_flags: Vec<String>,
 }
@@ -673,6 +891,16 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
                 push_kv_flag(&mut layer.xengine_args, "--otlp-traces-endpoint", raw);
             }
+            "--device" => {
+                let raw = take_value(flag, inline, tokens, &mut idx)?;
+                layer.xengine_backend = Some(normalize_device_to_xengine_backend(&raw)?);
+            }
+            "--config" => {
+                return Err(
+                    "`--config` cannot be nested inside XENGINE_SERVE_CONFIG, XENGINE_EXTRA_ARGS, or another --config file"
+                        .to_owned(),
+                );
+            }
             "--kv-events-config" => {
                 let raw = take_value(flag, inline, tokens, &mut idx)?;
                 parse_kv_events_config(&raw, &mut layer.xengine_args)?;
@@ -729,60 +957,86 @@ fn parse_layer(tokens: &[String], ignore_unknown: bool) -> Result<ParsedLayer, S
 }
 
 /// Parse vLLM `serve` / `api_server` CLI arguments into a concrete [`VllmServePlan`],
-/// with explicit CLI flags cleanly overriding any `--config <yaml>` defaults.
-pub fn parse_vllm_serve_args(
+/// applying strict 4-layer precedence:
+/// `XENGINE_SERVE_CONFIG` < `XENGINE_EXTRA_ARGS` < `--config <yaml>` < explicit CLI.
+pub fn parse_vllm_serve_args_with_env(
     raw_args: &[String],
-    env_api_key: Option<&str>,
+    env: &VllmEnvConfig<'_>,
 ) -> Result<VllmServePlan, String> {
-    let mut yaml_tokens: Vec<String> = Vec::new();
+    let env_yaml_tokens = match env.xengine_serve_config {
+        None => Vec::new(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("invalid XENGINE_SERVE_CONFIG: path must not be empty".to_owned());
+            }
+            expand_yaml_config_args(Path::new(trimmed), "XENGINE_SERVE_CONFIG")?
+        }
+    };
+    let env_extra_tokens = match env.xengine_extra_args {
+        None => Vec::new(),
+        Some(raw) => split_shell_args(raw, "XENGINE_EXTRA_ARGS")?,
+    };
+
+    let mut cli_yaml_tokens: Vec<String> = Vec::new();
     let mut cli_tokens: Vec<String> = Vec::new();
     let mut i = 0;
     while i < raw_args.len() {
         let (flag, inline) = split_flag_and_inline_value(&raw_args[i]);
         if flag == "--config" {
             let cfg_path = take_value(flag, inline, raw_args, &mut i)?;
-            yaml_tokens.extend(expand_yaml_config_args(&PathBuf::from(cfg_path))?);
+            cli_yaml_tokens.extend(expand_yaml_config_args(Path::new(&cfg_path), "--config")?);
         } else {
             cli_tokens.push(raw_args[i].clone());
         }
         i += 1;
     }
 
-    let ignore_unknown = std::env::var("NEBULA_VLLM_IGNORE_UNKNOWN_ARGS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let env_yaml = parse_layer(&env_yaml_tokens, env.ignore_unknown_args)?;
+    let env_extra = parse_layer(&env_extra_tokens, env.ignore_unknown_args)?;
+    let cli_yaml = parse_layer(&cli_yaml_tokens, env.ignore_unknown_args)?;
+    let cli = parse_layer(&cli_tokens, env.ignore_unknown_args)?;
 
-    let yaml = parse_layer(&yaml_tokens, ignore_unknown)?;
-    let cli = parse_layer(&cli_tokens, ignore_unknown)?;
+    let layers = [&env_yaml, &env_extra, &cli_yaml, &cli];
 
-    let host = cli
-        .host
-        .or(yaml.host)
+    let host = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.host.clone())
         .unwrap_or_else(|| "0.0.0.0".to_owned());
-    let port = cli.port.or(yaml.port).unwrap_or(8000);
-    let model_dir = cli.model_dir.or(yaml.model_dir).ok_or_else(|| {
-        "missing model path: pass `vllm serve <model_path>` or `--model <model_path>`".to_owned()
-    })?;
-    let served_names = if !cli.served_names.is_empty() {
-        cli.served_names
-    } else {
-        yaml.served_names
-    };
-    let mut api_keys = if !cli.api_keys.is_empty() {
-        cli.api_keys
-    } else {
-        yaml.api_keys
-    };
+    let port = layers.iter().rev().find_map(|l| l.port).unwrap_or(8000);
+    let model_dir = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.model_dir.clone())
+        .ok_or_else(|| {
+            "missing model path: pass `vllm serve <model_path>` or `--model <model_path>`"
+                .to_owned()
+        })?;
+    let served_names = layers
+        .iter()
+        .rev()
+        .find(|l| !l.served_names.is_empty())
+        .map(|l| l.served_names.clone())
+        .unwrap_or_default();
+    let mut api_keys = layers
+        .iter()
+        .rev()
+        .find(|l| !l.api_keys.is_empty())
+        .map(|l| l.api_keys.clone())
+        .unwrap_or_default();
     if api_keys.is_empty() {
-        if let Some(env_key) = env_api_key {
+        if let Some(env_key) = env.vllm_api_key {
             append_api_keys(env_key, "VLLM_API_KEY", &mut api_keys)?;
         }
     }
-    let enable_sleep_mode = cli
-        .enable_sleep_mode
-        .or(yaml.enable_sleep_mode)
+    let enable_sleep_mode = layers
+        .iter()
+        .rev()
+        .find_map(|l| l.enable_sleep_mode)
         .unwrap_or(false);
-    let world_size = cli.world_size.or(yaml.world_size);
+    let world_size = layers.iter().rev().find_map(|l| l.world_size);
+    let xengine_backend = layers.iter().rev().find_map(|l| l.xengine_backend.clone());
 
     let derived_default_name = Path::new(&model_dir)
         .file_name()
@@ -800,12 +1054,20 @@ pub fn parse_vllm_serve_args(
         Vec::new()
     };
 
-    let mut final_xengine_args = vec!["--model-dir".to_owned(), model_dir.clone()];
-    final_xengine_args.extend(yaml.xengine_args);
-    final_xengine_args.extend(cli.xengine_args);
+    let final_xengine_args = merge_xengine_args(
+        &model_dir,
+        &[
+            &env_yaml.xengine_args,
+            &env_extra.xengine_args,
+            &cli_yaml.xengine_args,
+            &cli.xengine_args,
+        ],
+    );
 
-    let mut ignored_flags = yaml.ignored_flags;
-    ignored_flags.extend(cli.ignored_flags);
+    let mut ignored_flags = Vec::new();
+    for layer in &layers {
+        ignored_flags.extend(layer.ignored_flags.iter().cloned());
+    }
 
     Ok(VllmServePlan {
         host,
@@ -816,6 +1078,7 @@ pub fn parse_vllm_serve_args(
         api_keys,
         enable_sleep_mode,
         world_size,
+        xengine_backend,
         xengine_args: final_xengine_args,
         ignored_flags,
     })
@@ -824,6 +1087,21 @@ pub fn parse_vllm_serve_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_vllm_serve_args(
+        raw_args: &[String],
+        env_api_key: Option<&str>,
+    ) -> Result<VllmServePlan, String> {
+        parse_vllm_serve_args_with_env(
+            raw_args,
+            &VllmEnvConfig {
+                vllm_api_key: env_api_key,
+                xengine_serve_config: None,
+                xengine_extra_args: None,
+                ignore_unknown_args: false,
+            },
+        )
+    }
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_owned()).collect()
@@ -1009,5 +1287,223 @@ mod tests {
         }
         assert!(parse_vllm_serve_args(&s(&["/m"]), Some("")).is_err());
         assert!(parse_vllm_serve_args(&s(&["/m"]), Some(" , ")).is_err());
+    }
+
+    #[test]
+    fn maps_device_flag_to_xengine_backend_and_rejects_unknown_devices() {
+        for (device, expected) in [
+            ("auto", "auto"),
+            ("cuda", "cuda"),
+            ("sm120", "sm120"),
+            ("npu", "ascend"),
+            ("ascend", "ascend"),
+            ("rocm", "dcu"),
+            ("hip", "dcu"),
+            ("dcu", "dcu"),
+            ("bw1000", "dcu"),
+            ("ppu", "sail"),
+            ("sail", "sail"),
+        ] {
+            let plan = parse_vllm_serve_args(&s(&["/m", "--device", device]), None)
+                .expect("valid device should parse");
+            assert_eq!(plan.xengine_backend.as_deref(), Some(expected));
+        }
+
+        let no_device = parse_vllm_serve_args(&s(&["/m"]), None).expect("default parse");
+        assert_eq!(no_device.xengine_backend, None);
+
+        for bad_device in ["", "tpu", "xpu", "cpu", "unknown-npu"] {
+            assert!(
+                parse_vllm_serve_args(&s(&["/m", "--device", bad_device]), None).is_err(),
+                "expected fail-closed error for --device {bad_device:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_channels_and_native_xengine_flags_follow_strict_four_layer_precedence() {
+        let pid = std::process::id();
+        let env_yaml = std::env::temp_dir().join(format!("nebula_vllm_env_cfg_{pid}.yaml"));
+        let cli_yaml = std::env::temp_dir().join(format!("nebula_vllm_cli_cfg_{pid}.yaml"));
+        std::fs::write(
+            &env_yaml,
+            "model: /weights/env-yaml\n\
+             port: 8100\n\
+             device: ascend\n\
+             hardware: 910c\n\
+             prefill_policy: fifo\n\
+             fused_prefill_window_us: 100\n\
+             ep_placement_scope: node\n\
+             ep_active_extra_replicas: 2\n\
+             allreduce_blocks: 16\n\
+             allreduce_threads: 512\n\
+             dynamic_prefill_budget: false\n\
+             enable_sleep_mode: true\n",
+        )
+        .expect("write env yaml");
+        std::fs::write(
+            &cli_yaml,
+            "port: 8200\n\
+             hardware: bw1000\n\
+             prefill_policy: srpt\n\
+             spec_high_batch_threshold: 32\n\
+             spec_high_batch_tokens: 2\n",
+        )
+        .expect("write cli yaml");
+
+        let env_yaml_str = env_yaml.display().to_string();
+        let cli_yaml_str = cli_yaml.display().to_string();
+        let plan = parse_vllm_serve_args_with_env(
+            &s(&[
+                "/weights/cli-final",
+                "--config",
+                &cli_yaml_str,
+                "--device",
+                "ppu",
+                "--allreduce-blocks",
+                "8",
+                "--no-enable-sleep-mode",
+            ]),
+            &VllmEnvConfig {
+                vllm_api_key: None,
+                xengine_serve_config: Some(&env_yaml_str),
+                xengine_extra_args: Some(
+                    "--device dcu --hardware 'rtx-6000d pro' --fused-prefill-window-us 250 \
+                     --shared-l2-backend mooncake --shared-l2-master 10.0.0.1:50051 \
+                     --spec-adaptive-policy /opt/policy.json",
+                ),
+                ignore_unknown_args: false,
+            },
+        )
+        .expect("4-layer config should parse");
+        let _ = std::fs::remove_file(&env_yaml);
+        let _ = std::fs::remove_file(&cli_yaml);
+
+        assert_eq!(plan.model_dir, "/weights/cli-final");
+        assert_eq!(plan.port, 8200);
+        assert_eq!(plan.xengine_backend.as_deref(), Some("sail"));
+        assert!(!plan.enable_sleep_mode);
+
+        // Verify higher layers deduplicated/overrode lower layers cleanly.
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--hardware", "bw1000"]));
+        assert_eq!(
+            plan.xengine_args
+                .iter()
+                .filter(|a| a.as_str() == "--hardware")
+                .count(),
+            1
+        );
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--prefill-policy", "srpt"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--fused-prefill-window-us", "250"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--allreduce-blocks", "8"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--allreduce-threads", "512"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--ep-placement-scope", "node"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--ep-active-extra-replicas", "2"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--shared-l2-backend", "mooncake"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--shared-l2-master", "10.0.0.1:50051"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--spec-adaptive-policy", "/opt/policy.json"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--spec-high-batch-threshold", "32"]));
+        assert!(plan
+            .xengine_args
+            .windows(2)
+            .any(|w| w == ["--spec-high-batch-tokens", "2"]));
+        assert!(plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-dynamic-prefill-budget"));
+        assert!(plan
+            .xengine_args
+            .iter()
+            .any(|a| a == "--no-enable-sleep-mode"));
+        assert!(!plan.xengine_args.iter().any(|a| a == "--enable-sleep-mode"));
+    }
+
+    #[test]
+    fn env_channels_fail_closed_on_malformed_inputs() {
+        // Empty XENGINE_SERVE_CONFIG fails closed.
+        assert!(parse_vllm_serve_args_with_env(
+            &s(&["/m"]),
+            &VllmEnvConfig {
+                xengine_serve_config: Some("   "),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .is_err());
+
+        // Non-existent XENGINE_SERVE_CONFIG fails closed.
+        assert!(parse_vllm_serve_args_with_env(
+            &s(&["/m"]),
+            &VllmEnvConfig {
+                xengine_serve_config: Some("/nonexistent/xengine_serve_config.yaml"),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .is_err());
+
+        // Malformed quoting/escapes, unknown flags, or nested --config in XENGINE_EXTRA_ARGS fail closed.
+        for bad_extra in [
+            "--hardware 'unterminated",
+            "--hardware \"unterminated",
+            "--hardware trailing\\",
+            "--definitely-unknown 1",
+            "--config /tmp/nested.yaml",
+            "--api-key \"\"",
+        ] {
+            assert!(
+                parse_vllm_serve_args_with_env(
+                    &s(&["/m"]),
+                    &VllmEnvConfig {
+                        xengine_extra_args: Some(bad_extra),
+                        ..VllmEnvConfig::default()
+                    },
+                )
+                .is_err(),
+                "expected fail-closed error for XENGINE_EXTRA_ARGS={bad_extra:?}"
+            );
+        }
+
+        // Empty/whitespace XENGINE_EXTRA_ARGS is treated as no extra args (standard container template default).
+        let empty_extra = parse_vllm_serve_args_with_env(
+            &s(&["/m"]),
+            &VllmEnvConfig {
+                xengine_extra_args: Some("   "),
+                ..VllmEnvConfig::default()
+            },
+        )
+        .expect("whitespace XENGINE_EXTRA_ARGS should succeed");
+        assert_eq!(empty_extra.model_dir, "/m");
     }
 }
