@@ -241,10 +241,19 @@ pub struct ExecutionContext {
     pub hint_trusted: bool,
 }
 
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+
 pub const HEADER_REQUEST_ID: &str = "x-nebula-request-id";
 pub const HEADER_REPLICA_ID: &str = "x-nebula-replica-id";
 pub const HEADER_SESSION_ID: &str = "x-session-id";
 pub const HEADER_TENANT_ID: &str = "x-nebula-tenant-id";
+/// HMAC-SHA256 signature (`v1=<64-hex>`) authenticating `x-nebula-tenant-id` from Nebula to XEngine.
+pub const HEADER_TENANT_SIG: &str = "x-nebula-tenant-sig";
+/// Environment variable holding the shared secret used to sign `x-nebula-tenant-id` for XEngine.
+pub const ENV_TRUSTED_PROXY_SECRET: &str = "NEBULA_TRUSTED_PROXY_SECRET";
 pub const HEADER_PRIORITY: &str = "x-nebula-priority";
 pub const HEADER_DEADLINE_MS: &str = "x-nebula-deadline-ms";
 pub const HEADER_BUDGET_TOKENS: &str = "x-nebula-budget-tokens";
@@ -275,14 +284,69 @@ pub fn parse_and_sanitize_inference_hint(raw: &str) -> Option<InferenceHint> {
     Some(hint)
 }
 
-/// Build context from inbound headers (Router / Gateway).
+const TENANT_SIG_DOMAIN: &[u8] = b"xengine-tenant-v1\n";
+const TENANT_SIG_PREFIX: &str = "v1=";
+
+fn encode_hex_32(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Validate a trusted tenant identifier before forwarding or signing for downstream XEngine.
+pub fn is_valid_trusted_tenant_id(tenant_id: &str) -> bool {
+    let tenant = tenant_id.trim();
+    !tenant.is_empty() && tenant.len() <= 128 && !tenant.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+/// Sign an authenticated `tenant_id` for downstream XEngine verification (`v1=<64-hex>`).
+///
+/// Uses RFC 2104 `HMAC-SHA256(secret, "xengine-tenant-v1\n" || tenant_id)`.
+/// Returns `None` if `secret` is empty or `tenant_id` fails [`is_valid_trusted_tenant_id`].
+pub fn sign_trusted_tenant_header(secret: &[u8], tenant_id: &str) -> Option<String> {
+    let tenant = tenant_id.trim();
+    if secret.is_empty() || !is_valid_trusted_tenant_id(tenant) {
+        return None;
+    }
+    let mut mac = HmacSha256::new_from_slice(secret).ok()?;
+    mac.update(TENANT_SIG_DOMAIN);
+    mac.update(tenant.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    Some(format!("{TENANT_SIG_PREFIX}{}", encode_hex_32(&digest)))
+}
+
+/// Build context from inbound headers (Router / internal hop).
 ///
 /// When `auth_tenant_id` is provided (from token binding), it **overrides** any
-/// client-supplied `x-nebula-tenant-id` so tenants cannot spoof identity.
+/// inbound `x-nebula-tenant-id`. Untrusted external boundaries (Gateway) MUST use
+/// [`build_gateway_execution_context`] so client-supplied `x-nebula-tenant-id` is never trusted.
 pub fn build_execution_context(
     headers: &axum::http::HeaderMap,
     auth_tenant_id: Option<&str>,
     default_priority: Option<i32>,
+) -> ExecutionContext {
+    build_execution_context_inner(headers, auth_tenant_id, default_priority, true)
+}
+
+/// Build context at the untrusted Gateway boundary: derives `tenant_id` strictly from
+/// `auth_tenant_id` and ignores any client-supplied `x-nebula-tenant-id` header.
+pub fn build_gateway_execution_context(
+    headers: &axum::http::HeaderMap,
+    auth_tenant_id: Option<&str>,
+    default_priority: Option<i32>,
+) -> ExecutionContext {
+    build_execution_context_inner(headers, auth_tenant_id, default_priority, false)
+}
+
+fn build_execution_context_inner(
+    headers: &axum::http::HeaderMap,
+    auth_tenant_id: Option<&str>,
+    default_priority: Option<i32>,
+    allow_tenant_header_fallback: bool,
 ) -> ExecutionContext {
     let header_str = |name: &str| -> Option<String> {
         headers
@@ -296,8 +360,16 @@ pub fn build_execution_context(
         header_str(HEADER_REQUEST_ID).unwrap_or_else(|| format!("req_{}", uuid::Uuid::new_v4()));
 
     let tenant_id = auth_tenant_id
-        .map(|s| s.to_string())
-        .or_else(|| header_str(HEADER_TENANT_ID));
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if allow_tenant_header_fallback {
+                header_str(HEADER_TENANT_ID)
+            } else {
+                None
+            }
+        });
 
     let priority = headers
         .get(HEADER_PRIORITY)
@@ -483,5 +555,39 @@ mod tests {
             extract_session_id_with_config(&empty_headers, Some(bad_body.as_bytes()), &cfg),
             Some(("u-valid".to_string(), SessionIdSource::BodyField))
         );
+    }
+
+    #[test]
+    fn gateway_context_never_trusts_client_tenant_header() {
+        let mut h = HeaderMap::new();
+        h.insert(HEADER_TENANT_ID, "victim-tenant".parse().unwrap());
+        let ctx_none = build_gateway_execution_context(&h, None, None);
+        assert_eq!(ctx_none.tenant_id, None);
+        let ctx_auth = build_gateway_execution_context(&h, Some("acme"), None);
+        assert_eq!(ctx_auth.tenant_id.as_deref(), Some("acme"));
+    }
+
+    #[test]
+    fn trusted_tenant_signature_matches_independent_rfc2104_golden_vector() {
+        // Independent Python stdlib hmac/hashlib vector shared with XEngine:
+        // hmac.new(b"top-secret-proxy-key", b"xengine-tenant-v1\nacme", hashlib.sha256).hexdigest()
+        let secret = b"top-secret-proxy-key";
+        let sig = sign_trusted_tenant_header(secret, "acme").expect("valid signature");
+        assert_eq!(
+            sig,
+            "v1=4e80f9c8e5ae9e765ae852fb8a63dc49071c6cc196d38fdc9b3b1857cf3e72a0"
+        );
+        assert_ne!(
+            sign_trusted_tenant_header(secret, "other-tenant").expect("other"),
+            sig
+        );
+        assert_ne!(
+            sign_trusted_tenant_header(b"wrong-secret", "acme").expect("wrong key"),
+            sig
+        );
+        assert!(sign_trusted_tenant_header(b"", "acme").is_none());
+        assert!(sign_trusted_tenant_header(secret, "   ").is_none());
+        assert!(sign_trusted_tenant_header(secret, "bad\ntenant").is_none());
+        assert!(sign_trusted_tenant_header(secret, &"a".repeat(129)).is_none());
     }
 }

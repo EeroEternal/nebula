@@ -184,6 +184,58 @@ pub struct WorkloadSnapshot {
     /// Quarantined KV ledger pages (`kv_ledger_pages{state="quarantined"}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_ledger_quarantined_pages: Option<u64>,
+
+    /// Total main KV pool pages (`xengine:kv_pages_capacity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pages_capacity: Option<u64>,
+
+    /// Immediately free main KV pages (`xengine:kv_pages_free`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pages_free: Option<u64>,
+
+    /// Unpinned APC pages eligible for eviction (`xengine:kv_pages_evictable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pages_evictable: Option<u64>,
+
+    /// Outstanding main KV page reservations (`xengine:kv_pages_reserved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pages_reserved: Option<u64>,
+
+    /// HBM pages reserved for DRAM reloads (`xengine:kv_loading_area_pages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_loading_area_pages: Option<u64>,
+
+    /// Cold token budget from main KV pages (`xengine:kv_allocatable_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_allocatable_tokens: Option<u64>,
+
+    /// Configured separate sliding-window KV pages (`xengine:swa_pages_capacity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swa_pages_capacity: Option<u64>,
+
+    /// Total sequence slots (`xengine:sequence_slots_capacity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_slots_capacity: Option<u64>,
+
+    /// Currently unleased sequence slots (`xengine:sequence_slots_free`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_slots_free: Option<u64>,
+
+    /// Total local DRAM KV blocks (`xengine:dram_kv_blocks_capacity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_kv_blocks_capacity: Option<u64>,
+
+    /// Immediately free local DRAM KV blocks (`xengine:dram_kv_blocks_free`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_kv_blocks_free: Option<u64>,
+
+    /// Indexed local DRAM prefix blocks (`xengine:dram_kv_blocks_occupied`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_kv_blocks_occupied: Option<u64>,
+
+    /// Cumulative prefix restore transfer errors across DRAM and Shared L2 (`xengine:kv_restore_errors_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_restore_errors_total: Option<u64>,
 }
 
 impl WorkloadSnapshot {
@@ -198,6 +250,43 @@ impl WorkloadSnapshot {
             && self.triton_recompilations.is_none()
             && self.render_fingerprint.is_none()
             && self.kv_ledger_quarantined_pages.is_none()
+            && self.kv_pages_capacity.is_none()
+            && self.kv_pages_free.is_none()
+            && self.kv_pages_evictable.is_none()
+            && self.kv_pages_reserved.is_none()
+            && self.kv_loading_area_pages.is_none()
+            && self.kv_allocatable_tokens.is_none()
+            && self.swa_pages_capacity.is_none()
+            && self.sequence_slots_capacity.is_none()
+            && self.sequence_slots_free.is_none()
+            && self.dram_kv_blocks_capacity.is_none()
+            && self.dram_kv_blocks_free.is_none()
+            && self.dram_kv_blocks_occupied.is_none()
+            && self.kv_restore_errors_total.is_none()
+    }
+
+    /// True when the replica explicitly reports zero free sequence slots.
+    pub fn is_slot_exhausted(&self) -> bool {
+        self.sequence_slots_free == Some(0)
+    }
+
+    /// Shadow admission estimate: whether this replica reports enough immediate
+    /// sequence-slot and allocatable-token headroom for `estimated_tokens`.
+    ///
+    /// Returns `None` when the replica does not expose M3a capacity gauges.
+    pub fn has_immediate_admission_capacity(&self, estimated_tokens: u64) -> Option<bool> {
+        if self.sequence_slots_free.is_none() && self.kv_allocatable_tokens.is_none() {
+            return None;
+        }
+        if self.sequence_slots_free == Some(0) {
+            return Some(false);
+        }
+        if let Some(alloc_tokens) = self.kv_allocatable_tokens {
+            if alloc_tokens < estimated_tokens {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// Total decode KV token pressure (scheduled + queued when present).

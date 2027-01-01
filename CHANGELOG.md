@@ -6,6 +6,8 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 ### Added
+- Gateway enforces a strict multi-tenant trust boundary (`build_gateway_execution_context`): derives `tenant_id` solely from authenticated token bindings, strips spoofed `x-nebula-tenant-id`/`x-nebula-tenant-sig` headers, fails closed with HTTP 403 when tenant identity is missing or invalid in multi-tenant mode, and signs outbound `x-nebula-tenant-id` with RFC 2104 HMAC-SHA256 (`x-nebula-tenant-sig`) when `NEBULA_TRUSTED_PROXY_SECRET` is configured.
+- Parsed XEngine M3 capacity and restore Prometheus metrics (`kv_pages_*`, `kv_allocatable_tokens`, `swa_pages_capacity`, `sequence_slots_*`, `dram_kv_blocks_*`, `kv_restore_errors_total`) into `WorkloadSnapshot` and `CapacitySnapshot`, and added multi-pool slot-exhaustion avoidance in `WorkloadAware` and sticky session spillover.
 - ZW810E checks three local 384-token generations before opening the gateway. A median over 5 ms per output token triggers one clean XEngine restart. A second breach stops startup.
 - `nebula up --launch-xengine` starts and supervises a loopback XEngine process. The combined ZW810E image uses this mode with an authenticated gateway and a locally mounted licensed SAIL runtime.
 

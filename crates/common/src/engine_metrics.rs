@@ -190,6 +190,38 @@ pub fn parse_xengine_metrics_text(
             .or_else(|| extract_ns_metric(line, "xengine", "triton_recompilations_total"))
         {
             workload.triton_recompilations = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_pages_capacity") {
+            workload.kv_pages_capacity = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_pages_free") {
+            workload.kv_pages_free = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_pages_evictable") {
+            workload.kv_pages_evictable = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_pages_reserved") {
+            workload.kv_pages_reserved = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_loading_area_pages") {
+            workload.kv_loading_area_pages = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_allocatable_tokens") {
+            workload.kv_allocatable_tokens = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "swa_pages_capacity") {
+            workload.swa_pages_capacity = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "sequence_slots_capacity") {
+            workload.sequence_slots_capacity = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "sequence_slots_free") {
+            workload.sequence_slots_free = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "dram_kv_blocks_capacity") {
+            workload.dram_kv_blocks_capacity = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "dram_kv_blocks_free") {
+            workload.dram_kv_blocks_free = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "dram_kv_blocks_occupied") {
+            workload.dram_kv_blocks_occupied = Some(f64_to_u64_clamped(val));
+        } else if let Some(val) = extract_ns_metric(line, "xengine", "kv_restore_errors_total") {
+            let add = f64_to_u64_clamped(val);
+            workload.kv_restore_errors_total = Some(
+                workload
+                    .kv_restore_errors_total
+                    .unwrap_or(0)
+                    .saturating_add(add),
+            );
         } else if let Some(fp) = extract_render_fingerprint(line, "xengine") {
             workload.render_fingerprint = Some(fp);
         }
@@ -480,5 +512,44 @@ xengine:render_fingerprint_info{render_fingerprint=\"rf1:bad value\"} 1\n\
 xengine:render_fingerprint_info{render_fingerprint=\"rf1:bad\\nvalue\"} 1\n";
         let s = parse_xengine_metrics_text(bad_metrics, "qwen", 0, 1000);
         assert!(s.workload.is_none());
+    }
+
+    #[test]
+    fn parses_xengine_m3_capacity_and_restore_metrics() {
+        let text = "\
+xengine:num_requests_waiting 1\n\
+xengine:num_requests_running 4\n\
+xengine:kv_cache_usage_perc 0.35\n\
+xengine:kv_pages_capacity 1000\n\
+xengine:kv_pages_free 400\n\
+xengine:kv_pages_evictable 250\n\
+xengine:kv_pages_reserved 50\n\
+xengine:kv_loading_area_pages 100\n\
+xengine:kv_allocatable_tokens 65536\n\
+xengine:swa_pages_capacity 128\n\
+xengine:sequence_slots_capacity 64\n\
+xengine:sequence_slots_free 0\n\
+xengine:dram_kv_blocks_capacity 2048\n\
+xengine:dram_kv_blocks_free 1500\n\
+xengine:dram_kv_blocks_occupied 548\n\
+xengine:kv_restore_errors_total{tier=\"dram\"} 1\n\
+xengine:kv_restore_errors_total{tier=\"shared_l2\"} 2\n";
+        let stats = parse_xengine_metrics_text(text, "ds41", 0, 2000);
+        let wl = stats.workload.expect("workload populated");
+        assert_eq!(wl.kv_pages_capacity, Some(1000));
+        assert_eq!(wl.kv_pages_free, Some(400));
+        assert_eq!(wl.kv_pages_evictable, Some(250));
+        assert_eq!(wl.kv_pages_reserved, Some(50));
+        assert_eq!(wl.kv_loading_area_pages, Some(100));
+        assert_eq!(wl.kv_allocatable_tokens, Some(65536));
+        assert_eq!(wl.swa_pages_capacity, Some(128));
+        assert_eq!(wl.sequence_slots_capacity, Some(64));
+        assert_eq!(wl.sequence_slots_free, Some(0));
+        assert_eq!(wl.dram_kv_blocks_capacity, Some(2048));
+        assert_eq!(wl.dram_kv_blocks_free, Some(1500));
+        assert_eq!(wl.dram_kv_blocks_occupied, Some(548));
+        assert_eq!(wl.kv_restore_errors_total, Some(3));
+        assert!(wl.is_slot_exhausted());
+        assert_eq!(wl.has_immediate_admission_capacity(1024), Some(false));
     }
 }
