@@ -37,6 +37,9 @@ pub async fn create_responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(resp) = crate::vllm_compat::paused_rejection_if_active(&st) {
+        return resp;
+    }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -132,6 +135,9 @@ pub async fn create_anthropic_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(resp) = crate::vllm_compat::paused_rejection_if_active(&st) {
+        return resp;
+    }
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -876,6 +882,9 @@ pub async fn proxy_post(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
+    if let Some(resp) = crate::vllm_compat::paused_rejection_if_active(&st) {
+        return resp;
+    }
     let t_recv = std::time::Instant::now();
     let base = st.router_base_url.trim_end_matches('/');
     let uri_path = req.uri().path().to_string();
@@ -885,14 +894,19 @@ pub async fn proxy_post(
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), st.max_request_body_bytes).await {
+    let raw_body_bytes =
+        match axum::body::to_bytes(req.into_body(), st.max_request_body_bytes).await {
+            Ok(b) => b,
+            Err(_) => {
+                st.metrics
+                    .request_too_large_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return payload_too_large_response();
+            }
+        };
+    let body_bytes = match crate::vllm_compat::rewrite_model_alias_in_body(&st, raw_body_bytes) {
         Ok(b) => b,
-        Err(_) => {
-            st.metrics
-                .request_too_large_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return payload_too_large_response();
-        }
+        Err(resp) => return *resp,
     };
     let t_body = std::time::Instant::now();
 
@@ -1034,12 +1048,31 @@ pub async fn list_models(State(st): State<AppState>) -> impl IntoResponse {
                 }),
         );
     }
+    if !models.is_empty() {
+        models.extend(st.vllm_compat.model_aliases.iter().cloned());
+    }
     models.sort();
     models.dedup();
 
+    let owned_by = if st.vllm_compat.compat_enabled {
+        "vllm"
+    } else {
+        "nebula"
+    };
+    let created = st.vllm_compat.created_unix_secs;
     let data: Vec<serde_json::Value> = models
         .into_iter()
-        .map(|id| json!({"id": id, "object": "model", "owned_by": "nebula"}))
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": created,
+                "owned_by": owned_by,
+                "root": id,
+                "parent": null,
+                "permission": [],
+            })
+        })
         .collect();
 
     (

@@ -43,6 +43,8 @@ pub struct AppState {
     /// `/gateways/` lease registry, present unless the divisor is pinned.
     pub member_registry: Option<Arc<crate::quota_members::MemberRegistry>>,
     pub session_extract: common::SessionExtractConfig,
+    /// vLLM drop-in compatibility facade state (probes, sleep/cache control, metrics, aliases).
+    pub vllm_compat: crate::vllm_compat::VllmCompatState,
 }
 
 impl AsRef<common::auth::AuthConfig> for AppState {

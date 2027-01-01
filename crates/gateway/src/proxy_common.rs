@@ -1089,6 +1089,7 @@ mod tests {
                 response_state: Arc::new(crate::responses::ResponseStateStore::default()),
                 member_registry: None,
                 session_extract: common::SessionExtractConfig::default(),
+                vllm_compat: crate::vllm_compat::VllmCompatState::default(),
             }
         };
 
@@ -1310,6 +1311,7 @@ mod tests {
                 response_state: Arc::new(crate::responses::ResponseStateStore::default()),
                 member_registry: None,
                 session_extract: common::SessionExtractConfig::default(),
+                vllm_compat: crate::vllm_compat::VllmCompatState::default(),
             };
 
             let req_start = std::time::Instant::now();
